@@ -1,0 +1,116 @@
+use serde::{Deserialize, Serialize};
+
+/// Screen rectangle in global logical points, origin at the top-left of the
+/// primary display (the coordinate space macOS Accessibility uses).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    pub fn right(&self) -> f64 {
+        self.x + self.width
+    }
+    pub fn bottom(&self) -> f64 {
+        self.y + self.height
+    }
+    pub fn intersect(&self, other: &Rect) -> Option<Rect> {
+        let x = self.x.max(other.x);
+        let y = self.y.max(other.y);
+        let right = self.right().min(other.right());
+        let bottom = self.bottom().min(other.bottom());
+        (right > x && bottom > y).then(|| Rect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    }
+}
+
+/// A piece of a field's text: `text` starts at UTF-16 offset `start`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Segment {
+    pub start: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FieldSnapshot {
+    pub pid: i32,
+    /// Identifies the field's window (hash of its AX element), so two
+    /// documents of the same app keep separate checker state.
+    pub window: u64,
+    pub role: String,
+    pub secure: bool,
+    pub own_process: bool,
+    /// The part of the field that is actually visible on screen (clipped to
+    /// its window and scroll view). The suggestion badge is anchored here.
+    pub bounds: Rect,
+    /// Bounds of the character at the insertion point, when the app exposes it.
+    pub caret_bounds: Option<Rect>,
+    /// Total length in UTF-16 code units.
+    pub length: usize,
+    /// The whole text, for fields small enough to send on every change.
+    pub text: Option<String>,
+    /// Caret position (UTF-16), when known.
+    pub caret: Option<usize>,
+    /// The paragraph containing the caret.
+    pub paragraph: Option<Segment>,
+}
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::*;
+
+#[cfg(not(target_os = "macos"))]
+mod unsupported {
+    use super::*;
+    use tauri::AppHandle;
+
+    pub fn accessibility_status() -> bool {
+        false
+    }
+    pub fn request_accessibility_prompt() -> bool {
+        false
+    }
+    pub fn open_accessibility_settings() -> Result<(), String> {
+        Err("Accessibility monitoring is not implemented for this platform yet".into())
+    }
+    pub fn start_monitor(_app: AppHandle, _on_geometry: impl Fn(&FieldSnapshot) + Send + 'static) {}
+    pub fn make_overlay_panel(_ns_window: *mut std::ffi::c_void) {}
+    pub fn resend_focused_field() {}
+    pub fn overlay_panel_state(_ns_window: *mut std::ffi::c_void) -> String {
+        String::new()
+    }
+    pub fn cursor_position() -> Option<(f64, f64)> {
+        None
+    }
+    pub fn display_bounds(_rect: &Rect) -> Rect {
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        }
+    }
+    pub fn replace_range(
+        _segment_start: usize,
+        _segment_text: &str,
+        _start: usize,
+        _end: usize,
+        _replacement: &str,
+    ) -> Result<(), String> {
+        Err("Text replacement is not implemented for this platform yet".into())
+    }
+    pub fn read_target_text() -> Result<String, String> {
+        Err("Reading text is not implemented for this platform yet".into())
+    }
+}
+#[cfg(not(target_os = "macos"))]
+pub use unsupported::*;

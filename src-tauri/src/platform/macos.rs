@@ -1,0 +1,1206 @@
+use std::{
+    ffi::c_void,
+    process::Command,
+    ptr,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex, OnceLock,
+    },
+    thread,
+    time::Duration,
+};
+
+use core_foundation::{
+    array::CFArray,
+    base::{CFRelease, CFRetain, CFType, CFTypeRef, TCFType},
+    boolean::CFBoolean,
+    dictionary::{CFDictionary, CFDictionaryRef},
+    number::CFNumber,
+    string::{CFString, CFStringRef},
+};
+use objc2::{
+    msg_send,
+    runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
+    sel,
+};
+use tauri::{AppHandle, Emitter};
+
+use super::{FieldSnapshot, Rect, Segment};
+
+type AXUIElementRef = *const c_void;
+type AXValueRef = *const c_void;
+type AXError = i32;
+type AXValueType = u32;
+type CGDirectDisplayID = u32;
+
+const K_AX_ERROR_SUCCESS: AXError = 0;
+const K_AX_VALUE_CGPOINT_TYPE: AXValueType = 1;
+const K_AX_VALUE_CGSIZE_TYPE: AXValueType = 2;
+const K_AX_VALUE_CGRECT_TYPE: AXValueType = 3;
+const K_AX_VALUE_CF_RANGE_TYPE: AXValueType = 4;
+const AX_SECURE_TEXT_FIELD_ROLE: &str = "AXSecureTextField";
+/// Room left for the menu bar when clamping the overlay to a display. Core
+/// Graphics reports full display bounds, not NSScreen's visibleFrame.
+const MENU_BAR_HEIGHT: f64 = 40.0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CFRange {
+    location: isize,
+    length: isize,
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    fn AXUIElementCreateSystemWide() -> AXUIElementRef;
+    fn AXUIElementCreateApplication(pid: i32) -> AXUIElementRef;
+    fn AXUIElementGetPid(element: AXUIElementRef, pid: *mut i32) -> AXError;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        parameter: CFTypeRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementCopyAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: *mut CFTypeRef,
+    ) -> AXError;
+    fn AXUIElementSetAttributeValue(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        value: CFTypeRef,
+    ) -> AXError;
+    fn AXValueGetValue(value: AXValueRef, type_: AXValueType, value_ptr: *mut c_void) -> bool;
+    fn AXValueCreate(type_: AXValueType, value_ptr: *const c_void) -> AXValueRef;
+    fn AXUIElementIsAttributeSettable(
+        element: AXUIElementRef,
+        attribute: CFStringRef,
+        settable: *mut u8,
+    ) -> AXError;
+    fn AXTextMarkerRangeCopyStartMarker(range: CFTypeRef) -> CFTypeRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
+    fn CFHash(value: CFTypeRef) -> usize;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGGetDisplaysWithPoint(
+        point: CGPoint,
+        max_displays: u32,
+        displays: *mut CGDirectDisplayID,
+        matching_display_count: *mut u32,
+    ) -> i32;
+    fn CGMainDisplayID() -> CGDirectDisplayID;
+    fn CGDisplayBounds(display: CGDirectDisplayID) -> CGRect;
+    fn CGEventCreate(source: CFTypeRef) -> CFTypeRef;
+    fn CGEventGetLocation(event: CFTypeRef) -> CGPoint;
+    fn CGEventCreateKeyboardEvent(source: CFTypeRef, keycode: u16, key_down: bool) -> CFTypeRef;
+    fn CGEventKeyboardSetUnicodeString(event: CFTypeRef, length: usize, string: *const u16);
+    fn CGEventPostToPid(pid: i32, event: CFTypeRef);
+}
+
+const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
+const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
+const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
+
+/// NSPanel subclass for the overlay that never becomes key or main window.
+fn overlay_panel_class() -> &'static AnyClass {
+    static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+    CLASS.get_or_init(|| {
+        extern "C-unwind" fn no(_this: &AnyObject, _sel: Sel) -> Bool {
+            Bool::NO
+        }
+        let superclass = AnyClass::get(c"NSPanel").expect("NSPanel is part of AppKit");
+        let mut builder = ClassBuilder::new(c"EmendoOverlayPanel", superclass)
+            .expect("overlay panel class is registered once");
+        unsafe {
+            builder.add_method(sel!(canBecomeKeyWindow), no as extern "C-unwind" fn(_, _) -> _);
+            builder.add_method(sel!(canBecomeMainWindow), no as extern "C-unwind" fn(_, _) -> _);
+        }
+        builder.register()
+    })
+}
+
+/// Turns the overlay's NSWindow into a non-activating NSPanel, so clicking a
+/// suggestion neither activates Emendo (which would raise the settings
+/// window) nor takes keyboard focus from the field the user is typing in.
+///
+/// tao's `TaoWindow` class only overrides methods and declares no instance
+/// variables, so swapping the object's class to an NSPanel subclass is safe
+/// (the same technique the tauri-nspanel plugin uses). Must run on the main
+/// thread.
+pub fn make_overlay_panel(ns_window: *mut c_void) {
+    let window = ns_window.cast::<AnyObject>();
+    if window.is_null() {
+        return;
+    }
+    unsafe {
+        objc2::ffi::object_setClass(window, overlay_panel_class());
+        let window = &*window;
+        let style_mask: usize = msg_send![window, styleMask];
+        let _: () = msg_send![
+            window,
+            setStyleMask: style_mask | NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+        ];
+        // Setting the style bit after the window exists does not reach the
+        // window server, so clicks would still activate Emendo. This
+        // private AppKit call sets the window server's prevents-activation
+        // tag directly; skip it if a future macOS drops the method.
+        let prevents_activation = sel!(_setPreventsActivation:);
+        let responds: bool = msg_send![window, respondsToSelector: prevents_activation];
+        if responds {
+            let _: () = msg_send![window, _setPreventsActivation: true];
+        }
+        // NSPanel hides itself whenever its app deactivates by default, and
+        // Emendo is (by design) never the active app while it is shown.
+        let _: () = msg_send![window, setHidesOnDeactivate: false];
+        // No setFloatingPanel: it would lower the level that `alwaysOnTop`
+        // already set.
+        let behavior: usize = msg_send![window, collectionBehavior];
+        let _: () = msg_send![
+            window,
+            setCollectionBehavior: behavior
+                | NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES
+                | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY
+        ];
+    }
+    eprintln!("[emendo] overlay converted to non-activating panel");
+}
+
+/// Debug helper: whether the overlay still has the non-activating style.
+pub fn overlay_panel_state(ns_window: *mut c_void) -> String {
+    let window = ns_window.cast::<AnyObject>();
+    if window.is_null() {
+        return "no window".into();
+    }
+    unsafe {
+        let window = &*window;
+        let style_mask: usize = msg_send![window, styleMask];
+        let class_name = window.class().name().to_string_lossy().into_owned();
+        format!(
+            "class={class_name} nonactivating={}",
+            style_mask & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL != 0
+        )
+    }
+}
+
+/// Owned (retained) AXUIElement reference, released on drop.
+struct AxElement(AXUIElementRef);
+
+// AXUIElement references are CFTypes and may be used from any thread.
+unsafe impl Send for AxElement {}
+
+impl Drop for AxElement {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+impl AxElement {
+    fn pid(&self) -> Option<i32> {
+        let mut pid = 0;
+        (unsafe { AXUIElementGetPid(self.0, &mut pid) } == K_AX_ERROR_SUCCESS).then_some(pid)
+    }
+
+    fn string(&self, attribute: &'static str) -> Option<String> {
+        let value = attr(self.0, attribute)?;
+        let text = cf_string(value);
+        unsafe { CFRelease(value) };
+        Some(text)
+    }
+
+    fn rect(&self) -> Option<Rect> {
+        element_rect(self.0)
+    }
+
+    fn child(&self, attribute: &'static str) -> Option<AxElement> {
+        attr(self.0, attribute).map(AxElement)
+    }
+
+    fn is_settable(&self, attribute: &'static str) -> bool {
+        let attribute = CFString::from_static_string(attribute);
+        let mut settable = 0u8;
+        unsafe {
+            AXUIElementIsAttributeSettable(self.0, attribute.as_concrete_TypeRef(), &mut settable)
+                == K_AX_ERROR_SUCCESS
+                && settable != 0
+        }
+    }
+
+    fn has(&self, attribute: &'static str) -> bool {
+        attr(self.0, attribute)
+            .map(|value| unsafe { CFRelease(value) })
+            .is_some()
+    }
+
+    fn value(&self, attribute: &'static str) -> Option<CFType> {
+        attr(self.0, attribute).map(|value| unsafe { CFType::wrap_under_create_rule(value) })
+    }
+
+    fn param(&self, attribute: &'static str, parameter: CFTypeRef) -> Option<CFType> {
+        let attribute = CFString::from_static_string(attribute);
+        let mut value: CFTypeRef = ptr::null();
+        let error = unsafe {
+            AXUIElementCopyParameterizedAttributeValue(
+                self.0,
+                attribute.as_concrete_TypeRef(),
+                parameter,
+                &mut value,
+            )
+        };
+        (error == K_AX_ERROR_SUCCESS && !value.is_null())
+            .then(|| unsafe { CFType::wrap_under_create_rule(value) })
+    }
+
+    fn is_same(&self, other: &AxElement) -> bool {
+        unsafe { CFEqual(self.0, other.0) != 0 }
+    }
+
+    fn set(&self, attribute: &'static str, value: CFTypeRef) -> AXError {
+        let attribute = CFString::from_static_string(attribute);
+        unsafe { AXUIElementSetAttributeValue(self.0, attribute.as_concrete_TypeRef(), value) }
+    }
+}
+
+/// The last focused text element in another app. Clicking the overlay can
+/// activate Emendo and move system focus away, so replacements target
+/// this element instead of whatever is focused at click time.
+static TARGET: Mutex<Option<AxElement>> = Mutex::new(None);
+
+/// Set by `resend_focused_field` to make the monitor emit the current field
+/// again, e.g. after the frontend (re)loaded and lost its state.
+static RESEND: AtomicBool = AtomicBool::new(false);
+
+pub fn resend_focused_field() {
+    RESEND.store(true, Ordering::Relaxed);
+}
+
+fn attr(element: AXUIElementRef, attribute: &'static str) -> Option<CFTypeRef> {
+    let attribute = CFString::from_static_string(attribute);
+    unsafe {
+        let mut value: CFTypeRef = ptr::null();
+        if AXUIElementCopyAttributeValue(element, attribute.as_concrete_TypeRef(), &mut value)
+            == K_AX_ERROR_SUCCESS
+            && !value.is_null()
+        {
+            Some(value)
+        } else {
+            None
+        }
+    }
+}
+
+fn cf_string(value: CFTypeRef) -> String {
+    // AXUIElementCopyAttributeValue returns a retained value. Borrow it while
+    // converting to Rust and let the caller release the original CF object.
+    unsafe { CFString::wrap_under_get_rule(value as CFStringRef).to_string() }
+}
+
+fn ax_value<T: Default>(value: CFTypeRef, kind: AXValueType) -> Option<T> {
+    let mut result = T::default();
+    unsafe { AXValueGetValue(value as AXValueRef, kind, (&mut result as *mut T).cast()) }
+        .then_some(result)
+}
+
+fn ax_value_attribute<T: Default>(
+    element: AXUIElementRef,
+    attribute: &'static str,
+    kind: AXValueType,
+) -> Option<T> {
+    let value = attr(element, attribute)?;
+    let result = ax_value(value, kind);
+    unsafe { CFRelease(value) };
+    result
+}
+
+fn element_rect(element: AXUIElementRef) -> Option<Rect> {
+    let origin: CGPoint = ax_value_attribute(element, "AXPosition", K_AX_VALUE_CGPOINT_TYPE)?;
+    let size: CGSize = ax_value_attribute(element, "AXSize", K_AX_VALUE_CGSIZE_TYPE)?;
+    (size.width > 0.0 && size.height > 0.0).then_some(Rect {
+        x: origin.x,
+        y: origin.y,
+        width: size.width,
+        height: size.height,
+    })
+}
+
+fn bounds_for_range(element: AXUIElementRef, range: CFRange) -> Option<Rect> {
+    let parameter = unsafe {
+        AXValueCreate(
+            K_AX_VALUE_CF_RANGE_TYPE,
+            (&range as *const CFRange).cast(),
+        )
+    };
+    if parameter.is_null() {
+        return None;
+    }
+    let attribute = CFString::from_static_string("AXBoundsForRange");
+    let mut value: CFTypeRef = ptr::null();
+    let error = unsafe {
+        let error = AXUIElementCopyParameterizedAttributeValue(
+            element,
+            attribute.as_concrete_TypeRef(),
+            parameter as CFTypeRef,
+            &mut value,
+        );
+        CFRelease(parameter as CFTypeRef);
+        error
+    };
+    if error != K_AX_ERROR_SUCCESS || value.is_null() {
+        return None;
+    }
+    let bounds: Option<CGRect> = ax_value(value, K_AX_VALUE_CGRECT_TYPE);
+    unsafe { CFRelease(value) };
+    bounds
+        .filter(|bounds| bounds.size.width > 0.0 && bounds.size.height > 0.0)
+        .map(|bounds| Rect {
+            x: bounds.origin.x,
+            y: bounds.origin.y,
+            width: bounds.size.width,
+            height: bounds.size.height,
+        })
+}
+
+fn is_caret_sized(bounds: Rect) -> bool {
+    bounds.width <= 500.0 && bounds.height <= 100.0
+}
+
+fn caret_bounds(element: AXUIElementRef) -> Option<Rect> {
+    let selected: CFRange =
+        ax_value_attribute(element, "AXSelectedTextRange", K_AX_VALUE_CF_RANGE_TYPE)?;
+    let mut candidates = Vec::with_capacity(3);
+    candidates.push(selected);
+
+    // Several native editors report a valid zero-length selection but do not
+    // return useful bounds for that range. A one-character range adjacent to
+    // the insertion point gives us the line's actual screen rectangle.
+    if selected.length == 0 {
+        if selected.location > 0 {
+            candidates.push(CFRange {
+                location: selected.location - 1,
+                length: 1,
+            });
+        }
+        candidates.push(CFRange {
+            location: selected.location,
+            length: 1,
+        });
+    }
+
+    candidates
+        .into_iter()
+        .filter_map(|range| bounds_for_range(element, range))
+        .find(|bounds| is_caret_sized(*bounds))
+}
+
+/// Text views often report their full content height (e.g. TextEdit's
+/// AXTextArea grows with the document, Word's spans every page), so clip the
+/// element to its nearest enclosing scroll view and its window to get the
+/// part the user can actually see.
+fn visible_rect(element: &AxElement, rect: Rect) -> Rect {
+    let mut visible = rect;
+    let mut ancestor = element.child("AXParent");
+    for _ in 0..8 {
+        let Some(current) = ancestor else { break };
+        if current.string("AXRole").as_deref() == Some("AXScrollArea") {
+            if let Some(viewport) = current.rect() {
+                // Word reports meaningless frames for its text (far above the
+                // screen); anchor to the visible viewport instead.
+                visible = visible.intersect(&viewport).unwrap_or(viewport);
+            }
+            break;
+        }
+        ancestor = current.child("AXParent");
+    }
+    let window = element
+        .child("AXWindow")
+        .or_else(|| element.child("AXTopLevelUIElement"));
+    if let Some(clipped) = window.and_then(|w| w.rect()).and_then(|r| visible.intersect(&r)) {
+        visible = clipped;
+    }
+    visible
+}
+
+/// Bounds of the display containing the center of `rect`, minus the menu bar.
+pub fn display_bounds(rect: &Rect) -> Rect {
+    let center = CGPoint {
+        x: rect.x + rect.width / 2.0,
+        y: rect.y + rect.height / 2.0,
+    };
+    let mut display: CGDirectDisplayID = 0;
+    let mut count = 0;
+    let found = unsafe { CGGetDisplaysWithPoint(center, 1, &mut display, &mut count) } == 0
+        && count > 0;
+    if !found {
+        display = unsafe { CGMainDisplayID() };
+    }
+    let bounds = unsafe { CGDisplayBounds(display) };
+    Rect {
+        x: bounds.origin.x,
+        y: bounds.origin.y + MENU_BAR_HEIGHT,
+        width: bounds.size.width,
+        height: bounds.size.height - MENU_BAR_HEIGHT,
+    }
+}
+
+/// How a field exposes its text. All offsets are UTF-16 code units, the unit
+/// of the Accessibility API (and of JavaScript strings).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TextModel {
+    /// AppKit-style: complete `AXValue` plus `AXSelectedTextRange`/`AXSelectedText`.
+    Value,
+    /// WebKit editors (Apple Mail's compose body, contenteditable): `AXValue`
+    /// is empty; text and selection are only reachable through text markers.
+    Markers,
+    /// Large documents whose `AXValue` is truncated (Microsoft Word returns
+    /// the first 250 characters); read piecewise with `AXStringForRange`.
+    Ranged,
+}
+
+/// Fields up to this length (UTF-16) are read and sent whole; longer ones
+/// only expose the paragraph around the caret until a full check is asked for.
+const FULL_TEXT_LIMIT: usize = 50_000;
+/// Text read around the caret to find its paragraph in large fields.
+const PARAGRAPH_WINDOW: usize = 6_000;
+const RANGE_CHUNK: usize = 20_000;
+
+/// Total length (UTF-16) the field reports, if it does.
+fn character_count(element: &AxElement) -> Option<usize> {
+    let count = element.value("AXNumberOfCharacters")?.downcast::<CFNumber>()?.to_i64()?;
+    usize::try_from(count).ok()
+}
+
+/// Whether `text` (read from AXValue) is the field's complete content.
+fn is_complete_value(element: &AxElement, text: &str) -> bool {
+    character_count(element).is_none_or(|count| count == text.encode_utf16().count())
+}
+
+fn string_for_range(element: &AxElement, start: usize, length: usize) -> Option<String> {
+    let range = CFRange {
+        location: start as isize,
+        length: length as isize,
+    };
+    let value = unsafe { AXValueCreate(K_AX_VALUE_CF_RANGE_TYPE, (&range as *const CFRange).cast()) };
+    if value.is_null() {
+        return None;
+    }
+    let value = unsafe { CFType::wrap_under_create_rule(value as CFTypeRef) };
+    element
+        .param("AXStringForRange", value.as_CFTypeRef())?
+        .downcast::<CFString>()
+        .map(|text| text.to_string())
+}
+
+fn text_model(element: &AxElement) -> Option<TextModel> {
+    let value = element.string("AXValue");
+    match value.as_deref() {
+        Some(text) if !is_complete_value(element, text) => {
+            // A truncated value must never be treated as the whole text:
+            // writing it back would delete everything that was not read.
+            string_for_range(element, 0, 1).map(|_| TextModel::Ranged)
+        }
+        Some(text) if !text.is_empty() => Some(TextModel::Value),
+        _ if (element.is_settable("AXValue") || element.has("AXEditableAncestor"))
+            && marker_text(element).is_some() =>
+        {
+            Some(TextModel::Markers)
+        }
+        Some(_) => Some(TextModel::Value),
+        None => None,
+    }
+}
+
+fn field_length(element: &AxElement, model: TextModel) -> Option<usize> {
+    match model {
+        TextModel::Value => element.string("AXValue").map(|text| text.encode_utf16().count()),
+        TextModel::Markers => marker_text(element).map(|text| text.encode_utf16().count()),
+        TextModel::Ranged => character_count(element),
+    }
+}
+
+fn utf16_slice(text: &str, start: usize, length: usize) -> Option<String> {
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let end = start.checked_add(length)?;
+    (end <= units.len()).then(|| String::from_utf16_lossy(&units[start..end]))
+}
+
+fn read_range(element: &AxElement, model: TextModel, start: usize, length: usize) -> Option<String> {
+    match model {
+        TextModel::Value => utf16_slice(&element.string("AXValue")?, start, length),
+        TextModel::Markers => {
+            let markers = marker_range(element, start as isize, (start + length) as isize)?;
+            marker_string(element, &markers)
+        }
+        TextModel::Ranged => {
+            let mut text = String::new();
+            let mut offset = start;
+            while offset < start + length {
+                let chunk = RANGE_CHUNK.min(start + length - offset);
+                text.push_str(&string_for_range(element, offset, chunk)?);
+                offset += chunk;
+            }
+            Some(text)
+        }
+    }
+}
+
+fn read_all(element: &AxElement, model: TextModel) -> Option<String> {
+    match model {
+        TextModel::Value => element.string("AXValue"),
+        TextModel::Markers => marker_text(element),
+        TextModel::Ranged => read_range(element, model, 0, character_count(element)?),
+    }
+}
+
+fn valid_selection(element: &AxElement) -> Option<CFRange> {
+    let range: CFRange = ax_value_attribute(element.0, "AXSelectedTextRange", K_AX_VALUE_CF_RANGE_TYPE)?;
+    (0..=i32::MAX as isize).contains(&range.location).then_some(range)
+}
+
+/// Index (into AXSharedTextUIElements) of the piece that held the caret last.
+static CARET_PIECE: Mutex<usize> = Mutex::new(0);
+
+/// Word splits a document into one text element per page/column that share
+/// one text storage (AXSharedTextUIElements). Only the piece containing the
+/// caret reports the selection (in whole-document offsets); the focused piece
+/// answers NSNotFound otherwise. Probe the piece that had the caret last,
+/// then its neighbours, instead of all of them (~10 ms each).
+fn shared_selection(element: &AxElement) -> Option<CFRange> {
+    let pieces = element.value("AXSharedTextUIElements")?.downcast::<CFArray>()?;
+    let count = pieces.len() as usize;
+    let mut last = CARET_PIECE.lock().ok()?;
+    let start = (*last).min(count.saturating_sub(1));
+    for distance in 0..count {
+        for index in [start + distance, start.wrapping_sub(distance)] {
+            if index >= count || (distance == 0 && index != start) {
+                continue;
+            }
+            let piece = pieces.get(index as isize)?;
+            let piece = AxElement(unsafe { CFRetain(*piece) });
+            if let Some(range) = valid_selection(&piece) {
+                *last = index;
+                return Some(range);
+            }
+        }
+    }
+    None
+}
+
+/// Current selection (UTF-16).
+fn selection(element: &AxElement, model: TextModel) -> Option<CFRange> {
+    match model {
+        TextModel::Markers => marker_selection(element),
+        TextModel::Value => valid_selection(element),
+        TextModel::Ranged => valid_selection(element).or_else(|| shared_selection(element)),
+    }
+}
+
+fn is_paragraph_separator(unit: u16) -> bool {
+    // \n, \r (Word paragraphs), \u{7} (Word table cell end), \u{c} (page
+    // break), U+2029 paragraph separator.
+    matches!(unit, 0x0A | 0x0D | 0x07 | 0x0C | 0x2029)
+}
+
+/// The paragraph containing `caret`, from `window` (text starting at
+/// `window_start` in the field). Offsets are UTF-16.
+fn paragraph_around(window: &str, window_start: usize, caret: usize) -> Segment {
+    let units: Vec<u16> = window.encode_utf16().collect();
+    let local = caret.saturating_sub(window_start).min(units.len());
+    let start = units[..local]
+        .iter()
+        .rposition(|&unit| is_paragraph_separator(unit))
+        .map_or(0, |index| index + 1);
+    let end = units[local..]
+        .iter()
+        .position(|&unit| is_paragraph_separator(unit))
+        .map_or(units.len(), |index| local + index);
+    Segment {
+        start: window_start + start,
+        text: String::from_utf16_lossy(&units[start..end]),
+    }
+}
+
+fn marker_string(element: &AxElement, range: &CFType) -> Option<String> {
+    element
+        .param("AXStringForTextMarkerRange", range.as_CFTypeRef())?
+        .downcast::<CFString>()
+        .map(|text| text.to_string())
+}
+
+fn marker_text(element: &AxElement) -> Option<String> {
+    let whole = element.param("AXTextMarkerRangeForUIElement", element.0)?;
+    marker_string(element, &whole)
+}
+
+/// Text-marker range for UTF-16 offsets `start..end` of the element's text.
+fn marker_range(element: &AxElement, start: isize, end: isize) -> Option<CFType> {
+    let marker = |index: isize| {
+        element.param(
+            "AXTextMarkerForIndex",
+            CFNumber::from(index as i64).as_CFTypeRef(),
+        )
+    };
+    let pair = CFArray::from_CFTypes(&[marker(start)?, marker(end)?]);
+    element.param(
+        "AXTextMarkerRangeForUnorderedTextMarkers",
+        pair.as_CFTypeRef(),
+    )
+}
+
+fn marker_number(element: &AxElement, attribute: &'static str, parameter: CFTypeRef) -> Option<isize> {
+    let number = element.param(attribute, parameter)?.downcast::<CFNumber>()?.to_i64()?;
+    // WebKit answers NSNotFound for markers it cannot place.
+    (0..=i32::MAX as i64).contains(&number).then_some(number as isize)
+}
+
+/// Current selection of a marker-based field as UTF-16 offsets.
+fn marker_selection(element: &AxElement) -> Option<CFRange> {
+    let selection = element.value("AXSelectedTextMarkerRange")?;
+    let start = unsafe { AXTextMarkerRangeCopyStartMarker(selection.as_CFTypeRef()) };
+    if start.is_null() {
+        return None;
+    }
+    let start = unsafe { CFType::wrap_under_create_rule(start) };
+    Some(CFRange {
+        location: marker_number(element, "AXIndexForTextMarker", start.as_CFTypeRef())?,
+        length: marker_number(element, "AXLengthForTextMarkerRange", selection.as_CFTypeRef())?,
+    })
+}
+
+fn set_marker_selection(element: &AxElement, range: CFRange) -> bool {
+    marker_range(element, range.location, range.location + range.length).is_some_and(|markers| {
+        element.set("AXSelectedTextMarkerRange", markers.as_CFTypeRef()) == K_AX_ERROR_SUCCESS
+    })
+}
+
+/// Types `text` into the app with `pid`, replacing its current selection.
+/// Used for WebKit editors, which do not allow setting AXSelectedText.
+fn type_text(pid: i32, text: &str) {
+    const DELETE_KEY: u16 = 51;
+    let post = |keycode: u16, units: &[u16]| {
+        for key_down in [true, false] {
+            unsafe {
+                let event = CGEventCreateKeyboardEvent(ptr::null(), keycode, key_down);
+                if event.is_null() {
+                    continue;
+                }
+                if !units.is_empty() {
+                    CGEventKeyboardSetUnicodeString(event, units.len(), units.as_ptr());
+                }
+                CGEventPostToPid(pid, event);
+                CFRelease(event);
+            }
+        }
+    };
+    if text.is_empty() {
+        post(DELETE_KEY, &[]);
+        return;
+    }
+    // Keyboard events carry at most ~20 UTF-16 units; chunk on char
+    // boundaries so surrogate pairs stay together.
+    let mut chunk: Vec<u16> = Vec::new();
+    for ch in text.chars() {
+        if chunk.len() + ch.len_utf16() > 16 {
+            post(0, &chunk);
+            chunk.clear();
+        }
+        let mut buffer = [0u16; 2];
+        chunk.extend_from_slice(ch.encode_utf16(&mut buffer));
+    }
+    post(0, &chunk);
+}
+
+fn is_text_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXWebArea"
+    )
+}
+
+/// Global cursor position in the same top-left-origin space as AX bounds.
+/// WebKit gets no mouse-moved events while Emendo is inactive (which is
+/// always the case while the user types elsewhere), so hover is tracked here.
+pub fn cursor_position() -> Option<(f64, f64)> {
+    unsafe {
+        let event = CGEventCreate(ptr::null());
+        if event.is_null() {
+            return None;
+        }
+        let location = CGEventGetLocation(event);
+        CFRelease(event);
+        Some((location.x, location.y))
+    }
+}
+
+/// Process id of the active app according to NSWorkspace.
+fn frontmost_pid() -> Option<i32> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let workspace: *mut AnyObject = msg_send![AnyClass::get(c"NSWorkspace")?, sharedWorkspace];
+        let app: *mut AnyObject = msg_send![workspace.as_ref()?, frontmostApplication];
+        let pid: i32 = msg_send![app.as_ref()?, processIdentifier];
+        Some(pid)
+    })
+}
+
+/// True while Emendo itself is the active app. The user's field keeps its
+/// state in that case.
+fn own_app_is_frontmost() -> bool {
+    frontmost_pid() == Some(std::process::id() as i32)
+}
+
+fn focused_element() -> Option<AxElement> {
+    if !accessibility_status() {
+        return None;
+    }
+    let system = unsafe { AXUIElementCreateSystemWide() };
+    if system.is_null() {
+        return None;
+    }
+    if let Some(focused) = AxElement(system).child("AXFocusedUIElement") {
+        return Some(focused);
+    }
+    // The system-wide element sometimes stops answering (seen after unlocking
+    // the screen) while the apps themselves still do; ask the active app.
+    let app = unsafe { AXUIElementCreateApplication(frontmost_pid()?) };
+    if app.is_null() {
+        return None;
+    }
+    AxElement(app).child("AXFocusedUIElement")
+}
+
+fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
+    let role = element.string("AXRole")?;
+    let secure = role == AX_SECURE_TEXT_FIELD_ROLE;
+    let exposes_editable_range = element.has("AXSelectedTextRange");
+    if secure || (!is_text_role(&role) && !exposes_editable_range) {
+        return None;
+    }
+    let rect = element.rect().unwrap_or_default();
+    let model = text_model(element);
+    let length = model.and_then(|model| field_length(element, model)).unwrap_or(0);
+    let caret = model
+        .and_then(|model| selection(element, model))
+        .map(|range| range.location as usize);
+    let (text, paragraph) = match model {
+        Some(model) if length <= FULL_TEXT_LIMIT => {
+            let text = read_all(element, model);
+            let paragraph = text
+                .as_deref()
+                .zip(caret)
+                .map(|(text, caret)| paragraph_around(text, 0, caret));
+            (text, paragraph)
+        }
+        Some(model) => {
+            let paragraph = caret.and_then(|caret| {
+                let start = caret.saturating_sub(PARAGRAPH_WINDOW / 2);
+                let window = read_range(element, model, start, PARAGRAPH_WINDOW.min(length - start))?;
+                Some(paragraph_around(&window, start, caret))
+            });
+            (None, paragraph)
+        }
+        None => (Some(String::new()), None),
+    };
+    let window = element
+        .child("AXWindow")
+        .map_or(0, |window| unsafe { CFHash(window.0) } as u64);
+    Some(FieldSnapshot {
+        pid: element.pid().unwrap_or_default(),
+        window,
+        own_process: element.pid() == Some(std::process::id() as i32),
+        bounds: visible_rect(element, rect),
+        caret_bounds: caret_bounds(element.0),
+        role,
+        secure,
+        length,
+        text,
+        caret,
+        paragraph,
+    })
+}
+
+pub fn accessibility_status() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+pub fn request_accessibility_prompt() -> bool {
+    let key = CFString::from_static_string("AXTrustedCheckOptionPrompt");
+    let value = CFBoolean::true_value();
+    let options = CFDictionary::from_CFType_pairs(&[(key, value)]);
+    unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) }
+}
+
+pub fn open_accessibility_settings() -> Result<(), String> {
+    let _ = request_accessibility_prompt();
+    Command::new("open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open macOS Accessibility settings: {e}"))
+}
+
+fn rounded(rect: &Rect) -> [i64; 4] {
+    [rect.x, rect.y, rect.width, rect.height].map(|v| v.round() as i64)
+}
+
+/// Polls the focused element. Text changes are emitted as `field-update` (the
+/// frontend debounces and re-checks); pure geometry changes — scrolling,
+/// moving or resizing the window — only call `on_geometry` so the overlay can
+/// follow the field without another language check.
+pub fn start_monitor(app: AppHandle, on_geometry: impl Fn(&FieldSnapshot) + Send + 'static) {
+    thread::spawn(move || {
+        // What a change means for the checker: the text (or, for large
+        // fields, the caret paragraph) and the length. Caret moves inside the
+        // same paragraph are not reported.
+        let mut last_text: Option<(i32, String, usize, Option<String>, Option<Segment>)> = None;
+        let mut last_geometry: Option<[i64; 4]> = None;
+        let mut last_trusted: Option<bool> = None;
+        let mut had_field = false;
+        // Apps under load (e.g. Mail while it processes typed text) sometimes
+        // fail a single AX query; only treat repeated misses as focus loss.
+        let mut misses = 0;
+        loop {
+            if own_app_is_frontmost() {
+                thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+            if RESEND.swap(false, Ordering::Relaxed) {
+                last_text = None;
+            }
+            let focused = focused_element();
+            let current = focused.as_ref().and_then(snapshot);
+            match (focused, current) {
+                // Focus moved into one of our own windows (usually a click on
+                // the overlay). Keep the overlay and the remembered target.
+                (_, Some(snapshot)) if snapshot.own_process => {}
+                (Some(element), Some(snapshot)) => {
+                    had_field = true;
+                    misses = 0;
+                    *TARGET.lock().expect("target mutex poisoned") = Some(element);
+                    let text_key = (
+                        snapshot.pid,
+                        snapshot.role.clone(),
+                        snapshot.length,
+                        snapshot.text.clone(),
+                        snapshot.paragraph.clone(),
+                    );
+                    let geometry = rounded(&snapshot.bounds);
+                    if last_text.as_ref() != Some(&text_key) {
+                        last_text = Some(text_key);
+                        last_geometry = Some(geometry);
+                        eprintln!(
+                            "[emendo] field-update role={} length={} full={} paragraph={:?} bounds=({},{} {}x{}) caret={}",
+                            snapshot.role,
+                            snapshot.length,
+                            snapshot.text.is_some(),
+                            snapshot.paragraph.as_ref().map(|p| (p.start, p.text.encode_utf16().count())),
+                            snapshot.bounds.x,
+                            snapshot.bounds.y,
+                            snapshot.bounds.width,
+                            snapshot.bounds.height,
+                            snapshot.caret_bounds.is_some()
+                        );
+                        if let Err(error) = app.emit("field-update", snapshot) {
+                            eprintln!("[emendo] field-update-emit-failed error={error}");
+                        }
+                    } else if last_geometry != Some(geometry) {
+                        last_geometry = Some(geometry);
+                        on_geometry(&snapshot);
+                    }
+                }
+                _ if had_field && misses < 2 => misses += 1,
+                _ => {
+                    last_text = None;
+                    last_geometry = None;
+                    if had_field {
+                        had_field = false;
+                        eprintln!("[emendo] field-cleared");
+                        if let Err(error) = app.emit("field-cleared", true) {
+                            eprintln!("[emendo] field-cleared-emit-failed error={error}");
+                        }
+                    }
+                }
+            }
+            let trusted = accessibility_status();
+            if last_trusted != Some(trusted) {
+                eprintln!("[emendo] accessibility-trusted={trusted}");
+                last_trusted = Some(trusted);
+            }
+            if let Err(error) = app.emit("accessibility-status", trusted) {
+                eprintln!("[emendo] accessibility-status-emit-failed error={error}");
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+fn set_selection(element: &AxElement, range: CFRange) -> bool {
+    let value = unsafe { AXValueCreate(K_AX_VALUE_CF_RANGE_TYPE, (&range as *const CFRange).cast()) };
+    if value.is_null() {
+        return false;
+    }
+    let result = element.set("AXSelectedTextRange", value as CFTypeRef);
+    unsafe { CFRelease(value as CFTypeRef) };
+    result == K_AX_ERROR_SUCCESS
+}
+
+/// Where a selection ends up after `span` is replaced by `inserted` UTF-16
+/// units: unchanged before the span, shifted after it, collapsed to the end of
+/// the replacement when it overlapped the span.
+fn shift_selection(selection: CFRange, span: CFRange, inserted: isize) -> CFRange {
+    let span_end = span.location + span.length;
+    let selection_end = selection.location + selection.length;
+    if selection_end <= span.location {
+        selection
+    } else if selection.location >= span_end {
+        CFRange {
+            location: selection.location + inserted - span.length,
+            length: selection.length,
+        }
+    } else {
+        CFRange {
+            location: span.location + inserted,
+            length: 0,
+        }
+    }
+}
+
+/// Replaces `start..end` (UTF-16, relative to the segment) inside the segment
+/// `segment_text`, which must currently sit at `segment_start` in the field.
+/// Nothing is written unless the segment is still exactly as checked.
+pub fn replace_range(
+    segment_start: usize,
+    segment_text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> Result<(), String> {
+    let segment: Vec<u16> = segment_text.encode_utf16().collect();
+    if start > end || end > segment.len() {
+        return Err("The suggested text range is invalid".into());
+    }
+    if !accessibility_status() {
+        return Err("Accessibility access is unavailable".into());
+    }
+    let target = TARGET.lock().map_err(|_| "target mutex poisoned")?;
+    let element = target.as_ref().ok_or("No focused text field was found")?;
+    let model = text_model(element).ok_or("The text field is no longer available")?;
+    if read_range(element, model, segment_start, segment.len()).as_deref() != Some(segment_text) {
+        return Err("The text changed before the suggestion was applied".into());
+    }
+    let replacement_units: Vec<u16> = replacement.encode_utf16().collect();
+    let mut next = segment[..start].to_vec();
+    next.extend_from_slice(&replacement_units);
+    next.extend_from_slice(&segment[end..]);
+    let edit = Edit {
+        span: CFRange {
+            location: (segment_start + start) as isize,
+            length: (end - start) as isize,
+        },
+        original: String::from_utf16_lossy(&segment[start..end]),
+        replacement,
+        inserted: replacement_units.len() as isize,
+        segment_start,
+        old_segment: segment_text,
+        new_segment: String::from_utf16_lossy(&next),
+    };
+
+    // Make sure the user's app is active (normally it never stopped being:
+    // the overlay is a non-activating panel).
+    let pid = element.pid().ok_or("The text field's app is gone")?;
+    let app = AxElement(unsafe { AXUIElementCreateApplication(pid) });
+    app.set("AXFrontmost", CFBoolean::true_value().as_CFTypeRef());
+
+    match model {
+        TextModel::Value => replace_via_value(element, &edit),
+        TextModel::Markers | TextModel::Ranged => replace_via_typing(element, model, pid, &edit),
+    }
+}
+
+struct Edit<'a> {
+    /// Absolute span in the field (UTF-16).
+    span: CFRange,
+    original: String,
+    replacement: &'a str,
+    inserted: isize,
+    segment_start: usize,
+    old_segment: &'a str,
+    new_segment: String,
+}
+
+impl Edit<'_> {
+    fn segment_reads(&self, element: &AxElement, model: TextModel, expected: &str) -> bool {
+        read_range(element, model, self.segment_start, expected.encode_utf16().count()).as_deref()
+            == Some(expected)
+    }
+}
+
+fn replace_via_value(element: &AxElement, edit: &Edit) -> Result<(), String> {
+    let caret = selection(element, TextModel::Value);
+
+    // Preferred path: select the span and replace only the selection. This
+    // keeps rich-text formatting and the app's undo stack intact.
+    if set_selection(element, edit.span) {
+        let replacement_value = CFString::new(edit.replacement);
+        element.set(
+            "AXSelectedText",
+            replacement_value.as_concrete_TypeRef() as CFTypeRef,
+        );
+    }
+    if edit.segment_reads(element, TextModel::Value, &edit.new_segment) {
+        // Put the caret back where the user was typing (shifted by the
+        // length change) instead of after the replaced span.
+        if let Some(caret) = caret {
+            set_selection(element, shift_selection(caret, edit.span, edit.inserted));
+        }
+        return Ok(());
+    }
+    if !edit.segment_reads(element, TextModel::Value, edit.old_segment) {
+        return Err("The text changed while the suggestion was applied".into());
+    }
+    // Fallback: the app ignored the selection edit; write the whole value.
+    // Only safe when AXValue really is the whole content — otherwise writing
+    // it back would delete everything that was not read.
+    let current = element.string("AXValue").ok_or("The text field is no longer available")?;
+    if !is_complete_value(element, &current) {
+        return Err("This app does not allow replacing text".into());
+    }
+    let mut units: Vec<u16> = current.encode_utf16().collect();
+    let (from, to) = (
+        edit.span.location as usize,
+        (edit.span.location + edit.span.length) as usize,
+    );
+    units.splice(from..to, edit.replacement.encode_utf16());
+    let value = CFString::new(&String::from_utf16_lossy(&units));
+    match element.set("AXValue", value.as_concrete_TypeRef() as CFTypeRef) {
+        K_AX_ERROR_SUCCESS => Ok(()),
+        error => Err(format!("macOS rejected the text replacement (AX error {error})")),
+    }
+}
+
+/// Editors that do not let us set the selected text (WebKit, Word): select the
+/// span, then type the replacement into the app. Every step is verified,
+/// because typed keys go wherever the keyboard focus is.
+fn replace_via_typing(element: &AxElement, model: TextModel, pid: i32, edit: &Edit) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    // If the app was just re-activated, focus returns asynchronously.
+    let focused = (0..12).any(|attempt| {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(25));
+        }
+        focused_element().is_some_and(|focused| focused.is_same(element))
+    });
+    if !focused {
+        return Err("Click back into the text field, then apply the suggestion".into());
+    }
+    let caret = selection(element, model);
+    let span_end = edit.span.location + edit.span.length;
+    if read_range(element, model, edit.span.location as usize, edit.span.length as usize).as_deref()
+        != Some(edit.original.as_str())
+    {
+        return Err("Could not locate the suggestion in the field".into());
+    }
+    let selected = match model {
+        TextModel::Markers => marker_range(element, edit.span.location, span_end).is_some_and(|markers| {
+            element.set("AXSelectedTextMarkerRange", markers.as_CFTypeRef()) == K_AX_ERROR_SUCCESS
+        }),
+        _ => set_selection(element, edit.span),
+    };
+    if !selected {
+        return Err("The app did not allow selecting the text".into());
+    }
+    type_text(pid, edit.replacement);
+    // The app handles the typed events asynchronously.
+    for attempt in 0..40 {
+        thread::sleep(Duration::from_millis(25));
+        if edit.segment_reads(element, model, &edit.new_segment) {
+            if let Some(caret) = caret {
+                let caret = shift_selection(caret, edit.span, edit.inserted);
+                match model {
+                    TextModel::Markers => set_marker_selection(element, caret),
+                    _ => set_selection(element, caret),
+                };
+            }
+            eprintln!(
+                "[emendo] replace-typed verified after {:?} ({} polls)",
+                started.elapsed(),
+                attempt + 1
+            );
+            return Ok(());
+        }
+    }
+    Err("The app did not accept the replacement".into())
+}
+
+/// Reads the whole text of the remembered field (for "check whole document").
+pub fn read_target_text() -> Result<String, String> {
+    let target = TARGET.lock().map_err(|_| "target mutex poisoned")?;
+    let element = target.as_ref().ok_or("No focused text field was found")?;
+    let model = text_model(element).ok_or("The text field is no longer available")?;
+    read_all(element, model).ok_or_else(|| "Could not read the document text".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{paragraph_around, shift_selection, CFRange};
+
+    fn range(location: isize, length: isize) -> (isize, isize) {
+        let r = shift_selection(CFRange { location, length }, CFRange { location: 10, length: 4 }, 6);
+        (r.location, r.length)
+    }
+
+    #[test]
+    fn keeps_caret_before_shifts_after_and_collapses_inside_replaced_span() {
+        assert_eq!(range(3, 0), (3, 0));
+        assert_eq!(range(10, 0), (10, 0));
+        assert_eq!(range(14, 0), (16, 0));
+        assert_eq!(range(20, 2), (22, 2));
+        assert_eq!(range(12, 0), (16, 0));
+    }
+
+    #[test]
+    fn finds_the_paragraph_around_the_caret() {
+        let text = "Erster Absatz.\rZweiter Absatz hier.\rDritter.";
+        let second = paragraph_around(text, 0, 20);
+        assert_eq!((second.start, second.text.as_str()), (15, "Zweiter Absatz hier."));
+        // Caret at the very end of a paragraph (just before the separator).
+        assert_eq!(paragraph_around(text, 0, 35).text, "Zweiter Absatz hier.");
+        assert_eq!(paragraph_around(text, 0, 0).text, "Erster Absatz.");
+        assert_eq!(paragraph_around(text, 0, 44).text, "Dritter.");
+    }
+
+    #[test]
+    fn paragraph_offsets_include_the_window_start_and_count_utf16() {
+        // "😀" is two UTF-16 units; Word table cells end with \u{7}.
+        let window = "a😀b\u{7}Zelle zwei\nnext";
+        let cell = paragraph_around(window, 1000, 1007);
+        assert_eq!((cell.start, cell.text.as_str()), (1005, "Zelle zwei"));
+    }
+}

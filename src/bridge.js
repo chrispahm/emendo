@@ -1,0 +1,117 @@
+// Thin wrapper around the Tauri API. Outside Tauri (a plain browser tab on the
+// Vite dev server) it switches to a mock so the UI can be iterated on visually:
+//
+//   http://127.0.0.1:1420/?window=overlay            badge with sample issues
+//   http://127.0.0.1:1420/?window=overlay&dir=up      card opening upwards
+//   http://127.0.0.1:1420/?window=overlay&issues=0    "looks good" state
+//   …&long  "check whole document" button, …&progress  document progress,
+//   …&checking  spinner, …&error=Text  error line
+//   http://127.0.0.1:1420/?window=main                settings window
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { emit as tauriEmit, emitTo as tauriEmitTo, listen as tauriListen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+
+export const isTauri = "__TAURI_INTERNALS__" in window;
+const params = new URLSearchParams(location.search);
+
+export const windowLabel = isTauri ? getCurrentWindow().label : params.get("window") || "main";
+
+const mockListeners = new Map();
+
+const SAMPLE_TEXT = "Ich habe das gestern gemacht weil ich zeit hatte. Das Ergebniss war gut.";
+const SAMPLE_ISSUES = [
+  { start: 28, end: 33, message: "Vor einem Nebensatz mit „weil“ steht ein Komma.", replacement: ", weil", category: "punctuation" },
+  { start: 38, end: 42, message: "Substantive werden großgeschrieben.", replacement: "Zeit", category: "spelling" },
+  { start: 54, end: 63, message: "„Ergebnis“ schreibt man mit einem s.", replacement: "Ergebnis", category: "spelling" },
+];
+
+function mockOverlayPayload() {
+  const count = Number(params.get("issues") ?? SAMPLE_ISSUES.length);
+  const issues = SAMPLE_ISSUES.slice(0, count).map((issue) => ({ ...issue, segmentStart: 0, segmentText: SAMPLE_TEXT }));
+  const longDocument = params.has("long");
+  return {
+    issues,
+    checking: params.has("checking"),
+    progress: params.has("progress") ? { done: 12, total: 268 } : null,
+    canCheckDocument: longDocument,
+    error: params.get("error"),
+    hasText: true,
+    fieldBounds: { x: 0, y: 0, width: 0, height: 0 },
+  };
+}
+
+const mockCommands = {
+  get_config: () => ({ base_url: "http://127.0.0.1:8103/v1/", model: "mock-model", api_key: "", debounce_ms: 450, temperature: 0.1 }),
+  save_config: ({ config }) => config,
+  get_accessibility_status: () => true,
+  get_process_path: () => "(browser mock)",
+  check_text: () => ({ issues: SAMPLE_ISSUES }),
+  read_field_text: () => SAMPLE_TEXT,
+  apply_fix: () => null,
+  show_overlay: () => null,
+  hide_overlay: () => null,
+  refresh_field: () => null,
+  open_accessibility_settings: () => null,
+  set_overlay_expanded: ({ expanded, cardHeight }) => {
+    // Same geometry as overlay_frame() in lib.rs, for the fixed mock field.
+    const style = getComputedStyle(document.documentElement);
+    const css = (name) => parseFloat(style.getPropertyValue(name));
+    const [pad, badge, inset, cardWidth] = [css("--pad"), css("--badge"), css("--card-inset"), css("--card-width")];
+    const field = document.querySelector(".mock-field").getBoundingClientRect();
+    const badgeX = field.right - 6 - badge;
+    const badgeY = field.bottom - 6 - badge;
+    const direction = params.get("dir") || "down";
+    const height = Math.min(cardHeight, css("--card-max-height"));
+    const frame = expanded
+      ? {
+          left: badgeX + badge + inset + pad - (cardWidth + 2 * pad),
+          top: direction === "down" ? badgeY - inset - pad : badgeY + badge + inset + pad - (height + 2 * pad),
+          width: cardWidth + 2 * pad,
+          height: height + 2 * pad,
+        }
+      : { left: badgeX - pad, top: badgeY - pad, width: badge + 2 * pad, height: badge + 2 * pad };
+    Object.assign(document.querySelector("#mock-window").style, Object.fromEntries(Object.entries(frame).map(([k, v]) => [k, `${v}px`])));
+    return direction;
+  },
+};
+
+export async function invoke(command, args = {}) {
+  if (isTauri) return tauriInvoke(command, args);
+  console.info("[mock] invoke", command, args);
+  const handler = mockCommands[command];
+  if (!handler) throw new Error(`No mock for ${command}`);
+  return handler(args);
+}
+
+export async function listen(event, handler) {
+  if (isTauri) return tauriListen(event, handler);
+  mockListeners.set(event, handler);
+  return () => mockListeners.delete(event);
+}
+
+export async function emit(event, payload) {
+  if (isTauri) return tauriEmit(event, payload);
+  console.info("[mock] emit", event, payload);
+}
+
+export async function emitTo(target, event, payload) {
+  if (isTauri) return tauriEmitTo(target, event, payload);
+  console.info("[mock] emitTo", target, event, payload);
+}
+
+/** Wraps the overlay in a fake desktop and feeds it sample data. */
+export function mountOverlayMock() {
+  if (isTauri) return;
+  document.body.classList.add("mock");
+  const app = document.querySelector("#app");
+  const desktop = document.createElement("div");
+  desktop.className = "mock-desktop";
+  desktop.innerHTML = `
+    <div class="mock-field">${SAMPLE_TEXT}</div>
+    <div id="mock-window" class="mock-window"></div>
+  `;
+  document.body.prepend(desktop);
+  desktop.querySelector("#mock-window").append(app);
+  mockCommands.set_overlay_expanded({ expanded: false, cardHeight: 0 });
+  mockListeners.get("overlay-state")?.({ payload: mockOverlayPayload() });
+}

@@ -1,0 +1,137 @@
+:root {
+  color: #e8eef7;
+  background: #11151d;
+  font-family: -apple-system, BlinkMacSystemFont, "Avenir Next", "Helvetica Neue", sans-serif;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 100%; min-height: 100vh; background: radial-gradient(circle at 20% 0%, #273f4b 0%, transparent 38%), #11151d; }
+button, input { font: inherit; }
+button { cursor: pointer; }
+
+.settings-shell { max-width: 760px; margin: 0 auto; padding: 52px 54px 64px; }
+.hero { margin-bottom: 28px; }
+.eyebrow, .section-label { color: #9cb5b5; font-size: 11px; letter-spacing: .16em; font-weight: 700; }
+.eyebrow { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+.live-dot { width: 8px; height: 8px; border-radius: 50%; background: #8ee6bd; box-shadow: 0 0 0 4px rgba(142,230,189,.12); }
+h1, h2, p { margin-top: 0; }
+h1 { margin-bottom: 14px; max-width: 560px; font: 700 39px/1.05 "Avenir Next", -apple-system, BlinkMacSystemFont, sans-serif; letter-spacing: -.04em; }
+h2 { margin-bottom: 6px; font: 600 16px/1.2 "Avenir Next", -apple-system, BlinkMacSystemFont, sans-serif; }
+.hero-copy { max-width: 560px; color: #a6b2c4; font-size: 15px; line-height: 1.6; }
+.card { margin-top: 16px; padding: 22px; border: 1px solid rgba(183, 204, 223, .13); border-radius: 18px; background: rgba(31, 39, 51, .84); box-shadow: 0 18px 45px rgba(0,0,0,.18); }
+.permission-card { display: flex; gap: 16px; }
+.card-icon { flex: 0 0 42px; height: 42px; display: grid; place-items: center; border-radius: 13px; color: #a5edc9; background: rgba(111, 213, 171, .13); font-size: 24px; }
+.card-content { flex: 1; }
+.card-heading-row { display: flex; align-items: start; justify-content: space-between; gap: 16px; }
+.card p, .guide-card p { margin-bottom: 15px; color: #9eabbc; font-size: 13px; line-height: 1.5; }
+.process-path { max-width: 560px; overflow: hidden; margin-top: -7px; color: #718095 !important; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px !important; line-height: 1.4 !important; text-overflow: ellipsis; white-space: nowrap; }
+.badge { padding: 5px 9px; border-radius: 999px; color: #f7d898; background: rgba(247,216,152,.1); font-size: 11px; font-weight: 700; white-space: nowrap; }
+.badge.success { color: #9debc2; background: rgba(157,235,194,.1); }
+.badge.warning { color: #f7d898; background: rgba(247,216,152,.1); }
+.button { border: 0; border-radius: 10px; padding: 10px 14px; color: #dfe8f5; font-size: 12px; font-weight: 700; transition: transform .15s, background .15s; }
+.button:hover { transform: translateY(-1px); }
+.button.secondary { background: #303b4a; }
+.button.primary { color: #10211d; background: #a5edc9; }
+.section-label { margin-bottom: 16px; color: #779294; }
+.config-form { display: grid; gap: 15px; }
+label { display: grid; gap: 7px; color: #aeb9c9; font-size: 12px; font-weight: 600; }
+.muted { color: #728095; font-size: 11px; font-weight: 400; }
+input { width: 100%; border: 1px solid #3a4759; border-radius: 9px; outline: none; padding: 11px 12px; color: #ecf1f7; background: #18202b; font-size: 13px; }
+input:focus { border-color: #91dbbd; box-shadow: 0 0 0 3px rgba(145, 219, 189, .1); }
+.form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.form-footer { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-top: 3px; }
+.status-copy { margin: 0; color: #738399; font-size: 12px; }
+.guide-card { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+.guide-card p { max-width: 500px; margin-bottom: 0; }
+.shortcut { display: flex; gap: 8px; align-items: center; padding: 11px 13px; border: 1px solid #3a4759; border-radius: 10px; color: #c5d2de; font-size: 12px; white-space: nowrap; }
+.shortcut span { color: #687789; }
+.diagnostics-card h2 { margin-bottom: 5px; }
+.diagnostics-copy { margin-bottom: 15px; color: #8290a2; font-size: 12px; line-height: 1.45; }
+.diagnostics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 0; }
+.diagnostics-grid div { min-width: 0; padding: 10px; border: 1px solid rgba(183, 204, 223, .1); border-radius: 10px; background: rgba(15, 21, 29, .36); }
+.diagnostics-grid dt { margin-bottom: 5px; color: #748298; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.diagnostics-grid dd { overflow: hidden; margin: 0; color: #c9d5e2; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.35; text-overflow: ellipsis; white-space: nowrap; }
+.diagnostics-actions { display: flex; align-items: center; gap: 10px; margin-top: 14px; color: #748298; font-size: 11px; }
+
+/* ---------- Floating overlay ----------
+   Geometry mirrors the constants in src-tauri/src/lib.rs (BADGE_SIZE,
+   WINDOW_PAD, CARD_INSET, CARD_WIDTH, CARD_MAX_HEIGHT). The native window is
+   exactly the badge (collapsed) or the card (expanded) plus --pad of
+   transparent margin for the shadow. */
+:root {
+  --badge: 26px;
+  --pad: 10px;
+  --card-inset: 6px;
+  --card-width: 320px;
+  --card-max-height: 440px;
+  --tone-issues: #f2b35e;
+  --tone-issues-ink: #2a1a05;
+  --tone-clean: #7fdcae;
+  --tone-clean-ink: #0d2419;
+  --overlay-surface: rgba(24, 31, 38, .97);
+  --overlay-line: rgba(183, 233, 213, .16);
+}
+
+html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; overflow: hidden; background: transparent; }
+.overlay-root { position: fixed; inset: 0; color: #e9f4f0; font-size: 12px; user-select: none; -webkit-user-select: none; }
+
+.overlay-badge { display: grid; place-items: center; width: var(--badge); height: var(--badge); padding: 0; border: 0; border-radius: 50%; color: var(--tone-issues-ink); background: var(--tone-issues); font-size: 12px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; }
+.overlay-root > .overlay-badge { position: absolute; top: var(--pad); left: var(--pad); box-shadow: 0 0 0 2px rgba(17, 21, 29, .9), 0 4px 12px rgba(0, 0, 0, .35); transition: transform .12s ease; }
+.overlay-root > .overlay-badge:hover { transform: scale(1.08); }
+.overlay-root[data-tone="clean"] .overlay-badge { color: var(--tone-clean-ink); background: var(--tone-clean); }
+/* Re-checking: keep the badge's colour, swap its content for a spinner. */
+.overlay-root[data-checking="true"] .overlay-badge { color: transparent; }
+.overlay-root[data-checking="true"] .overlay-badge::after { content: ""; position: absolute; inset: 6px; border: 2px solid rgba(17, 21, 29, .25); border-top-color: rgba(17, 21, 29, .8); border-radius: 50%; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* The card is always laid out at its real width so its height can be measured
+   before the native window grows; it is only moved on-screen when expanded. */
+.overlay-card { position: absolute; top: 0; left: -10000px; display: flex; flex-direction: column; width: var(--card-width); max-height: var(--card-max-height); overflow: hidden; border: 1px solid var(--overlay-line); border-radius: 14px; background: var(--overlay-surface); box-shadow: 0 12px 30px rgba(0, 0, 0, .38); visibility: hidden; }
+.overlay-root[data-mode="expanded"] .overlay-card { inset: var(--pad); width: auto; max-height: none; visibility: visible; animation: card-in .14s ease-out; }
+.overlay-root .overlay-card.measuring { inset: auto; top: 0; height: auto; max-height: var(--card-max-height); width: var(--card-width); }
+.overlay-root[data-mode="expanded"] > .overlay-badge, .overlay-root[data-mode="resizing"] > * { visibility: hidden; }
+.overlay-root[data-direction="up"] .overlay-card { flex-direction: column-reverse; }
+@keyframes card-in { from { opacity: 0; transform: translateY(-4px); } }
+.overlay-root[data-direction="up"][data-mode="expanded"] .overlay-card { animation-name: card-in-up; }
+@keyframes card-in-up { from { opacity: 0; transform: translateY(4px); } }
+
+.card-header { display: flex; flex: none; align-items: center; gap: 10px; padding: var(--card-inset); padding-left: 12px; }
+.card-title { flex: 1; font-size: 12px; font-weight: 700; }
+.overlay-badge.static { position: relative; flex: none; }
+
+.suggestions { display: grid; flex: 1; align-content: start; gap: 6px; min-height: 0; margin: 0; padding: 0 8px 8px; overflow-y: auto; list-style: none; }
+.overlay-root[data-direction="up"] .suggestions { padding: 8px 8px 0; }
+.suggestion { padding: 9px 10px; border-radius: 10px; background: rgba(255, 255, 255, .045); }
+.suggestion-meta { margin-bottom: 6px; color: #8ba69f; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.suggestion p { margin: 6px 0 0; color: #b9c8c5; font-size: 12px; line-height: 1.4; }
+.replacement { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 6px; max-width: 100%; border: 0; border-radius: 7px; padding: 6px 9px; color: inherit; background: rgba(127, 220, 174, .12); font-size: 13px; text-align: left; }
+.replacement:hover { background: rgba(127, 220, 174, .24); }
+.replacement del { color: #f0a59a; text-decoration-color: rgba(240, 165, 154, .7); }
+.replacement ins { color: #b4f1d2; font-weight: 700; text-decoration: none; }
+.replacement.failed { cursor: not-allowed; background: rgba(240, 165, 154, .12); }
+.replacement.failed ins { color: #9faaa5; }
+.card-more { padding: 4px 10px 2px; color: #8ba69f; font-size: 11px; }
+.card-error { flex: none; margin: 0; padding: 0 12px 8px; color: #f0a59a; font-size: 11px; line-height: 1.35; }
+.card-footer { flex: none; padding: 0 8px 8px; }
+.overlay-root[data-direction="up"] .card-footer { padding: 8px 8px 0; }
+.card-action { width: 100%; border: 1px solid var(--overlay-line); border-radius: 8px; padding: 7px 10px; color: #d7e2e0; background: rgba(255, 255, 255, .04); font-size: 12px; font-weight: 600; }
+.card-action:hover { background: rgba(255, 255, 255, .09); }
+.card-empty { flex: 1; margin: 0; padding: 0 12px 12px; color: #9eb0ad; }
+.overlay-root[data-direction="up"] .card-empty { padding: 12px 12px 0; }
+
+/* ---------- Browser mock (Vite dev server without Tauri) ---------- */
+body.mock { background: repeating-conic-gradient(#1a2029 0% 25%, #151a22 0% 50%) 0 0 / 24px 24px; }
+.mock-desktop { position: fixed; inset: 0; }
+.mock-field { position: absolute; top: 260px; left: 120px; width: 460px; height: 120px; padding: 12px 14px; border: 1px solid #3a4759; border-radius: 8px; color: #222; background: #f6f6f3; font-size: 14px; line-height: 1.5; }
+.mock-window { position: absolute; outline: 1px dashed rgba(255, 255, 255, .25); }
+.mock-window > .overlay-root { position: absolute; }
+
+@media (max-width: 680px) {
+  .settings-shell { padding: 34px 22px 48px; }
+  h1 { font-size: 32px; }
+  .guide-card, .form-footer { align-items: stretch; flex-direction: column; }
+  .form-row { grid-template-columns: 1fr; }
+  .diagnostics-grid { grid-template-columns: 1fr; }
+}

@@ -1,0 +1,5 @@
+# ~/Documents is synced by iCloud Drive, which creates "foo 2.rlib" conflict
+# copies inside Cargo's target dir and breaks incremental builds. iCloud skips
+# any folder ending in ".nosync".
+[build]
+target-dir = "src-tauri/target.nosync"

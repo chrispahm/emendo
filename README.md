@@ -1,0 +1,114 @@
+# Emendo
+
+**The in-house editor.** Spelling, grammar and style suggestions in any app — powered by your own LLM, so text never leaves your infrastructure.
+
+Emendo is for organisations where cloud writing assistants such as Grammarly are not allowed for data-protection reasons, but an on-premise LLM with an OpenAI-compatible API (vLLM, SGLang, Ollama, …) is available — companies, public authorities, research institutes. It is an early prototype and meant to become open source.
+
+The shell is Tauri; the shared frontend owns settings, the checking logic and the floating suggestion card, while each OS supplies an accessibility adapter behind the Rust platform boundary. macOS is implemented; Windows is planned.
+
+## Run the macOS MVP
+
+```bash
+npm install
+npm run dev:app
+```
+
+`scripts/dev-app.sh` is the fast dev loop:
+
+- starts Vite on `:1420` (if it isn't running) — both windows load the UI from it, so **frontend edits hot-reload** without rebuilding;
+- builds the Rust binary in Tauri dev mode (incremental, a few seconds);
+- wraps it in `~/Library/Developer/Emendo/Emendo Dev.app` (outside iCloud-synced folders, whose file provider breaks code signing) and **signs it with your Apple Development certificate** (override with `APPLE_SIGNING_IDENTITY`);
+- relaunches it via LaunchServices and writes native logs to `~/Library/Logs/Emendo/dev.log`.
+
+Re-run it after Rust changes; `npm run dev:app:stop` quits the app and the Vite server it started.
+
+In dev mode the webviews' `console.info/warn/error`, uncaught errors and pointer-downs are mirrored to `src-tauri/target.nosync/dev-app/webview.log` (via `src/devlog.js` and a small Vite middleware), next to the native log — handy when the overlay is hard to inspect with devtools.
+
+### Accessibility permission (one-time)
+
+macOS ties the Accessibility grant to the app's code signature. Ad-hoc signed builds (what `tauri dev`/`tauri build` produce without a certificate) are identified by their binary hash, so every rebuild looked like a new app and lost the permission. The dev bundle is signed with a stable identity instead, so the grant survives rebuilds:
+
+1. Run `npm run dev:app` once.
+2. **System Settings → Privacy & Security → Accessibility** → `+` → `⌘⇧G` → `~/Library/Developer/Emendo/Emendo Dev.app`, and enable it.
+
+Keep the bundle identifier (`org.emendo.app.dev`) and the signing identity unchanged, or macOS will ask again.
+
+### Iterating on the overlay in a browser
+
+With Vite running, open the overlay with mock data and no Tauri/Accessibility involved:
+
+- `http://127.0.0.1:1420/?window=overlay` — badge on a fake field; hover to expand
+- `…&dir=up` — card opening upwards, `…&issues=0` — "looks good" state
+- `http://127.0.0.1:1420/?window=main` — settings window
+
+### Build folder and iCloud
+
+`~/Documents` is synced by iCloud Drive, which created `foo 2.rlib` conflict copies in Cargo's `target/` and caused the "crate … required to be available in rlib format" errors. `.cargo/config.toml` therefore points Cargo at `src-tauri/target.nosync` (iCloud ignores `*.nosync`). The old `src-tauri/target/` can be deleted.
+
+## Overlay behaviour
+
+The overlay is a Grammarly-style badge in the bottom-right corner of the visible part of the focused field (clipped to its scroll view and window). Hovering or clicking it grows the window into a suggestion card that opens downwards, or upwards when there is no room, and is clamped to the display. The native window is always exactly the visible content, so it never blocks clicks on the app underneath. All geometry lives in `overlay_frame()` in `src-tauri/src/lib.rs` (unit-tested); the CSS variables in `src/styles.css` mirror its constants.
+
+The overlay window is converted into a non-activating `NSPanel` at startup (`make_overlay_panel()` in `platform/macos.rs`), so clicking a suggestion neither activates Emendo nor raises the settings window, and keyboard focus stays in the field you are typing in. Applying a suggestion selects the span and replaces only the selection (formatting and ⌘Z keep working) and then restores your caret.
+
+WebKit editors such as Apple Mail's compose body expose no text through `AXValue`; Emendo reads them through text markers and applies a suggestion by selecting the span via markers and typing the replacement into that app (after checking the field still has focus and the selected text matches). When macOS's system-wide accessibility element stops reporting focus (seen after unlocking the screen), the monitor asks the frontmost app directly.
+
+Hover is tracked natively (Rust polls the global cursor position while the overlay is visible), because WebKit receives no mouse-moved events while Emendo is not the active app — which is always the case while you type elsewhere. The field monitor follows the field when it scrolls or its window moves (without re-running the language check), ignores Emendo's own windows, and remembers the target element, so applying a suggestion still works after a click on the overlay moved focus.
+
+## Checking long texts
+
+Text is checked paragraph by paragraph (`src/checker.js`, in the main window):
+
+- Results are cached by paragraph text, so an edit only re-checks the paragraph that changed; applying a suggestion seeds the cache with the remaining suggestions, so nothing is re-checked.
+- The paragraph at the caret goes first. Consecutive unchecked paragraphs are batched (up to ~1,500 characters, 2 requests in parallel); a batch that fails is retried paragraph by paragraph.
+- Fields up to 10,000 characters are checked completely. Longer documents are only checked at the caret; **Check whole document** in the card reads the full text once and queues every paragraph.
+- State is kept per field (app, window, role), so switching apps does not lose a whole-document check.
+
+The native monitor (`platform/macos.rs`) knows three ways apps expose text, all in UTF-16 offsets:
+
+| Model | Apps | Read | Replace |
+|---|---|---|---|
+| `Value` | AppKit (TextEdit, Notes, …) | `AXValue` | select + `AXSelectedText` |
+| `Markers` | WebKit (Mail compose) | text markers | select via markers + typed keys |
+| `Ranged` | Word | `AXNumberOfCharacters` + `AXStringForRange` | select range + typed keys |
+
+Fields longer than 50,000 characters only report the paragraph around the caret on each poll. Word truncates `AXValue` to 250 characters, reports the caret only on the text piece of the current page (`AXSharedTextUIElements`), and gives meaningless frames, so the badge anchors to the document's scroll view. A replacement is only written after the paragraph reads exactly as it was checked.
+
+Measured on a 26-page Word document (104,000 characters): an edit sends one request with the edited paragraph; a whole-document check takes 92 requests and about 45 s against Qwen3.8-27B.
+
+## Debug field detection and the floating card
+
+The main window now includes a **Debug status** panel. Its stages mean:
+
+- **Focused field** and **Field event** update when macOS returns an eligible text element.
+- **Language check** shows the debounce, backend response, issue count, or the exact failure.
+- **Floating card** shows the requested screen position and whether the overlay webview rendered the event.
+
+The Terminal output intentionally logs only roles, character counts, coordinates, HTTP status, and issue counts—not the text itself. Lines beginning with `[emendo]` identify the same stages in the native monitor and backend/overlay commands.
+
+Follow the native log with `tail -f ~/Library/Logs/Emendo/dev.log`.
+
+The default backend is `http://localhost:8000/v1/` (the default port of vLLM and SGLang). With the model ID left empty, Emendo uses the first model the server lists under `/v1/models`.
+
+Both are editable in the app. The app sends a debounced OpenAI-compatible `POST /chat/completions` request and expects a JSON issue list where each issue quotes the `original` text span (with a little context) and its `replacement`. LLMs cannot count characters reliably — the model's own offsets were 3–6 characters off — so `resolve_issues()` in `lib.rs` locates each `original` in the text itself and drops issues it cannot find instead of applying them at a wrong position. Requests send `chat_template_kwargs: {"enable_thinking": false}` (vLLM/SGLang): with thinking enabled, Qwen3-style models spent the whole token budget reasoning on longer texts, returned no JSON and were ~5× slower.
+
+## Current scope
+
+- macOS Accessibility monitoring via `AXUIElement` polling
+- secure text fields excluded
+- debounced, cached paragraph-level checks; whole-document check on demand
+- always-on-top floating badge + suggestion card
+- accept-and-replace via the selection (keeps formatting and undo), falling back to a whole-field update
+- configurable endpoint, model, API key, debounce, and temperature
+- shared Tauri shell ready for the Windows UI Automation adapter
+
+Windows currently builds through the unsupported platform adapter but does not monitor fields yet. The next platform implementation belongs in `src-tauri/src/platform/windows.rs`, using UI Automation `TextPattern`/`ValuePattern` while keeping the frontend event and command contract unchanged.
+
+## Validation
+
+```bash
+npm run build
+cargo check --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path src-tauri/Cargo.toml -- --list
+npm run tauri build -- --debug
+```
