@@ -55,6 +55,12 @@ WebKit editors such as Apple Mail's compose body expose no text through `AXValue
 
 Hover is tracked natively (Rust polls the global cursor position while the overlay is visible), because WebKit receives no mouse-moved events while Emendo is not the active app — which is always the case while you type elsewhere. The field monitor follows the field when it scrolls or its window moves (without re-running the language check), ignores Emendo's own windows, and remembers the target element, so applying a suggestion still works after a click on the overlay moved focus.
 
+## Categories and underlines
+
+What the model checks for is configured as **categories** in the settings window: each has a name, a colour, a prompt that is sent to the model, and an on/off switch. The defaults are *Correctness* (red), *Clarity* (blue, may rewrite whole sentences) and *Style & tone* (purple); custom categories can be added. Changing them clears the result cache.
+
+Suggestions are underlined in the category's colour directly in the app you type in. A second click-through, non-activating panel lies over the visible part of the field; the native side asks the app for the screen rectangle of each suggestion (`AXBoundsForRange`, or `AXBoundsForTextMarkerRange` in WebKit), splits multi-line spans into one rectangle per line, and refreshes them every 200 ms so they follow scrolling. Resting the cursor on an underline opens the card for just that suggestion next to the word, with *Ignore* to dismiss it. Verified to match the apps' own word positions in TextEdit, Mail and Word; apps that report no usable bounds simply get no underlines and keep the badge.
+
 ## Checking long texts
 
 Text is checked paragraph by paragraph (`src/checker.js`, in the main window):

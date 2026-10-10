@@ -41,6 +41,20 @@ label { display: grid; gap: 7px; color: #aeb9c9; font-size: 12px; font-weight: 6
 input { width: 100%; border: 1px solid #3a4759; border-radius: 9px; outline: none; padding: 11px 12px; color: #ecf1f7; background: #18202b; font-size: 13px; }
 input:focus { border-color: #91dbbd; box-shadow: 0 0 0 3px rgba(145, 219, 189, .1); }
 .form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.categories { display: grid; gap: 10px; margin: 4px 0 0; padding: 14px; border: 1px solid #3a4759; border-radius: 12px; }
+.categories legend { padding: 0 6px; color: #aeb9c9; font-size: 12px; font-weight: 600; }
+.category-list { display: grid; gap: 10px; }
+.category-row { display: grid; gap: 6px; padding: 10px; border-radius: 10px; background: rgba(15, 21, 29, .36); }
+.category-head { display: flex; align-items: center; gap: 8px; }
+.category-head input[type="text"] { flex: 1; }
+.category-head input[type="color"] { flex: none; width: 34px; height: 34px; padding: 3px; cursor: pointer; }
+.toggle { display: flex; align-items: center; gap: 6px; font-weight: 500; white-space: nowrap; }
+.toggle input { width: auto; }
+.remove-category { flex: none; width: 30px; height: 30px; border: 0; border-radius: 8px; color: #aeb9c9; background: transparent; font-size: 18px; }
+.remove-category:hover { color: #f0a59a; background: rgba(240, 165, 154, .1); }
+textarea { width: 100%; resize: vertical; border: 1px solid #3a4759; border-radius: 9px; outline: none; padding: 9px 11px; color: #ecf1f7; background: #18202b; font: inherit; font-size: 12px; line-height: 1.45; }
+textarea:focus { border-color: #91dbbd; box-shadow: 0 0 0 3px rgba(145, 219, 189, .1); }
+#add-category { justify-self: start; }
 .form-footer { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-top: 3px; }
 .status-copy { margin: 0; color: #738399; font-size: 12px; }
 .guide-card { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
@@ -104,6 +118,7 @@ html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; ove
 .suggestions { display: grid; flex: 1; align-content: start; gap: 6px; min-height: 0; margin: 0; padding: 0 8px 8px; overflow-y: auto; list-style: none; }
 .overlay-root[data-direction="up"] .suggestions { padding: 8px 8px 0; }
 .suggestion { padding: 9px 10px; border-radius: 10px; background: rgba(255, 255, 255, .045); }
+.category-dot { display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; vertical-align: 1px; }
 .suggestion-meta { margin-bottom: 6px; color: #8ba69f; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
 .suggestion p { margin: 6px 0 0; color: #b9c8c5; font-size: 12px; line-height: 1.4; }
 .replacement { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 6px; max-width: 100%; border: 0; border-radius: 7px; padding: 6px 9px; color: inherit; background: rgba(127, 220, 174, .12); font-size: 13px; text-align: left; }
@@ -120,6 +135,22 @@ html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; ove
 .card-action:hover { background: rgba(255, 255, 255, .09); }
 .card-empty { flex: 1; margin: 0; padding: 0 12px 12px; color: #9eb0ad; }
 .overlay-root[data-direction="up"] .card-empty { padding: 12px 12px 0; }
+
+/* A card opened from an underlined word shows just that suggestion. */
+.overlay-root[data-anchored="true"] .card-header,
+.overlay-root[data-anchored="true"] .card-footer,
+.overlay-root[data-anchored="true"] .card-more { display: none; }
+.overlay-root[data-anchored="true"] .suggestions { padding: 8px; }
+.overlay-root[data-anchored="true"] .suggestion { background: transparent; }
+.ignore { margin-top: 6px; border: 0; padding: 2px 0; color: #8ba69f; background: transparent; font-size: 11px; }
+.ignore:hover { color: #d7e2e0; text-decoration: underline; }
+
+/* ---------- Underline layer (click-through window over the field) ---------- */
+html.underline-window, html.underline-window body { min-height: 0; height: 100%; overflow: hidden; background: transparent; }
+.underline-root { position: fixed; inset: 0; pointer-events: none; }
+.mark { position: absolute; border-radius: 3px; transition: background-color .12s; }
+.mark::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 1px; background: var(--mark); }
+.mark.hovered { background: color-mix(in srgb, var(--mark) 18%, transparent); }
 
 /* ---------- Browser mock (Vite dev server without Tauri) ---------- */
 body.mock { background: repeating-conic-gradient(#1a2029 0% 25%, #151a22 0% 50%) 0 0 / 24px 24px; }

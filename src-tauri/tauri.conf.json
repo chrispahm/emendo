@@ -35,7 +35,22 @@
         "resizable": false,
         "skipTaskbar": true,
         "focus": false,
-        "acceptFirstMouse": true
+        "acceptFirstMouse": true,
+        "shadow": false
+      },
+      {
+        "label": "underlines",
+        "title": "Emendo Underlines",
+        "width": 100,
+        "height": 100,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "focus": false,
+        "shadow": false
       }
     ],
     "security": {

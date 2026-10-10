@@ -18,6 +18,8 @@ const MAX_PARALLEL = 2;
 const CACHE_LIMIT = 5_000;
 /** Fields whose state (e.g. a whole-document check) survives switching apps. */
 const REMEMBERED_FIELDS = 8;
+/** Long documents: only underline suggestions this close to the caret. */
+const UNDERLINE_WINDOW = 6_000;
 
 // Keep in sync with is_paragraph_separator() in src-tauri/src/platform/macos.rs.
 const SEPARATORS = new Set(["\n", "\r", "\u0007", "\u000c", " "]);
@@ -50,6 +52,10 @@ export function createChecker({ debounceMs, onChange }) {
   // Paragraphs of a batch that failed (e.g. the model's answer was cut off)
   // are retried one by one before giving up on them.
   const solo = new Set();
+  // Suggestions the user dismissed, keyed by paragraph text and span, so they
+  // stay dismissed when the paragraph moves.
+  const ignored = new Set();
+  const ignoreKey = (paragraphText, issue) => `${paragraphText}\u0000${issue.start}:${issue.end}:${issue.replacement}`;
   const docs = new Map(); // field key -> state, most recently used last
   let doc = null;
   let timer = null;
@@ -212,13 +218,35 @@ export function createChecker({ debounceMs, onChange }) {
       onChange();
     },
 
+    /** The user dismissed a suggestion. */
+    ignore({ segmentText, start, end, replacement }) {
+      ignored.add(ignoreKey(segmentText, { start, end, replacement }));
+      onChange();
+    },
+
+    /** Drops all results, e.g. after the category prompts changed. */
+    clearCache() {
+      cache.clear();
+      failed.clear();
+      solo.clear();
+      clearTimeout(timer);
+      timer = setTimeout(pump, 0);
+      onChange();
+    },
+
     /** What the overlay shows. */
     view() {
       if (!doc) return null;
       const issues = [];
       for (const paragraph of doc.paragraphs) {
         for (const issue of cache.get(paragraph.text) || []) {
-          issues.push({ ...issue, segmentStart: paragraph.start, segmentText: paragraph.text });
+          if (ignored.has(ignoreKey(paragraph.text, issue))) continue;
+          issues.push({
+            ...issue,
+            key: `${paragraph.start}:${issue.start}:${issue.end}`,
+            segmentStart: paragraph.start,
+            segmentText: paragraph.text,
+          });
         }
       }
       // Suggestions at the caret first, then in document order.
@@ -226,8 +254,15 @@ export function createChecker({ debounceMs, onChange }) {
       issues.sort((a, b) => atCaret(a) - atCaret(b) || a.segmentStart + a.start - (b.segmentStart + b.start));
       const checkable = scope().filter((p) => isCheckable(p.text));
       const done = checkable.filter((p) => cache.has(p.text)).length;
+      const nearCaret = (issue) => doc.full || doc.caret == null || Math.abs(issue.segmentStart + issue.start - doc.caret) < UNDERLINE_WINDOW;
       return {
         issues,
+        underlines: issues.filter(nearCaret).map((issue) => ({
+          key: issue.key,
+          start: issue.segmentStart + issue.start,
+          end: issue.segmentStart + issue.end,
+          category: issue.category,
+        })),
         checking: pending.size > 0 || (timer !== null && checkable.some(wanted)),
         progress: doc.wholeDocument ? { done, total: checkable.length } : null,
         canCheckDocument: !doc.wholeDocument && !(doc.full && doc.length <= AUTO_CHECK_LIMIT),

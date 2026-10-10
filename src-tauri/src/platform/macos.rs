@@ -1159,6 +1159,104 @@ fn replace_via_typing(element: &AxElement, model: TextModel, pid: i32, edit: &Ed
     Err("The app did not accept the replacement".into())
 }
 
+fn cg_rect_value(value: CFType) -> Option<Rect> {
+    let bounds: CGRect = ax_value(value.as_CFTypeRef(), K_AX_VALUE_CGRECT_TYPE)?;
+    Some(Rect {
+        x: bounds.origin.x,
+        y: bounds.origin.y,
+        width: bounds.size.width,
+        height: bounds.size.height,
+    })
+}
+
+/// Screen bounds of `start..end` (UTF-16). For multi-line ranges the apps
+/// return one rectangle around all lines.
+fn range_bounds(element: &AxElement, model: TextModel, start: usize, end: usize) -> Option<Rect> {
+    let bounds = match model {
+        TextModel::Markers => {
+            let markers = marker_range(element, start as isize, end as isize)?;
+            cg_rect_value(element.param("AXBoundsForTextMarkerRange", markers.as_CFTypeRef())?)?
+        }
+        _ => bounds_for_range(
+            element.0,
+            CFRange {
+                location: start as isize,
+                length: (end - start) as isize,
+            },
+        )?,
+    };
+    // Word answers 1×1 rectangles for text outside the visible pages.
+    (bounds.width >= 2.0 && bounds.height >= 4.0).then_some(bounds)
+}
+
+/// One rectangle per line the range covers.
+fn line_rects(element: &AxElement, model: TextModel, start: usize, end: usize) -> Vec<Rect> {
+    let Some(whole) = range_bounds(element, model, start, end) else {
+        return Vec::new();
+    };
+    let single_line = range_bounds(element, model, start, (start + 1).min(end))
+        .is_none_or(|first| whole.height <= first.height * 1.6);
+    if single_line {
+        return vec![whole];
+    }
+    // Spans several lines: measure word by word and merge per line.
+    let Some(text) = read_range(element, model, start, end - start) else {
+        return vec![whole];
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut lines: Vec<Rect> = Vec::new();
+    let mut word_start = None;
+    for index in 0..=units.len() {
+        let is_space = index == units.len() || char::from_u32(units[index] as u32).is_some_and(char::is_whitespace);
+        match (is_space, word_start) {
+            (false, None) => word_start = Some(index),
+            (true, Some(from)) => {
+                word_start = None;
+                let Some(word) = range_bounds(element, model, start + from, start + index) else { continue };
+                match lines.iter_mut().find(|line| (line.y - word.y).abs() < word.height / 2.0) {
+                    Some(line) => {
+                        let right = line.right().max(word.right());
+                        let bottom = line.bottom().max(word.bottom());
+                        line.x = line.x.min(word.x);
+                        line.y = line.y.min(word.y);
+                        line.width = right - line.x;
+                        line.height = bottom - line.y;
+                    }
+                    None => lines.push(word),
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
+/// Rectangles (one per line) for each `(start, end)` span of the remembered
+/// field, limited to what is visible inside `clip`.
+pub fn span_rects(spans: &[(usize, usize)], clip: &Rect) -> Vec<Vec<Rect>> {
+    let Ok(target) = TARGET.lock() else {
+        return Vec::new();
+    };
+    let Some(element) = target.as_ref() else {
+        return Vec::new();
+    };
+    let Some(model) = text_model(element) else {
+        return Vec::new();
+    };
+    spans
+        .iter()
+        .map(|&(start, end)| {
+            if end <= start {
+                return Vec::new();
+            }
+            line_rects(element, model, start, end)
+                .into_iter()
+                .filter_map(|rect| rect.intersect(clip))
+                .collect()
+        })
+        .collect()
+}
+
 /// Reads the whole text of the remembered field (for "check whole document").
 pub fn read_target_text() -> Result<String, String> {
     let target = TARGET.lock().map_err(|_| "target mutex poisoned")?;

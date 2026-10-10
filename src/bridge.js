@@ -19,10 +19,15 @@ export const windowLabel = isTauri ? getCurrentWindow().label : params.get("wind
 const mockListeners = new Map();
 
 const SAMPLE_TEXT = "Ich habe das gestern gemacht weil ich zeit hatte. Das Ergebniss war gut.";
+const MOCK_CATEGORIES = [
+  { id: "correctness", name: "Correctness", color: "#e5484d", prompt: "Objective errors.", enabled: true },
+  { id: "clarity", name: "Clarity", color: "#3e7bfa", prompt: "Hard-to-read text.", enabled: true },
+  { id: "style", name: "Style & tone", color: "#8e4ec6", prompt: "Tone and consistency.", enabled: true },
+];
 const SAMPLE_ISSUES = [
-  { start: 28, end: 33, message: "Vor einem Nebensatz mit „weil“ steht ein Komma.", replacement: ", weil", category: "punctuation" },
-  { start: 38, end: 42, message: "Substantive werden großgeschrieben.", replacement: "Zeit", category: "spelling" },
-  { start: 54, end: 63, message: "„Ergebnis“ schreibt man mit einem s.", replacement: "Ergebnis", category: "spelling" },
+  { start: 28, end: 33, message: "Vor einem Nebensatz mit „weil“ steht ein Komma.", replacement: ", weil", category: "correctness" },
+  { start: 38, end: 42, message: "Substantive werden großgeschrieben.", replacement: "Zeit", category: "correctness" },
+  { start: 50, end: 72, message: "Kürzer und direkter formuliert.", replacement: "Das Ergebnis ist gut.", category: "clarity" },
 ];
 
 function mockOverlayPayload() {
@@ -31,6 +36,7 @@ function mockOverlayPayload() {
   const longDocument = params.has("long");
   return {
     issues,
+    categories: MOCK_CATEGORIES,
     checking: params.has("checking"),
     progress: params.has("progress") ? { done: 12, total: 268 } : null,
     canCheckDocument: longDocument,
@@ -41,7 +47,7 @@ function mockOverlayPayload() {
 }
 
 const mockCommands = {
-  get_config: () => ({ base_url: "http://127.0.0.1:8103/v1/", model: "mock-model", api_key: "", debounce_ms: 450, temperature: 0.1 }),
+  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES }),
   save_config: ({ config }) => config,
   get_accessibility_status: () => true,
   get_process_path: () => "(browser mock)",

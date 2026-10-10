@@ -17,6 +17,16 @@ impl Rect {
     pub fn bottom(&self) -> f64 {
         self.y + self.height
     }
+    pub fn union(&self, other: &Rect) -> Rect {
+        let x = self.x.min(other.x);
+        let y = self.y.min(other.y);
+        Rect {
+            x,
+            y,
+            width: self.right().max(other.right()) - x,
+            height: self.bottom().max(other.bottom()) - y,
+        }
+    }
     pub fn intersect(&self, other: &Rect) -> Option<Rect> {
         let x = self.x.max(other.x);
         let y = self.y.max(other.y);
@@ -107,6 +117,9 @@ mod unsupported {
         _replacement: &str,
     ) -> Result<(), String> {
         Err("Text replacement is not implemented for this platform yet".into())
+    }
+    pub fn span_rects(_spans: &[(usize, usize)], _clip: &Rect) -> Vec<Vec<Rect>> {
+        Vec::new()
     }
     pub fn read_target_text() -> Result<String, String> {
         Err("Reading text is not implemented for this platform yet".into())

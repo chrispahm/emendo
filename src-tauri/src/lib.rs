@@ -20,6 +20,91 @@ pub struct AppConfig {
     pub debounce_ms: u64,
     #[serde(default = "default_temperature")]
     pub temperature: f32,
+    /// What the model checks for. Each category's `prompt` is sent to the
+    /// model; its colour marks the suggestion in the UI.
+    #[serde(default = "default_categories")]
+    pub categories: Vec<Category>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Category {
+    /// Stable identifier the model answers with (lowercase, no spaces).
+    pub id: String,
+    pub name: String,
+    /// CSS colour, e.g. "#e5484d".
+    pub color: String,
+    /// Instructions for the model: what belongs to this category.
+    pub prompt: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_categories() -> Vec<Category> {
+    let category = |id: &str, name: &str, color: &str, prompt: &str| Category {
+        id: id.into(),
+        name: name.into(),
+        color: color.into(),
+        prompt: prompt.into(),
+        enabled: true,
+    };
+    vec![
+        category(
+            "correctness",
+            "Correctness",
+            "#e5484d",
+            "Objective errors: spelling, grammar, punctuation, wrong or missing words, agreement.",
+        ),
+        category(
+            "clarity",
+            "Clarity",
+            "#3e7bfa",
+            "Text that is harder to understand than necessary: long or nested sentences, filler words, nominal style, bureaucratic jargon, passive constructions that hide who acts. Suggest a clearer wording; you may rewrite a whole sentence.",
+        ),
+        category(
+            "style",
+            "Style & tone",
+            "#8e4ec6",
+            "Tone and consistency: inappropriate formality for the context, inconsistent terms or forms of address, needless repetition.",
+        ),
+    ]
+}
+
+/// The system prompt, built from the enabled categories.
+fn system_prompt(categories: &[Category]) -> String {
+    let mut prompt = String::from(
+        "You are a precise writing assistant. Check the user's text and report problems in these categories:\n",
+    );
+    for category in categories.iter().filter(|c| c.enabled) {
+        prompt.push_str(&format!("- \"{}\": {}\n", category.id, category.prompt.trim()));
+    }
+    prompt.push_str(
+        "Only report problems that belong to one of these categories; leave everything else unchanged. \
+Return JSON only, with no markdown or explanation, in this exact shape: \
+{\"issues\":[{\"original\":\"exact text from the input\",\"replacement\":\"corrected text\",\"message\":\"Short explanation\",\"category\":\"<category id>\"}]}. \
+Rules: `original` must be copied character for character from the input and contain at least one complete word; \
+include neighbouring words when needed to make it unique. `replacement` is the full corrected version of `original`. \
+For a missing punctuation mark, include the word before it, e.g. original \"gemacht weil\", replacement \"gemacht, weil\". \
+`category` must be one of the category ids above. Do not report offsets. \
+Write `message` in the language of the input text. Use an empty issues array when there are no problems.",
+    );
+    prompt
+}
+
+/// Maps the model's category to a configured, enabled one (models sometimes
+/// answer with a near miss such as "grammar"); unknown ones fall back to the
+/// first enabled category.
+fn normalize_category(category: Option<&str>, categories: &[Category]) -> Option<String> {
+    let enabled: Vec<&Category> = categories.iter().filter(|c| c.enabled).collect();
+    let wanted = category.unwrap_or_default().trim().to_lowercase();
+    enabled
+        .iter()
+        .find(|c| c.id == wanted || c.name.to_lowercase() == wanted)
+        .or_else(|| enabled.first())
+        .map(|c| c.id.clone())
 }
 
 fn default_debounce() -> u64 {
@@ -38,6 +123,7 @@ impl Default for AppConfig {
             api_key: String::new(),
             debounce_ms: default_debounce(),
             temperature: default_temperature(),
+            categories: default_categories(),
         }
     }
 }
@@ -46,6 +132,7 @@ struct AppState {
     config: Mutex<AppConfig>,
     client: Client,
     overlay: Mutex<OverlayLayout>,
+    underlines: Mutex<Underlines>,
     /// Model found on the server when none is configured: (base URL, model).
     detected_model: Mutex<Option<(String, String)>>,
 }
@@ -59,7 +146,42 @@ struct OverlayLayout {
     card_height: f64,
     /// Current native window frame, used for hover hit-testing.
     window: Rect,
+    /// When set, the card belongs to one underlined word and opens next to
+    /// it instead of growing out of the badge.
+    anchor: Option<Rect>,
 }
+
+/// A suggestion to underline: UTF-16 span in the focused field.
+#[derive(Debug, Clone, Deserialize)]
+struct UnderlineSpan {
+    key: String,
+    start: usize,
+    end: usize,
+    color: String,
+}
+
+/// One underline (one line of a span), relative to the underline window.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct UnderlineMark {
+    key: String,
+    color: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Debug, Default)]
+struct Underlines {
+    spans: Vec<UnderlineSpan>,
+    /// Screen rectangles of the current marks, for hover hit-testing.
+    hits: Vec<(String, Rect)>,
+    window: Option<Rect>,
+    sent: Vec<UnderlineMark>,
+}
+
+/// Room around the field so underlines below the last line stay visible.
+const UNDERLINE_MARGIN: f64 = 4.0;
 
 // Overlay geometry in logical points. Keep in sync with the CSS variables in
 // src/styles.css (--badge, --pad, --card-width, --card-inset).
@@ -129,6 +251,9 @@ fn overlay_frame(layout: &OverlayLayout, screen: &Rect) -> OverlayFrame {
         .min(screen.height - 2.0 * SCREEN_MARGIN);
     let width = CARD_WIDTH + 2.0 * WINDOW_PAD;
     let height = card_height + 2.0 * WINDOW_PAD;
+    if let Some(anchor) = layout.anchor {
+        return anchored_frame(&anchor, card_height, screen);
+    }
     let card_right = badge.right() + CARD_INSET;
     let x = clamp(
         card_right + WINDOW_PAD - width,
@@ -146,6 +271,36 @@ fn overlay_frame(layout: &OverlayLayout, screen: &Rect) -> OverlayFrame {
     };
     OverlayFrame {
         window: Rect { x, y, width, height },
+        direction,
+    }
+}
+
+/// Gap between an underlined word and its card.
+const ANCHOR_GAP: f64 = 6.0;
+
+/// Card for one underlined word: left-aligned with the word, below it, or
+/// above when there is no room below.
+fn anchored_frame(anchor: &Rect, card_height: f64, screen: &Rect) -> OverlayFrame {
+    let width = CARD_WIDTH + 2.0 * WINDOW_PAD;
+    let height = card_height + 2.0 * WINDOW_PAD;
+    let x = clamp(
+        anchor.x - WINDOW_PAD,
+        screen.x + SCREEN_MARGIN - WINDOW_PAD,
+        screen.right() - SCREEN_MARGIN + WINDOW_PAD - width,
+    );
+    let below = anchor.bottom() + ANCHOR_GAP;
+    let (card_top, direction) = if below + card_height <= screen.bottom() - SCREEN_MARGIN {
+        (below, Direction::Down)
+    } else {
+        ((anchor.y - ANCHOR_GAP - card_height).max(screen.y + SCREEN_MARGIN), Direction::Up)
+    };
+    OverlayFrame {
+        window: Rect {
+            x,
+            y: card_top - WINDOW_PAD,
+            width,
+            height,
+        },
         direction,
     }
 }
@@ -173,31 +328,160 @@ fn apply_overlay_layout(app: &AppHandle, layout: &mut OverlayLayout) -> Result<O
 
 /// Tells the overlay whether the cursor is over its visible content (badge or
 /// card). Polled because the inactive overlay webview gets no hover events.
+fn contains(rect: &Rect, x: f64, y: f64, inset: f64) -> bool {
+    x >= rect.x + inset && x <= rect.right() - inset && y >= rect.y + inset && y <= rect.bottom() - inset
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct UnderlineHover {
+    key: String,
+    rect: Rect,
+}
+
 fn start_hover_tracker(app: AppHandle) {
     std::thread::spawn(move || {
         let mut inside = false;
+        let mut hovered: Option<UnderlineHover> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(40));
-            let window = {
-                let state = app.state::<AppState>();
+            let state = app.state::<AppState>();
+            let (window, anchor) = {
                 let Ok(layout) = state.overlay.lock() else { continue };
-                layout.visible.then_some(layout.window)
+                (layout.visible.then_some(layout.window), layout.anchor)
             };
-            let now_inside = match (window, platform::cursor_position()) {
-                (Some(w), Some((x, y))) => {
-                    x >= w.x + WINDOW_PAD
-                        && x <= w.right() - WINDOW_PAD
-                        && y >= w.y + WINDOW_PAD
-                        && y <= w.bottom() - WINDOW_PAD
-                }
-                _ => false,
-            };
+            let hits = state
+                .underlines
+                .lock()
+                .map(|underlines| underlines.hits.clone())
+                .unwrap_or_default();
+            let cursor = platform::cursor_position();
+            let over_card = matches!((window, cursor), (Some(w), Some((x, y))) if contains(&w, x, y, WINDOW_PAD));
+            // An anchored card stays open while the cursor is on its word.
+            let over_anchor = matches!((anchor, cursor), (Some(a), Some((x, y))) if contains(&a, x, y, -3.0));
+            let now_inside = over_card || over_anchor;
             if now_inside != inside {
                 inside = now_inside;
                 let _ = app.emit_to("overlay", "overlay-pointer", inside);
             }
+            // Underlines are hit-tested a little generously: they are thin.
+            let now_hovered = match (over_card, cursor) {
+                (false, Some((x, y))) => hits
+                    .iter()
+                    .find(|(_, rect)| contains(rect, x, y, -2.0))
+                    .map(|(key, _)| UnderlineHover {
+                        key: key.clone(),
+                        // Anchor the card to all lines of the suggestion, so it
+                        // never covers the rest of a multi-line span.
+                        rect: hits
+                            .iter()
+                            .filter(|(other, _)| other == key)
+                            .map(|(_, rect)| *rect)
+                            .reduce(|a, b| a.union(&b))
+                            .unwrap_or_default(),
+                    }),
+                _ => None,
+            };
+            if now_hovered != hovered {
+                hovered = now_hovered;
+                let _ = app.emit_to("overlay", "underline-hover", &hovered);
+                let _ = app.emit_to("underlines", "underline-highlight", hovered.as_ref().map(|h| &h.key));
+            }
         }
     });
+}
+
+/// Recomputes the underline marks for the focused field and moves the
+/// click-through underline window over it. Runs on a timer, because text can
+/// scroll inside a field without any other change we would notice.
+fn refresh_underlines(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let field = state
+        .overlay
+        .lock()
+        .ok()
+        .and_then(|layout| layout.visible.then_some(layout.field));
+    let spans = state
+        .underlines
+        .lock()
+        .map(|underlines| underlines.spans.clone())
+        .unwrap_or_default();
+    let Some(window) = app.get_webview_window("underlines") else {
+        return;
+    };
+    let (Some(field), false) = (field, spans.is_empty()) else {
+        let was_shown = state.underlines.lock().is_ok_and(|mut underlines| {
+            underlines.hits.clear();
+            underlines.sent.clear();
+            underlines.window.take().is_some()
+        });
+        if was_shown {
+            let _ = window.hide();
+        }
+        return;
+    };
+    let ranges: Vec<(usize, usize)> = spans.iter().map(|span| (span.start, span.end)).collect();
+    let rects = platform::span_rects(&ranges, &field);
+    let frame = Rect {
+        x: field.x - UNDERLINE_MARGIN,
+        y: field.y - UNDERLINE_MARGIN,
+        width: field.width + 2.0 * UNDERLINE_MARGIN,
+        height: field.height + 2.0 * UNDERLINE_MARGIN,
+    };
+    let mut hits = Vec::new();
+    let mut marks = Vec::new();
+    for (span, lines) in spans.iter().zip(rects) {
+        for rect in lines {
+            hits.push((span.key.clone(), rect));
+            marks.push(UnderlineMark {
+                key: span.key.clone(),
+                color: span.color.clone(),
+                x: (rect.x - frame.x).round(),
+                y: (rect.y - frame.y).round(),
+                width: rect.width.round(),
+                height: rect.height.round(),
+            });
+        }
+    }
+    // Update the shared state first and do window work without holding the
+    // lock: window calls hop to the main thread, which may itself be waiting
+    // for this lock in a command.
+    let (move_to, show, send) = {
+        let Ok(mut underlines) = state.underlines.lock() else {
+            return;
+        };
+        underlines.hits = hits;
+        let move_to = (underlines.window != Some(frame)).then_some(frame);
+        let show = underlines.window.is_none();
+        underlines.window = Some(frame);
+        let send = (underlines.sent != marks).then(|| marks.clone());
+        underlines.sent = marks;
+        (move_to, show, send)
+    };
+    if let Some(frame) = move_to {
+        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(frame.width, frame.height)));
+        let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(frame.x, frame.y)));
+    }
+    if show {
+        let _ = window.show();
+    }
+    if let Some(marks) = send {
+        let _ = window.emit("underline-marks", &marks);
+    }
+}
+
+fn start_underline_tracker(app: AppHandle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        refresh_underlines(&app);
+    });
+}
+
+/// The suggestions to underline (only those near the caret for long texts).
+#[tauri::command]
+fn set_underlines(app: AppHandle, state: State<'_, AppState>, spans: Vec<UnderlineSpan>) -> Result<(), String> {
+    state.underlines.lock().map_err(|_| "underline mutex poisoned")?.spans = spans;
+    refresh_underlines(&app);
+    Ok(())
 }
 
 /// Called from the field monitor when the focused field moved or resized
@@ -323,6 +607,20 @@ fn save_config(
     if config.base_url.trim().is_empty() {
         return Err("The base URL is required".into());
     }
+    let mut ids = std::collections::HashSet::new();
+    for category in &config.categories {
+        let valid_id = !category.id.is_empty()
+            && category.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !valid_id || !ids.insert(category.id.as_str()) {
+            return Err(format!("Category ids must be unique, lowercase and without spaces: {:?}", category.id));
+        }
+        if category.name.trim().is_empty() || category.prompt.trim().is_empty() {
+            return Err(format!("Category {:?} needs a name and a prompt", category.id));
+        }
+    }
+    if !config.categories.iter().any(|c| c.enabled) {
+        return Err("Enable at least one category".into());
+    }
     let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
     fs::write(config_path(&app)?, json).map_err(|e| e.to_string())?;
     *state.config.lock().map_err(|_| "config mutex poisoned")? = config.clone();
@@ -412,13 +710,13 @@ async fn check_text(text: String, state: State<'_, AppState>) -> Result<Analysis
         endpoint,
         model
     );
-    let system_prompt = "You are a precise writing assistant. Check the user's text for grammar, spelling, punctuation, and obvious clarity problems. Return JSON only, with no markdown or explanation, in this exact shape: {\"issues\":[{\"original\":\"exact text from the input\",\"replacement\":\"corrected text\",\"message\":\"Short explanation\",\"category\":\"grammar\"}]}. Rules: `original` must be copied character for character from the input and contain at least one complete word; include neighbouring words when needed to make it unique. `replacement` is the full corrected version of `original`. For a missing punctuation mark, include the word before it, e.g. original \"gemacht weil\", replacement \"gemacht, weil\". Do not report offsets. Write `message` in the language of the input text. Use an empty issues array when there are no problems.";
+    let system_prompt = system_prompt(&config.categories);
     let request = ChatCompletionRequest {
         model: &model,
         messages: vec![
             ChatMessageRequest {
                 role: "system",
-                content: system_prompt,
+                content: &system_prompt,
             },
             ChatMessageRequest {
                 role: "user",
@@ -461,6 +759,9 @@ async fn check_text(text: String, state: State<'_, AppState>) -> Result<Analysis
     let mut analysis = parse_analysis(content)?;
     let reported = analysis.issues.len();
     analysis.issues = resolve_issues(&text, analysis.issues);
+    for issue in &mut analysis.issues {
+        issue.category = normalize_category(issue.category.as_deref(), &config.categories);
+    }
     if analysis.issues.len() != reported {
         eprintln!(
             "[emendo] dropped-issues count={} (original not found or no-op)",
@@ -603,6 +904,7 @@ fn set_overlay_expanded(
     state: State<'_, AppState>,
     expanded: bool,
     card_height: f64,
+    anchor: Option<Rect>,
 ) -> Result<Direction, String> {
     let frame = {
         let mut layout = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
@@ -611,6 +913,7 @@ fn set_overlay_expanded(
         }
         layout.expanded = expanded;
         layout.card_height = card_height;
+        layout.anchor = if expanded { anchor } else { None };
         apply_overlay_layout(&app, &mut layout)?
     };
     Ok(frame.direction)
@@ -628,7 +931,9 @@ fn hide_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<(), String
     if let Ok(mut layout) = state.overlay.lock() {
         layout.visible = false;
         layout.expanded = false;
+        layout.anchor = None;
     }
+    refresh_underlines(&app);
     if let Some(window) = app.get_webview_window("overlay") {
         window.hide().map_err(|e| e.to_string())?;
         let _ = window.emit("overlay-hidden", ());
@@ -642,6 +947,7 @@ pub fn run() {
             config: Mutex::new(AppConfig::default()),
             client: Client::new(),
             overlay: Mutex::new(OverlayLayout::default()),
+            underlines: Mutex::new(Underlines::default()),
             detected_model: Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
@@ -656,6 +962,7 @@ pub fn run() {
             show_overlay,
             set_overlay_expanded,
             hide_overlay,
+            set_underlines,
             refresh_field,
         ])
         .setup(|app| {
@@ -670,7 +977,15 @@ pub fn run() {
                     Err(error) => eprintln!("[emendo] overlay-panel-failed error={error}"),
                 }
             }
+            if let Some(underlines) = app.get_webview_window("underlines") {
+                if let Ok(ns_window) = underlines.ns_window() {
+                    platform::make_overlay_panel(ns_window);
+                }
+                // Clicks must reach the app underneath.
+                let _ = underlines.set_ignore_cursor_events(true);
+            }
             start_hover_tracker(app.handle().clone());
+            start_underline_tracker(app.handle().clone());
             let handle = app.handle().clone();
             platform::start_monitor(app.handle().clone(), move |field| {
                 follow_field(&handle, field.bounds)
@@ -679,8 +994,10 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, WindowEvent::CloseRequested { .. }) {
-                if let Some(overlay) = window.app_handle().get_webview_window("overlay") {
-                    let _ = overlay.close();
+                for label in ["overlay", "underlines"] {
+                    if let Some(other) = window.app_handle().get_webview_window(label) {
+                        let _ = other.close();
+                    }
                 }
             }
         })
@@ -755,6 +1072,31 @@ mod tests {
     }
 
     #[test]
+    fn prompt_lists_only_enabled_categories() {
+        let mut categories = default_categories();
+        categories[2].enabled = false;
+        let prompt = system_prompt(&categories);
+        assert!(prompt.contains("\"correctness\":"));
+        assert!(prompt.contains("\"clarity\":"));
+        assert!(!prompt.contains("\"style\":"));
+    }
+
+    #[test]
+    fn normalizes_model_categories() {
+        let categories = default_categories();
+        assert_eq!(normalize_category(Some("Clarity"), &categories).as_deref(), Some("clarity"));
+        assert_eq!(normalize_category(Some("grammar"), &categories).as_deref(), Some("correctness"));
+        assert_eq!(normalize_category(None, &categories).as_deref(), Some("correctness"));
+    }
+
+    #[test]
+    fn old_settings_files_get_the_default_categories() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{"base_url":"http://x/v1/","model":""}"#).expect("old config");
+        assert_eq!(config.categories.len(), 3);
+    }
+
+    #[test]
     fn accepts_empty_object_and_bare_list() {
         assert!(parse_analysis("{}").expect("empty object").issues.is_empty());
         let analysis = parse_analysis(r#"[{"original":"a b","message":"m","replacement":"a, b"}]"#)
@@ -811,6 +1153,7 @@ mod tests {
             expanded,
             card_height,
             window: Rect::default(),
+            anchor: None,
         }
     }
 
@@ -856,6 +1199,19 @@ mod tests {
         let field = Rect { x: 0.0, y: 200.0, width: 120.0, height: 30.0 };
         let frame = overlay_frame(&layout(field, true, 200.0), &SCREEN);
         assert!(frame.window.x + WINDOW_PAD >= SCREEN.x);
+    }
+
+    #[test]
+    fn anchored_card_opens_below_the_word_or_above_near_the_bottom() {
+        let word = Rect { x: 300.0, y: 400.0, width: 60.0, height: 18.0 };
+        let below = anchored_frame(&word, 150.0, &SCREEN);
+        assert_eq!(below.direction, Direction::Down);
+        assert_eq!(below.window.y + WINDOW_PAD, word.bottom() + ANCHOR_GAP);
+        assert_eq!(below.window.x + WINDOW_PAD, word.x);
+        let low_word = Rect { y: 850.0, ..word };
+        let above = anchored_frame(&low_word, 150.0, &SCREEN);
+        assert_eq!(above.direction, Direction::Up);
+        assert_eq!(above.window.bottom() - WINDOW_PAD, low_word.y - ANCHOR_GAP);
     }
 
     #[test]

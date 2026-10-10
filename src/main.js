@@ -13,6 +13,7 @@ const state = {
   overlayVisible: false,
   publishTimer: null,
   lastPublished: "",
+  lastUnderlines: "",
   diagnostics: {
     field: "Waiting for a focused text field",
     check: "Not started",
@@ -96,6 +97,11 @@ function renderSettings() {
             <label>Debounce (ms)<input name="debounce_ms" type="number" min="200" max="2000" step="50" /></label>
             <label>Temperature<input name="temperature" type="number" min="0" max="1" step="0.1" /></label>
           </div>
+          <fieldset class="categories">
+            <legend>Categories <span class="muted">what the model checks for — each prompt is sent to the model</span></legend>
+            <div id="category-list" class="category-list"></div>
+            <button id="add-category" class="button secondary" type="button">Add category</button>
+          </fieldset>
           <div class="form-footer">
             <p id="save-status" class="status-copy">Settings are saved locally.</p>
             <button class="button primary" type="submit">Save settings</button>
@@ -136,6 +142,15 @@ function renderSettings() {
   form.elements.api_key.value = state.config.api_key || "";
   form.elements.debounce_ms.value = state.config.debounce_ms;
   form.elements.temperature.value = state.config.temperature;
+  renderCategories(state.config.categories || []);
+  form.querySelector("#add-category").addEventListener("click", () => {
+    const list = document.querySelector("#category-list");
+    list.insertAdjacentHTML("beforeend", categoryRow({ id: "", name: "", color: "#2f9e75", prompt: "", enabled: true }));
+    list.lastElementChild.querySelector("[name=category-name]").focus();
+  });
+  form.querySelector("#category-list").addEventListener("click", (event) => {
+    if (event.target.closest(".remove-category")) event.target.closest(".category-row").remove();
+  });
   form.addEventListener("submit", saveSettings);
   document.querySelector("#permission-button").addEventListener("click", () => invoke("open_accessibility_settings"));
   document.querySelector("#test-overlay-button").addEventListener("click", testOverlay);
@@ -182,6 +197,50 @@ function updatePermissionUI() {
     : "macOS requires permission before another app's text can be inspected.";
 }
 
+function categoryRow(category) {
+  return `
+    <div class="category-row" data-id="${escapeHtml(category.id)}">
+      <div class="category-head">
+        <input name="category-color" type="color" value="${escapeHtml(category.color)}" aria-label="Colour" />
+        <input name="category-name" type="text" value="${escapeHtml(category.name)}" placeholder="Name, e.g. Inclusive language" aria-label="Name" />
+        <label class="toggle"><input name="category-enabled" type="checkbox" ${category.enabled ? "checked" : ""} /> On</label>
+        <button class="remove-category" type="button" aria-label="Remove category" title="Remove category">×</button>
+      </div>
+      <textarea name="category-prompt" rows="2" placeholder="What should the model flag in this category?" aria-label="Prompt">${escapeHtml(category.prompt)}</textarea>
+    </div>`;
+}
+
+function renderCategories(categories) {
+  document.querySelector("#category-list").innerHTML = categories.map(categoryRow).join("");
+}
+
+function slugify(name) {
+  return name.toLowerCase().replace(/ß/g, "ss").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "category";
+}
+
+/** Categories from the form. New ones get an id derived from their name. */
+function readCategories(form) {
+  const rows = [...form.querySelectorAll(".category-row")];
+  const taken = new Set(rows.map((row) => row.dataset.id).filter(Boolean));
+  return rows.map((row) => {
+    const name = row.querySelector("[name=category-name]").value.trim();
+    let id = row.dataset.id;
+    if (!id) {
+      const base = slugify(name);
+      id = base;
+      for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+      taken.add(id);
+    }
+    return {
+      id,
+      name,
+      color: row.querySelector("[name=category-color]").value,
+      prompt: row.querySelector("[name=category-prompt]").value.trim(),
+      enabled: row.querySelector("[name=category-enabled]").checked,
+    };
+  });
+}
+
 async function saveSettings(event) {
   event.preventDefault();
   const form = event.currentTarget;
@@ -191,9 +250,13 @@ async function saveSettings(event) {
     api_key: form.elements.api_key.value,
     debounce_ms: Number(form.elements.debounce_ms.value),
     temperature: Number(form.elements.temperature.value),
+    categories: readCategories(form),
   };
   try {
     state.config = await invoke("save_config", { config: next });
+    renderCategories(state.config.categories);
+    // Cached results were produced with the old prompts.
+    checker.clearCache();
     document.querySelector("#save-status").textContent = "Saved. The monitor will use these settings on the next check.";
   } catch (error) {
     document.querySelector("#save-status").textContent = `Could not save: ${error}`;
@@ -213,6 +276,9 @@ const overlay = {
   busy: false,
   collapseTimer: null,
   expandTimer: null,
+  // The underlined word whose card is open ({ key, rect }), if any.
+  anchor: null,
+  anchorTimer: null,
 };
 
 function renderOverlay() {
@@ -234,6 +300,8 @@ function renderOverlay() {
       void emitTo("main", "check-document");
     } else if (button.classList.contains("replacement")) {
       void applyIssue(overlay.listed[Number(button.dataset.index)], button);
+    } else if (button.classList.contains("ignore")) {
+      ignoreIssue(overlay.listed[Number(button.dataset.index)]);
     }
   });
   // In Tauri, hover comes from the native cursor tracker ("overlay-pointer"),
@@ -275,13 +343,13 @@ function naturalCardHeight() {
  * on the card it only grows: shrinking would pull the remaining suggestions
  * out from under the cursor (and, opening upwards, the card itself).
  */
-async function fitExpandedCard() {
+async function fitExpandedCard({ force = false } = {}) {
   if (!overlay.expanded || overlay.busy) return;
   const natural = naturalCardHeight();
-  if (overlay.pointerInside && natural <= overlay.cardHeight) return;
+  if (!force && overlay.pointerInside && natural <= overlay.cardHeight) return;
   overlay.cardHeight = natural;
   try {
-    app.dataset.direction = await invoke("set_overlay_expanded", { expanded: true, cardHeight: natural });
+    app.dataset.direction = await invoke("set_overlay_expanded", { expanded: true, cardHeight: natural, anchor: overlay.anchor?.rect ?? null });
     if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
   } catch (error) {
     console.warn("[emendo] overlay resize failed", error);
@@ -299,7 +367,7 @@ async function setOverlayExpanded(expanded) {
   // flashes at the old window position.
   app.dataset.mode = "resizing";
   try {
-    const direction = await invoke("set_overlay_expanded", { expanded, cardHeight });
+    const direction = await invoke("set_overlay_expanded", { expanded, cardHeight, anchor: expanded ? overlay.anchor?.rect ?? null : null });
     app.dataset.direction = direction;
     console.info("[emendo] overlay", expanded ? "expanded" : "collapsed", { direction, cardHeight });
     if (import.meta.env.DEV && expanded) requestAnimationFrame(() => window.__devLayout?.());
@@ -309,7 +377,48 @@ async function setOverlayExpanded(expanded) {
   } finally {
     app.dataset.mode = overlay.expanded ? "expanded" : "collapsed";
     overlay.busy = false;
+    if (!overlay.expanded && overlay.anchor) {
+      // Back to the badge: the next expansion shows the full list again.
+      overlay.anchor = null;
+      renderOverlayState();
+    }
   }
+}
+
+/** The cursor rests on an underlined word: open the card for that suggestion. */
+function onUnderlineHover(hover) {
+  clearTimeout(overlay.anchorTimer);
+  if (!hover || overlay.anchor?.key === hover.key) return;
+  if (overlay.expanded && !overlay.anchor) return; // the full list is open
+  overlay.anchorTimer = setTimeout(() => {
+    openAnchoredCard(hover).catch((error) => console.error("[emendo] anchored card failed", String(error)));
+  }, 250);
+}
+
+async function openAnchoredCard(hover) {
+  if (overlay.busy || !state.overlay?.issues?.some((issue) => issue.key === hover.key)) return;
+  overlay.anchor = hover;
+  renderOverlayState();
+  if (overlay.expanded) await fitExpandedCard({ force: true });
+  else await setOverlayExpanded(true);
+}
+
+function categoryLabel(id, categories = []) {
+  const category = categories.find((c) => c.id === id);
+  const color = category?.color || "#8ba69f";
+  return `<div class="suggestion-meta"><span class="category-dot" style="background:${escapeHtml(color)}"></span>${escapeHtml(category?.name || id || "Writing")}</div>`;
+}
+
+function issuesOf(data) {
+  return data?.issues || [];
+}
+
+/** Hides a suggestion for good (until the paragraph changes). */
+function ignoreIssue(issue) {
+  state.overlay = { ...state.overlay, issues: state.overlay.issues.filter((other) => other !== issue) };
+  overlay.holdOpen = true;
+  renderOverlayState();
+  void emitTo("main", "issue-ignored", { segmentText: issue.segmentText, start: issue.start, end: issue.end, replacement: issue.replacement });
 }
 
 /** Rendering hundreds of suggestions makes the card sluggish; show the first ones. */
@@ -329,8 +438,15 @@ function renderOverlayState() {
   if (!badge || !card || !data) return;
   // Rebuilding the card between mouse-down and mouse-up swallows the click,
   // so only touch the DOM when something visible changed.
+  let anchored = overlay.anchor && issuesOf(data).find((issue) => issue.key === overlay.anchor.key);
+  if (overlay.anchor && !anchored) {
+    // The suggestion was applied, ignored or re-checked away.
+    overlay.anchor = null;
+    if (overlay.expanded) void setOverlayExpanded(false);
+  }
+  app.dataset.anchored = String(Boolean(anchored));
   const { fieldBounds, ...visible } = data;
-  const signature = JSON.stringify(visible);
+  const signature = JSON.stringify({ visible, anchor: anchored?.key });
   if (signature === overlay.renderedSignature) return;
   overlay.renderedSignature = signature;
   const issues = data.issues || [];
@@ -338,7 +454,7 @@ function renderOverlayState() {
   app.dataset.checking = String(Boolean(data.checking));
   const badgeContent = issues.length ? String(issues.length) : "✓";
   badge.textContent = badgeContent;
-  const listed = issues.slice(0, MAX_LISTED);
+  const listed = anchored ? [anchored] : issues.slice(0, MAX_LISTED);
   card.innerHTML = `
     <header class="card-header">
       <span class="card-title">${escapeHtml(overlayTitle(data, issues))}</span>
@@ -350,13 +466,14 @@ function renderOverlayState() {
           const original = issue.segmentText.slice(issue.start, issue.end);
           return `
             <li class="suggestion">
-              <div class="suggestion-meta">${escapeHtml(issue.category || "Writing")}</div>
+              ${categoryLabel(issue.category, data.categories)}
               ${issue.replacement != null ? `
                 <button class="replacement" data-index="${index}" type="button" title="Apply suggestion">
                   ${original.trim() ? `<del>${escapeHtml(original)}</del>` : ""}
                   <ins>${escapeHtml(issue.replacement) || "<em>remove</em>"}</ins>
                 </button>` : ""}
               <p>${escapeHtml(issue.message)}</p>
+              <button class="ignore" data-index="${index}" type="button">Ignore</button>
             </li>`;
         }).join("")}
         ${issues.length > listed.length ? `<li class="card-more">+ ${issues.length - listed.length} more further on in the document</li>` : ""}
@@ -426,7 +543,16 @@ async function publishOverlay() {
     if (state.overlayVisible) await hideOverlay("Hidden (no text)");
     return;
   }
-  const payload = { ...view, fieldBounds: field.bounds };
+  const categories = state.config?.categories || [];
+  const colorOf = (id) => categories.find((c) => c.id === id)?.color || "#8ba69f";
+  const { underlines, ...overlayView } = view;
+  const spans = underlines.map((span) => ({ key: span.key, start: span.start, end: span.end, color: colorOf(span.category) }));
+  const spanSignature = JSON.stringify(spans);
+  if (spanSignature !== state.lastUnderlines) {
+    state.lastUnderlines = spanSignature;
+    invoke("set_underlines", { spans }).catch((error) => console.warn("[emendo] set_underlines failed", error));
+  }
+  const payload = { ...overlayView, categories, fieldBounds: field.bounds };
   const signature = JSON.stringify(payload);
   if (state.overlayVisible && signature === state.lastPublished) return;
   try {
@@ -441,6 +567,7 @@ async function publishOverlay() {
 
 async function hideOverlay(reason) {
   state.overlayVisible = false;
+  state.lastUnderlines = "";
   try {
     await invoke("hide_overlay");
     setDiagnostic("overlay", reason);
@@ -475,6 +602,7 @@ async function initMain() {
       checker.checkWholeDocument().catch((error) => setDiagnostic("check", `Reading document failed: ${diagnosticError(error)}`));
     }),
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
+    listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
     listen("accessibility-status", ({ payload }) => {
       state.accessibility = Boolean(payload);
       updatePermissionUI();
@@ -502,6 +630,7 @@ async function initOverlay() {
       void emit("overlay-rendered", { issueCount: payload.issues?.length || 0 });
     }),
     listen("overlay-pointer", ({ payload }) => setOverlayPointer(Boolean(payload), "native")),
+    listen("underline-hover", ({ payload }) => onUnderlineHover(payload)),
     listen("overlay-hidden", () => {
       overlay.expanded = false;
       overlay.holdOpen = false;
@@ -514,9 +643,35 @@ async function initOverlay() {
   void emit("overlay-ready");
 }
 
+/** The click-through layer that draws underlines over the focused field. */
+function renderUnderlines() {
+  document.documentElement.classList.add("underline-window");
+  app.className = "underline-root";
+  let marks = [];
+  let hovered = null;
+  const draw = () => {
+    app.innerHTML = marks
+      .map((mark) => `<div class="mark${mark.key === hovered ? " hovered" : ""}" style="left:${mark.x}px;top:${mark.y}px;width:${mark.width}px;height:${mark.height}px;--mark:${escapeHtml(mark.color)}"></div>`)
+      .join("");
+  };
+  void listen("underline-marks", ({ payload }) => {
+    marks = payload;
+    if (import.meta.env.DEV) console.info("[emendo] underline marks", marks.map((m) => `${m.key}@${m.x},${m.y} ${m.width}x${m.height}`));
+    draw();
+  });
+  // Event names are global across windows (listen() hears every window's
+  // events), so this must not reuse the overlay's "underline-hover".
+  void listen("underline-highlight", ({ payload }) => {
+    hovered = payload;
+    draw();
+  });
+}
+
 if (windowLabel === "overlay") {
   renderOverlay();
   void initOverlay().then(mountOverlayMock);
+} else if (windowLabel === "underlines") {
+  renderUnderlines();
 } else {
   void initMain();
 }
