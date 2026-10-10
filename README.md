@@ -112,3 +112,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 cargo test --manifest-path src-tauri/Cargo.toml -- --list
 npm run tauri build -- --debug
 ```
+
+## License
+
+Emendo is licensed under the [European Union Public Licence v. 1.2](LICENSE) (EUPL-1.2), an OSI-approved copyleft licence available in all official EU languages and compatible with GPL, LGPL, MPL and others.
