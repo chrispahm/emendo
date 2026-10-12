@@ -157,6 +157,8 @@ struct UnderlineSpan {
     key: String,
     start: usize,
     end: usize,
+    /// The text expected at `start..end`; marks are only drawn where it is.
+    text: String,
     color: String,
 }
 
@@ -419,7 +421,10 @@ fn refresh_underlines(app: &AppHandle) {
         }
         return;
     };
-    let ranges: Vec<(usize, usize)> = spans.iter().map(|span| (span.start, span.end)).collect();
+    let ranges: Vec<(usize, usize, &str)> = spans
+        .iter()
+        .map(|span| (span.start, span.end, span.text.as_str()))
+        .collect();
     let rects = platform::span_rects(&ranges, &field);
     let frame = Rect {
         x: field.x - UNDERLINE_MARGIN,
@@ -803,6 +808,35 @@ fn resolve_issues(text: &str, issues: Vec<Issue>) -> Vec<Issue> {
     resolved
 }
 
+/// Escapes control characters inside JSON string literals (outside them they
+/// are whitespace and stay as they are).
+fn escape_control_characters(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for ch in json.chars() {
+        match ch {
+            _ if escaped => {
+                escaped = false;
+                out.push(ch);
+            }
+            '\\' if in_string => {
+                escaped = true;
+                out.push(ch);
+            }
+            '"' => {
+                in_string = !in_string;
+                out.push(ch);
+            }
+            '\n' if in_string => out.push_str("\\n"),
+            '\r' if in_string => out.push_str("\\r"),
+            '\t' if in_string => out.push_str("\\t"),
+            c if in_string && (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
 fn parse_analysis(content: &str) -> Result<Analysis, String> {
     let trimmed = content.trim();
     let without_fence = trimmed
@@ -814,11 +848,15 @@ fn parse_analysis(content: &str) -> Result<Analysis, String> {
         .unwrap_or(without_fence)
         .trim();
     // Accept a bare issue list as well as the requested {"issues": [...]}.
-    let parsed = if cleaned.starts_with('[') {
-        serde_json::from_str::<Vec<Issue>>(cleaned).map(|issues| Analysis { issues })
-    } else {
-        serde_json::from_str::<Analysis>(cleaned)
+    let parse = |json: &str| {
+        if json.starts_with('[') {
+            serde_json::from_str::<Vec<Issue>>(json).map(|issues| Analysis { issues })
+        } else {
+            serde_json::from_str::<Analysis>(json)
+        }
     };
+    // Some models put raw line breaks or tabs inside JSON strings.
+    let parsed = parse(cleaned).or_else(|error| parse(&escape_control_characters(cleaned)).map_err(|_| error));
     parsed.map_err(|e| {
         let start: String = cleaned.chars().take(60).collect();
         format!("Backend returned invalid issue JSON: {e} (answer starts with {start:?})")
@@ -1094,6 +1132,14 @@ mod tests {
         let config: AppConfig =
             serde_json::from_str(r#"{"base_url":"http://x/v1/","model":""}"#).expect("old config");
         assert_eq!(config.categories.len(), 3);
+    }
+
+    #[test]
+    fn repairs_raw_control_characters_inside_strings() {
+        let raw = "{\"issues\":[{\"original\":\"a\tb\",\n\"message\":\"line\nbreak\",\"replacement\":\"a b\"}]}";
+        let analysis = parse_analysis(raw).expect("repaired JSON");
+        assert_eq!(analysis.issues[0].original, "a\tb");
+        assert_eq!(analysis.issues[0].message, "line\nbreak");
     }
 
     #[test]

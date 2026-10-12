@@ -1231,9 +1231,39 @@ fn line_rects(element: &AxElement, model: TextModel, start: usize, end: usize) -
     lines
 }
 
-/// Rectangles (one per line) for each `(start, end)` span of the remembered
-/// field, limited to what is visible inside `clip`.
-pub fn span_rects(spans: &[(usize, usize)], clip: &Rect) -> Vec<Vec<Rect>> {
+/// How far around its expected position a suggestion's text is searched for
+/// when the field's text moved (UTF-16 units).
+const RELOCATE_WINDOW: usize = 600;
+
+/// Offset of the occurrence of `needle` in `window` (which starts at
+/// `window_start`) closest to `expected`, in UTF-16 units.
+fn nearest_occurrence(window: &str, window_start: usize, needle: &str, expected: usize) -> Option<usize> {
+    if needle.is_empty() {
+        return None;
+    }
+    window
+        .match_indices(needle)
+        .map(|(byte, _)| window_start + window[..byte].encode_utf16().count())
+        .min_by_key(|start| start.abs_diff(expected))
+}
+
+/// Where `text` actually is: at `start` if it still reads so, else the
+/// nearest occurrence around it. Underlines must never land on other text.
+fn locate(element: &AxElement, model: TextModel, start: usize, text: &str) -> Option<usize> {
+    let length = text.encode_utf16().count();
+    if read_range(element, model, start, length).as_deref() == Some(text) {
+        return Some(start);
+    }
+    let from = start.saturating_sub(RELOCATE_WINDOW);
+    let total = field_length(element, model)?;
+    let to = (start + length + RELOCATE_WINDOW).min(total);
+    let window = read_range(element, model, from, to.checked_sub(from)?)?;
+    nearest_occurrence(&window, from, text, start)
+}
+
+/// Rectangles (one per line) for each `(start, end, expected text)` span of
+/// the remembered field, limited to what is visible inside `clip`.
+pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>> {
     let Ok(target) = TARGET.lock() else {
         return Vec::new();
     };
@@ -1245,10 +1275,14 @@ pub fn span_rects(spans: &[(usize, usize)], clip: &Rect) -> Vec<Vec<Rect>> {
     };
     spans
         .iter()
-        .map(|&(start, end)| {
+        .map(|&(start, end, text)| {
             if end <= start {
                 return Vec::new();
             }
+            let Some(start) = locate(element, model, start, text) else {
+                return Vec::new();
+            };
+            let end = start + (end - start);
             line_rects(element, model, start, end)
                 .into_iter()
                 .filter_map(|rect| rect.intersect(clip))
@@ -1267,7 +1301,7 @@ pub fn read_target_text() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{paragraph_around, shift_selection, CFRange};
+    use super::{nearest_occurrence, paragraph_around, shift_selection, CFRange};
 
     fn range(location: isize, length: isize) -> (isize, isize) {
         let r = shift_selection(CFRange { location, length }, CFRange { location: 10, length: 4 }, 6);
@@ -1281,6 +1315,15 @@ mod tests {
         assert_eq!(range(14, 0), (16, 0));
         assert_eq!(range(20, 2), (22, 2));
         assert_eq!(range(12, 0), (16, 0));
+    }
+
+    #[test]
+    fn relocates_to_the_nearest_occurrence() {
+        let window = "das Haus und das Haus und das Haus";
+        // Occurrences at 0, 13 and 26; the one closest to 15 is 13.
+        assert_eq!(nearest_occurrence(window, 1000, "das Haus", 1015), Some(1013));
+        assert_eq!(nearest_occurrence(window, 1000, "fehlt", 1015), None);
+        assert_eq!(nearest_occurrence("😀 das", 0, "das", 0), Some(3));
     }
 
     #[test]

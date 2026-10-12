@@ -261,6 +261,7 @@ export function createChecker({ debounceMs, onChange }) {
           key: issue.key,
           start: issue.segmentStart + issue.start,
           end: issue.segmentStart + issue.end,
+          text: issue.segmentText.slice(issue.start, issue.end),
           category: issue.category,
         })),
         checking: pending.size > 0 || (timer !== null && checkable.some(wanted)),

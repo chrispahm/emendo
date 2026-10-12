@@ -546,7 +546,7 @@ async function publishOverlay() {
   const categories = state.config?.categories || [];
   const colorOf = (id) => categories.find((c) => c.id === id)?.color || "#8ba69f";
   const { underlines, ...overlayView } = view;
-  const spans = underlines.map((span) => ({ key: span.key, start: span.start, end: span.end, color: colorOf(span.category) }));
+  const spans = underlines.map((span) => ({ key: span.key, start: span.start, end: span.end, text: span.text, color: colorOf(span.category) }));
   const spanSignature = JSON.stringify(spans);
   if (spanSignature !== state.lastUnderlines) {
     state.lastUnderlines = spanSignature;

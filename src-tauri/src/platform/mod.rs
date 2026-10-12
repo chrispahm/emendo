@@ -118,7 +118,7 @@ mod unsupported {
     ) -> Result<(), String> {
         Err("Text replacement is not implemented for this platform yet".into())
     }
-    pub fn span_rects(_spans: &[(usize, usize)], _clip: &Rect) -> Vec<Vec<Rect>> {
+    pub fn span_rects(_spans: &[(usize, usize, &str)], _clip: &Rect) -> Vec<Vec<Rect>> {
         Vec::new()
     }
     pub fn read_target_text() -> Result<String, String> {
