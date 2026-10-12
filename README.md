@@ -82,7 +82,7 @@ The native monitor (`platform/macos.rs`) knows three ways apps expose text, all 
 | `Markers` | WebKit (Mail compose) | text markers | select via markers + typed keys |
 | `Ranged` | Word | `AXNumberOfCharacters` + `AXStringForRange` | select range + typed keys |
 
-Fields longer than 50,000 characters only report the paragraph around the caret on each poll. Word truncates `AXValue` to 250 characters, reports the caret only on the text piece of the current page (`AXSharedTextUIElements`), and gives meaningless frames, so the badge anchors to the document's scroll view. A replacement is only written after the paragraph reads exactly as it was checked.
+Fields longer than 50,000 characters only report the paragraph around the caret on each poll. Word builds the accessibility elements of a document lazily, only after a client asks the document's `AXLayoutArea` for its children; until then the focus sits on a container and no text is exposed (seen after every Word start, e.g. following an update). The monitor therefore asks once per window whose focus is not a text field. Word also truncates `AXValue` to 250 characters, reports the caret only on the text piece of the current page (`AXSharedTextUIElements`), and gives meaningless frames, so the badge anchors to the document's scroll view. A replacement is only written after the paragraph reads exactly as it was checked.
 
 Measured on a 26-page Word document (104,000 characters): an edit sends one request with the edited paragraph; a whole-document check takes 92 requests and about 45 s against Qwen3.8-27B.
 

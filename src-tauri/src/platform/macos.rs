@@ -299,6 +299,9 @@ static TARGET: Mutex<Option<AxElement>> = Mutex::new(None);
 /// again, e.g. after the frontend (re)loaded and lost its state.
 static RESEND: AtomicBool = AtomicBool::new(false);
 
+/// Windows (pid, window hash) already searched for lazily built documents.
+static WOKEN: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
+
 pub fn resend_focused_field() {
     RESEND.store(true, Ordering::Relaxed);
 }
@@ -796,6 +799,53 @@ fn focused_element() -> Option<AxElement> {
     AxElement(app).child("AXFocusedUIElement")
 }
 
+/// Microsoft Word builds the accessibility elements of a document only once
+/// a client asks the document's `AXLayoutArea` for its children. Until then
+/// the focus sits on a container and no text is exposed, so for every window
+/// whose focus is not a text field, find its layout areas once and ask.
+fn wake_lazy_documents(focused: &AxElement) {
+    let Some(window) = focused.child("AXWindow") else {
+        return;
+    };
+    let key = (focused.pid().unwrap_or_default(), unsafe { CFHash(window.0) });
+    {
+        let Ok(mut woken) = WOKEN.lock() else { return };
+        if woken.contains(&key) {
+            return;
+        }
+        woken.push(key);
+        if woken.len() > 64 {
+            woken.remove(0);
+        }
+    }
+    // Breadth-first, bounded, skipping chrome that never holds documents.
+    let mut queue = std::collections::VecDeque::from([(window, 0)]);
+    let mut visited = 0;
+    while let Some((element, depth)) = queue.pop_front() {
+        visited += 1;
+        if visited > 300 {
+            break;
+        }
+        let role = element.string("AXRole").unwrap_or_default();
+        if role == "AXLayoutArea" {
+            let count = element
+                .value("AXChildren")
+                .and_then(|children| children.downcast::<CFArray>())
+                .map_or(0, |children| children.len());
+            eprintln!("[emendo] woke lazy document layout-area children={count}");
+            continue;
+        }
+        if depth >= 8 || matches!(role.as_str(), "AXToolbar" | "AXTabGroup" | "AXMenuBar" | "AXButton" | "AXStaticText") {
+            continue;
+        }
+        if let Some(children) = element.value("AXChildren").and_then(|c| c.downcast::<CFArray>()) {
+            for child in children.iter() {
+                queue.push_back((AxElement(unsafe { CFRetain(*child) }), depth + 1));
+            }
+        }
+    }
+}
+
 fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
     let role = element.string("AXRole")?;
     let secure = role == AX_SECURE_TEXT_FIELD_ROLE;
@@ -896,6 +946,11 @@ pub fn start_monitor(app: AppHandle, on_geometry: impl Fn(&FieldSnapshot) + Send
             }
             let focused = focused_element();
             let current = focused.as_ref().and_then(snapshot);
+            if current.is_none() {
+                if let Some(element) = &focused {
+                    wake_lazy_documents(element);
+                }
+            }
             match (focused, current) {
                 // Focus moved into one of our own windows (usually a click on
                 // the overlay). Keep the overlay and the remembered target.
