@@ -23,7 +23,7 @@ h2 { margin-bottom: 6px; font: 600 16px/1.2 "Avenir Next", -apple-system, BlinkM
 .card { margin-top: 16px; padding: 22px; border: 1px solid rgba(183, 204, 223, .13); border-radius: 18px; background: rgba(31, 39, 51, .84); box-shadow: 0 18px 45px rgba(0,0,0,.18); }
 .permission-card { display: flex; gap: 16px; }
 .card-icon { flex: 0 0 42px; height: 42px; display: grid; place-items: center; border-radius: 13px; color: #a5edc9; background: rgba(111, 213, 171, .13); font-size: 24px; }
-.card-content { flex: 1; }
+.card-content { flex: 1; min-width: 0; }
 .card-heading-row { display: flex; align-items: start; justify-content: space-between; gap: 16px; }
 .card p, .guide-card p { margin-bottom: 15px; color: #9eabbc; font-size: 13px; line-height: 1.5; }
 .process-path { max-width: 560px; overflow: hidden; margin-top: -7px; color: #718095 !important; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10px !important; line-height: 1.4 !important; text-overflow: ellipsis; white-space: nowrap; }

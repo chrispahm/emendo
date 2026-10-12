@@ -2,7 +2,11 @@ use std::{fs, path::PathBuf, sync::Mutex};
 
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::TrayIconBuilder,
+    AppHandle, Emitter, Manager, State, WindowEvent, Wry,
+};
 
 mod platform;
 use platform::Rect;
@@ -1000,6 +1004,88 @@ fn hide_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<(), String
     Ok(())
 }
 
+/// The menu-bar entry: Emendo has no Dock icon; settings, pausing and
+/// quitting live here.
+struct Tray {
+    status: MenuItem<Wry>,
+    pause: MenuItem<Wry>,
+    paused: Mutex<bool>,
+}
+
+/// The menu-bar icon: a template image (black + alpha) that macOS tints for
+/// light and dark menu bars.
+fn tray_icon_image() -> tauri::image::Image<'static> {
+    let decoder = png::Decoder::new(&include_bytes!("../assets/tray-icon.png")[..]);
+    let mut reader = decoder.read_info().expect("tray icon is a valid PNG");
+    let mut rgba = vec![0; reader.output_buffer_size()];
+    let frame = reader.next_frame(&mut rgba).expect("tray icon decodes");
+    assert_eq!(frame.color_type, png::ColorType::Rgba, "tray icon must be RGBA");
+    rgba.truncate(frame.buffer_size());
+    tauri::image::Image::new_owned(rgba, frame.width, frame.height)
+}
+
+fn show_settings(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+fn build_tray(app: &tauri::App) -> tauri::Result<()> {
+    let status = MenuItem::with_id(app, "status", "Starting…", false, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", "Pause Checking", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Emendo", true, Some("CmdOrCtrl+Q"))?;
+    let menu = Menu::with_items(
+        app,
+        &[
+            &status,
+            &PredefinedMenuItem::separator(app)?,
+            &pause,
+            &settings,
+            &PredefinedMenuItem::separator(app)?,
+            &quit,
+        ],
+    )?;
+    TrayIconBuilder::with_id("emendo")
+        .icon(tray_icon_image())
+        .icon_as_template(true)
+        .tooltip("Emendo")
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "settings" => show_settings(app),
+            "pause" => {
+                let tray = app.state::<Tray>();
+                let paused = {
+                    let mut paused = tray.paused.lock().expect("tray mutex poisoned");
+                    *paused = !*paused;
+                    *paused
+                };
+                let _ = tray
+                    .pause
+                    .set_text(if paused { "Resume Checking" } else { "Pause Checking" });
+                let _ = app.emit_to("main", "pause-changed", paused);
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+    app.manage(Tray {
+        status,
+        pause,
+        paused: Mutex::new(false),
+    });
+    Ok(())
+}
+
+/// The status line at the top of the menu-bar menu (set by the main window,
+/// which knows about permissions, pauses and server errors).
+#[tauri::command]
+fn set_tray_status(tray: State<'_, Tray>, text: String) -> Result<(), String> {
+    tray.status.set_text(text).map_err(|e| e.to_string())
+}
+
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
@@ -1028,6 +1114,7 @@ pub fn run() {
             set_overlay_expanded,
             hide_overlay,
             set_underlines,
+            set_tray_status,
             refresh_field,
         ])
         .setup(|app| {
@@ -1051,6 +1138,15 @@ pub fn run() {
             }
             start_hover_tracker(app.handle().clone());
             start_underline_tracker(app.handle().clone());
+            // A menu-bar app: no Dock icon, no app menu, settings via the tray.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            build_tray(app)?;
+            // Without Accessibility access nothing works; show the settings,
+            // which explain how to grant it.
+            if !platform::accessibility_status() {
+                show_settings(app.handle());
+            }
             let handle = app.handle().clone();
             platform::start_monitor(app.handle().clone(), move |field| {
                 follow_field(&handle, field.bounds)
@@ -1058,11 +1154,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, WindowEvent::CloseRequested { .. }) {
-                for label in ["overlay", "underlines"] {
-                    if let Some(other) = window.app_handle().get_webview_window(label) {
-                        let _ = other.close();
-                    }
+            // Closing the settings only hides them; Emendo keeps running in
+            // the menu bar until "Quit Emendo".
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
             }
         })

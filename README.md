@@ -55,6 +55,10 @@ WebKit editors such as Apple Mail's compose body expose no text through `AXValue
 
 Hover is tracked natively (Rust polls the global cursor position while the overlay is visible), because WebKit receives no mouse-moved events while Emendo is not the active app — which is always the case while you type elsewhere. The field monitor follows the field when it scrolls or its window moves (without re-running the language check), ignores Emendo's own windows, and remembers the target element, so applying a suggestion still works after a click on the overlay moved focus.
 
+## Menu bar
+
+Emendo is a menu-bar app (no Dock icon, `LSUIElement`). The menu shows the current state (checking, paused, missing Accessibility access, language server not reachable) and offers *Pause/Resume Checking*, *Settings…* and *Quit Emendo*. Closing the settings window only hides it. On a start without Accessibility access the settings open automatically.
+
 ## Categories and underlines
 
 What the model checks for is configured as **categories** in the settings window: each has a name, a colour, a prompt that is sent to the model, and an on/off switch. The defaults are *Correctness* (red), *Clarity* (blue, may rewrite whole sentences) and *Style & tone* (purple); custom categories can be added. Changing them clears the result cache.

@@ -14,12 +14,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "=2.0.6", features = [] }
 
 [dependencies]
-tauri = { version = "=2.3.1", features = ["macos-private-api"] }
+tauri = { version = "=2.3.1", features = ["macos-private-api", "tray-icon"] }
 tauri-codegen = "=2.0.5"
 tauri-macros = "=2.0.5"
 tauri-utils = "=2.2.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+png = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

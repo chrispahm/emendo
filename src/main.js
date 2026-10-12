@@ -14,6 +14,9 @@ const state = {
   publishTimer: null,
   lastPublished: "",
   lastUnderlines: "",
+  paused: false,
+  serverError: null,
+  trayStatus: "",
   diagnostics: {
     field: "Waiting for a focused text field",
     check: "Not started",
@@ -555,7 +558,11 @@ function schedulePublish() {
 
 async function publishOverlay() {
   const field = state.latestField;
-  const view = checker.view();
+  const view = state.paused ? null : checker.view();
+  if (view) {
+    state.serverError = view.error && /request failed|error sending request|could not list the server|connection/i.test(view.error) ? view.error : null;
+    updateTrayStatus();
+  }
   const stats = checker.stats();
   setDiagnostic("check", view ? `${view.issues.length} issue(s) · ${stats.paragraphs} paragraphs · ${stats.pending} checking · ${stats.cached} cached${view.error ? ` · ${diagnosticError(view.error)}` : ""}` : "Waiting for a focused field");
   if (!field || !view || !view.hasText) {
@@ -595,8 +602,35 @@ async function hideOverlay(reason) {
   }
 }
 
+/** The status line of the menu-bar menu. */
+function updateTrayStatus() {
+  const text = state.paused
+    ? "Checking paused"
+    : !state.accessibility
+      ? "Needs Accessibility access"
+      : state.serverError
+        ? "Language server not reachable"
+        : "Checking as you type";
+  if (text === state.trayStatus) return;
+  state.trayStatus = text;
+  invoke("set_tray_status", { text }).catch(() => {});
+}
+
+async function setPaused(paused) {
+  state.paused = paused;
+  updateTrayStatus();
+  if (paused) {
+    checker.reset();
+    await invoke("set_underlines", { spans: [] }).catch(() => {});
+    await hideOverlay("Paused");
+  } else {
+    void invoke("refresh_field");
+  }
+}
+
 function onFieldUpdate(field) {
   state.latestField = field;
+  if (state.paused) return;
   setDiagnostic("event", `Received at ${timestamp()}`);
   setDiagnostic("field", fieldSummary(field));
   if (field.secure || !field.length) {
@@ -623,9 +657,11 @@ async function initMain() {
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
     listen("retry-check", () => checker.retry()),
+    listen("pause-changed", ({ payload }) => void setPaused(Boolean(payload))),
     listen("accessibility-status", ({ payload }) => {
       state.accessibility = Boolean(payload);
       updatePermissionUI();
+      updateTrayStatus();
     }),
     listen("overlay-ready", () => setDiagnostic("overlay", "Webview ready")),
     listen("overlay-rendered", ({ payload }) => setDiagnostic("overlay", `Rendered ${payload.issueCount || 0} issue(s)`)),

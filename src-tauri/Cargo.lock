@@ -670,6 +670,7 @@ version = "0.1.0"
 dependencies = [
  "core-foundation",
  "objc2",
+ "png",
  "reqwest",
  "serde",
  "serde_json",
