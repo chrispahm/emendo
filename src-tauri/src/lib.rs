@@ -555,16 +555,21 @@ fn start_underline_tracker(app: AppHandle) {
             std::thread::sleep(TICK);
             tick += 1;
             let state = app.state::<AppState>();
-            let (probe, has_marks) = state
+            let (probe, has_marks, frame) = state
                 .underlines
                 .lock()
-                .map(|u| (u.probe, !u.sent.is_empty()))
-                .unwrap_or((None, false));
+                .map(|u| (u.probe, !u.sent.is_empty(), u.window))
+                .unwrap_or((None, false, None));
             let front = platform::frontmost_pid();
             let rounded = probe
                 .and_then(|(start, end)| platform::probe_rect(start, end))
                 .map(|r| [r.x, r.y, r.width, r.height].map(|v| v.round() as i64));
-            let moved = rounded != last_probe || front != last_front;
+            // Word keeps reporting the old positions while it scrolls, so
+            // scroll input over the field counts as motion by itself.
+            let scrolling = frame
+                .and_then(|frame| platform::millis_since_scroll_in(&frame))
+                .is_some_and(|age| age < 120);
+            let moved = rounded != last_probe || front != last_front || scrolling;
             last_probe = rounded;
             last_front = front;
             if moved && has_marks {
@@ -1528,6 +1533,7 @@ pub fn run() {
             }
             start_hover_tracker(app.handle().clone());
             start_underline_tracker(app.handle().clone());
+            platform::start_scroll_watch();
             // A menu-bar app: no Dock icon, no app menu, settings via the tray.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);

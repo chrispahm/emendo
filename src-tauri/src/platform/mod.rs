@@ -139,6 +139,10 @@ mod unsupported {
     pub fn span_rects(_spans: &[(usize, usize, &str)], _clip: &Rect) -> Vec<Vec<Rect>> {
         Vec::new()
     }
+    pub fn start_scroll_watch() {}
+    pub fn millis_since_scroll_in(_area: &Rect) -> Option<u64> {
+        None
+    }
     pub fn probe_rect(_start: usize, _end: usize) -> Option<Rect> {
         None
     }

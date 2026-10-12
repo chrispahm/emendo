@@ -127,6 +127,24 @@ extern "C" {
     fn CGEventCreateKeyboardEvent(source: CFTypeRef, keycode: u16, key_down: bool) -> CFTypeRef;
     fn CGEventKeyboardSetUnicodeString(event: CFTypeRef, length: usize, string: *const u16);
     fn CGEventPostToPid(pid: i32, event: CFTypeRef);
+    fn CGEventTapCreate(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events_of_interest: u64,
+        callback: extern "C" fn(*const c_void, u32, CFTypeRef, *mut c_void) -> CFTypeRef,
+        user_info: *mut c_void,
+    ) -> CFTypeRef;
+    fn CGEventTapEnable(tap: CFTypeRef, enable: bool);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    fn CFMachPortCreateRunLoopSource(allocator: CFTypeRef, port: CFTypeRef, order: isize) -> CFTypeRef;
+    fn CFRunLoopGetCurrent() -> CFTypeRef;
+    fn CFRunLoopAddSource(run_loop: CFTypeRef, source: CFTypeRef, mode: CFStringRef);
+    fn CFRunLoopRun();
+    static kCFRunLoopCommonModes: CFStringRef;
 }
 
 const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
@@ -1440,6 +1458,66 @@ pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>>
                 .collect()
         })
         .collect()
+}
+
+/// Time (ms since the epoch) and position of the last scroll-wheel or
+/// mouse-drag event anywhere on screen.
+static LAST_SCROLL: Mutex<(u64, f64, f64)> = Mutex::new((0, 0.0, 0.0));
+/// The event tap, re-enabled if macOS disables it after a slow callback.
+static SCROLL_TAP: std::sync::atomic::AtomicPtr<c_void> = std::sync::atomic::AtomicPtr::new(ptr::null_mut());
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+extern "C" fn scroll_tap_callback(_proxy: *const c_void, kind: u32, event: CFTypeRef, _info: *mut c_void) -> CFTypeRef {
+    const TAP_DISABLED_BY_TIMEOUT: u32 = 0xFFFF_FFFE;
+    const TAP_DISABLED_BY_USER_INPUT: u32 = 0xFFFF_FFFF;
+    if kind == TAP_DISABLED_BY_TIMEOUT || kind == TAP_DISABLED_BY_USER_INPUT {
+        let tap = SCROLL_TAP.load(Ordering::Relaxed);
+        if !tap.is_null() {
+            unsafe { CGEventTapEnable(tap, true) };
+        }
+        return event;
+    }
+    let location = unsafe { CGEventGetLocation(event) };
+    if let Ok(mut last) = LAST_SCROLL.lock() {
+        *last = (now_millis(), location.x, location.y);
+    }
+    event
+}
+
+/// Watches scroll-wheel and mouse-drag events (listen-only: nothing is
+/// changed or delayed). Word does not update the positions it reports for
+/// its text until scrolling has ended, so motion has to be detected from the
+/// input itself to hide underlines while the text moves.
+pub fn start_scroll_watch() {
+    thread::spawn(|| unsafe {
+        const SESSION_TAP: u32 = 1;
+        const HEAD_INSERT: u32 = 0;
+        const LISTEN_ONLY: u32 = 1;
+        const MASK: u64 = (1 << 22) | (1 << 6); // scrollWheel, leftMouseDragged
+        let tap = CGEventTapCreate(SESSION_TAP, HEAD_INSERT, LISTEN_ONLY, MASK, scroll_tap_callback, ptr::null_mut());
+        if tap.is_null() {
+            eprintln!("[emendo] scroll-watch unavailable (event tap refused)");
+            return;
+        }
+        SCROLL_TAP.store(tap as *mut c_void, Ordering::Relaxed);
+        let source = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+        CGEventTapEnable(tap, true);
+        eprintln!("[emendo] scroll-watch started");
+        CFRunLoopRun();
+    });
+}
+
+/// Milliseconds since the last scroll or drag inside `area`, if any.
+pub fn millis_since_scroll_in(area: &Rect) -> Option<u64> {
+    let (at, x, y) = *LAST_SCROLL.lock().ok()?;
+    let inside = x >= area.x && x <= area.right() && y >= area.y && y <= area.bottom();
+    (at > 0 && inside).then(|| now_millis().saturating_sub(at))
 }
 
 /// Cheap motion probe: the screen rectangle of the first character of a span
