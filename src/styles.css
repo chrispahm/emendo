@@ -149,9 +149,7 @@ html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; ove
 /* A card opened from an underlined word shows just that suggestion. */
 .overlay-root[data-anchored="true"] .card-header,
 .overlay-root[data-anchored="true"] .card-footer,
-.overlay-root[data-anchored="true"] .explaining { width: 70%; height: 10px; margin: 8px 0 2px !important; border-radius: 5px; background: linear-gradient(90deg, rgba(255,255,255,.06), rgba(255,255,255,.14), rgba(255,255,255,.06)); background-size: 200% 100%; animation: shimmer 1.2s linear infinite; }
-@keyframes shimmer { to { background-position: -200% 0; } }
-.card-more { display: none; }
+.overlay-root[data-anchored="true"] .card-more { display: none; }
 .overlay-root[data-anchored="true"] .suggestions { padding: 8px; }
 .overlay-root[data-anchored="true"] .suggestion { background: transparent; }
 .ignore { margin-top: 6px; border: 0; padding: 2px 0; color: #8ba69f; background: transparent; font-size: 11px; }

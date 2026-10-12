@@ -5,7 +5,7 @@
 //   http://127.0.0.1:1420/?window=overlay&dir=up      card opening upwards
 //   http://127.0.0.1:1420/?window=overlay&issues=0    "looks good" state
 //   …&long  "check whole document" button, …&progress  document progress,
-//   …&checking  spinner, …&error=Text  error line
+//   …&checking  spinner, …&error=Text  error line, …&anchor=2  card at a word
 //   http://127.0.0.1:1420/?window=main                settings window
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, emitTo as tauriEmitTo, listen as tauriListen } from "@tauri-apps/api/event";
@@ -33,7 +33,7 @@ const SAMPLE_ISSUES = [
 
 function mockOverlayPayload() {
   const count = Number(params.get("issues") ?? SAMPLE_ISSUES.length);
-  const issues = SAMPLE_ISSUES.slice(0, count).map((issue) => ({ ...issue, segmentStart: 0, segmentText: SAMPLE_TEXT }));
+  const issues = SAMPLE_ISSUES.slice(0, count).map((issue) => ({ ...issue, key: `0:${issue.start}:${issue.end}`, segmentStart: 0, segmentText: SAMPLE_TEXT }));
   const longDocument = params.has("long");
   return {
     issues,
@@ -128,4 +128,9 @@ export function mountOverlayMock() {
   desktop.querySelector("#mock-window").append(app);
   mockCommands.set_overlay_expanded({ expanded: false, cardHeight: 0 });
   mockListeners.get("overlay-state")?.({ payload: mockOverlayPayload() });
+  // ?anchor=<n>: open the card of the n-th suggestion as if its underline was hovered.
+  if (params.has("anchor")) {
+    const issue = SAMPLE_ISSUES[Number(params.get("anchor") || 0)];
+    mockListeners.get("underline-hover")?.({ payload: { key: `0:${issue.start}:${issue.end}`, rect: { x: 0, y: 0, width: 50, height: 16 } } });
+  }
 }
