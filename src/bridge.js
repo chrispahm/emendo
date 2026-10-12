@@ -41,6 +41,7 @@ function mockOverlayPayload() {
     progress: params.has("progress") ? { done: 12, total: 268 } : null,
     canCheckDocument: longDocument,
     error: params.get("error"),
+    failedCount: params.get("error") ? 1 : 0,
     hasText: true,
     fieldBounds: { x: 0, y: 0, width: 0, height: 0 },
   };

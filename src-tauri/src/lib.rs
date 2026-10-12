@@ -367,9 +367,12 @@ fn start_hover_tracker(app: AppHandle) {
             }
             // Underlines are hit-tested a little generously: they are thin.
             let now_hovered = match (over_card, cursor) {
+                // Overlapping suggestions (a word inside a rewritten sentence):
+                // the smallest mark under the cursor is the most specific.
                 (false, Some((x, y))) => hits
                     .iter()
-                    .find(|(_, rect)| contains(rect, x, y, -2.0))
+                    .filter(|(_, rect)| contains(rect, x, y, -2.0))
+                    .min_by(|(_, a), (_, b)| (a.width * a.height).total_cmp(&(b.width * b.height)))
                     .map(|(key, _)| UnderlineHover {
                         key: key.clone(),
                         // Anchor the card to all lines of the suggestion, so it
@@ -417,6 +420,9 @@ fn refresh_underlines(app: &AppHandle) {
             underlines.window.take().is_some()
         });
         if was_shown {
+            // Clear the drawing too: the window is reused for the next field,
+            // and stale marks would reappear there at the old offsets.
+            let _ = window.emit("underline-marks", Vec::<UnderlineMark>::new());
             let _ = window.hide();
         }
         return;
@@ -470,6 +476,15 @@ fn refresh_underlines(app: &AppHandle) {
         let _ = window.show();
     }
     if let Some(marks) = send {
+        eprintln!(
+            "[emendo] underline-marks spans={} marks={} frame=({},{} {}x{})",
+            spans.len(),
+            marks.len(),
+            frame.x,
+            frame.y,
+            frame.width,
+            frame.height
+        );
         let _ = window.emit("underline-marks", &marks);
     }
 }
@@ -484,6 +499,11 @@ fn start_underline_tracker(app: AppHandle) {
 /// The suggestions to underline (only those near the caret for long texts).
 #[tauri::command]
 fn set_underlines(app: AppHandle, state: State<'_, AppState>, spans: Vec<UnderlineSpan>) -> Result<(), String> {
+    eprintln!(
+        "[emendo] set-underlines count={} keys={:?}",
+        spans.len(),
+        spans.iter().map(|s| s.key.as_str()).take(5).collect::<Vec<_>>()
+    );
     state.underlines.lock().map_err(|_| "underline mutex poisoned")?.spans = spans;
     refresh_underlines(&app);
     Ok(())
@@ -520,6 +540,7 @@ pub struct Issue {
     /// Exact text span (with a little context) the suggestion replaces.
     #[serde(default)]
     pub original: String,
+    #[serde(default)]
     pub message: String,
     #[serde(default)]
     pub replacement: Option<String>,
@@ -983,7 +1004,13 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             config: Mutex::new(AppConfig::default()),
-            client: Client::new(),
+            // Without timeouts an unreachable server (dropped packets) would
+            // leave checks hanging forever instead of reporting an error.
+            client: Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(5))
+                .timeout(std::time::Duration::from_secs(180))
+                .build()
+                .expect("HTTP client"),
             overlay: Mutex::new(OverlayLayout::default()),
             underlines: Mutex::new(Underlines::default()),
             detected_model: Mutex::new(None),

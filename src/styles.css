@@ -84,6 +84,7 @@ textarea:focus { border-color: #91dbbd; box-shadow: 0 0 0 3px rgba(145, 219, 189
   --tone-issues-ink: #2a1a05;
   --tone-clean: #7fdcae;
   --tone-clean-ink: #0d2419;
+  --tone-error: #d9534f;
   --overlay-surface: rgba(24, 31, 38, .97);
   --overlay-line: rgba(183, 233, 213, .16);
 }
@@ -95,6 +96,7 @@ html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; ove
 .overlay-root > .overlay-badge { position: absolute; top: var(--pad); left: var(--pad); box-shadow: 0 0 0 2px rgba(17, 21, 29, .9), 0 4px 12px rgba(0, 0, 0, .35); transition: transform .12s ease; }
 .overlay-root > .overlay-badge:hover { transform: scale(1.08); }
 .overlay-root[data-tone="clean"] .overlay-badge { color: var(--tone-clean-ink); background: var(--tone-clean); }
+.overlay-root[data-tone="error"] .overlay-badge { color: #fff; background: var(--tone-error); }
 /* Re-checking: keep the badge's colour, swap its content for a spinner. */
 .overlay-root[data-checking="true"] .overlay-badge { color: transparent; }
 .overlay-root[data-checking="true"] .overlay-badge::after { content: ""; position: absolute; inset: 6px; border: 2px solid rgba(17, 21, 29, .25); border-top-color: rgba(17, 21, 29, .8); border-radius: 50%; animation: spin .8s linear infinite; }
@@ -102,7 +104,7 @@ html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; ove
 
 /* The card is always laid out at its real width so its height can be measured
    before the native window grows; it is only moved on-screen when expanded. */
-.overlay-card { position: absolute; top: 0; left: -10000px; display: flex; flex-direction: column; width: var(--card-width); max-height: var(--card-max-height); overflow: hidden; border: 1px solid var(--overlay-line); border-radius: 14px; background: var(--overlay-surface); box-shadow: 0 12px 30px rgba(0, 0, 0, .38); visibility: hidden; }
+.overlay-card { position: absolute; top: 0; left: -10000px; display: flex; flex-direction: column; width: var(--card-width); max-height: var(--card-max-height); overflow: hidden; border: 1px solid var(--overlay-line); border-radius: 14px; background: var(--overlay-surface); box-shadow: 0 3px 8px rgba(0, 0, 0, .32); visibility: hidden; }
 .overlay-root[data-mode="expanded"] .overlay-card { inset: var(--pad); width: auto; max-height: none; visibility: visible; animation: card-in .14s ease-out; }
 .overlay-root .overlay-card.measuring { inset: auto; top: 0; height: auto; max-height: var(--card-max-height); width: var(--card-width); }
 .overlay-root[data-mode="expanded"] > .overlay-badge, .overlay-root[data-mode="resizing"] > * { visibility: hidden; }
@@ -128,7 +130,9 @@ html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; ove
 .replacement.failed { cursor: not-allowed; background: rgba(240, 165, 154, .12); }
 .replacement.failed ins { color: #9faaa5; }
 .card-more { padding: 4px 10px 2px; color: #8ba69f; font-size: 11px; }
-.card-error { flex: none; margin: 0; padding: 0 12px 8px; color: #f0a59a; font-size: 11px; line-height: 1.35; }
+.card-error { display: grid; flex: none; gap: 8px; margin: 0; padding: 0 12px 12px; color: #f0a59a; font-size: 12px; line-height: 1.4; }
+.card-error p { margin: 0; color: #c9b4b0; }
+.overlay-root[data-direction="up"] .card-error { padding: 12px 12px 0; }
 .card-footer { flex: none; padding: 0 8px 8px; }
 .overlay-root[data-direction="up"] .card-footer { padding: 8px 8px 0; }
 .card-action { width: 100%; border: 1px solid var(--overlay-line); border-radius: 8px; padding: 7px 10px; color: #d7e2e0; background: rgba(255, 255, 255, .04); font-size: 12px; font-weight: 600; }

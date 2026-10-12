@@ -20,6 +20,8 @@ const CACHE_LIMIT = 5_000;
 const REMEMBERED_FIELDS = 8;
 /** Long documents: only underline suggestions this close to the caret. */
 const UNDERLINE_WINDOW = 6_000;
+/** While checks fail (e.g. the server is down), retry this often. */
+const RETRY_MS = 15_000;
 
 // Keep in sync with is_paragraph_separator() in src-tauri/src/platform/macos.rs.
 const SEPARATORS = new Set(["\n", "\r", "\u0007", "\u000c", " "]);
@@ -61,6 +63,16 @@ export function createChecker({ debounceMs, onChange }) {
   let timer = null;
   let inflight = 0;
   let lastError = null;
+  let retryTimer = null;
+
+  /** Clears the failure marks and tries the failed paragraphs again. */
+  function retry() {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+    failed.clear();
+    solo.clear();
+    pump();
+  }
 
   function remember(text, issues) {
     cache.delete(text);
@@ -138,6 +150,8 @@ export function createChecker({ debounceMs, onChange }) {
       checkGroup(group)
         .then(() => {
           lastError = null;
+          clearTimeout(retryTimer);
+          retryTimer = null;
         })
         .catch((error) => {
           console.warn("[emendo] check failed", error);
@@ -146,6 +160,7 @@ export function createChecker({ debounceMs, onChange }) {
           } else {
             lastError = String(error);
             failed.add(group[0].text);
+            if (!retryTimer) retryTimer = setTimeout(retry, RETRY_MS);
           }
         })
         .finally(() => {
@@ -218,6 +233,8 @@ export function createChecker({ debounceMs, onChange }) {
       onChange();
     },
 
+    retry,
+
     /** The user dismissed a suggestion. */
     ignore({ segmentText, start, end, replacement }) {
       ignored.add(ignoreKey(segmentText, { start, end, replacement }));
@@ -254,6 +271,9 @@ export function createChecker({ debounceMs, onChange }) {
       issues.sort((a, b) => atCaret(a) - atCaret(b) || a.segmentStart + a.start - (b.segmentStart + b.start));
       const checkable = scope().filter((p) => isCheckable(p.text));
       const done = checkable.filter((p) => cache.has(p.text)).length;
+      // Paragraphs we should have checked but could not: the field is not
+      // "clean", it is unchecked.
+      const failedCount = checkable.filter((p) => failed.has(p.text) && !cache.has(p.text)).length;
       const nearCaret = (issue) => doc.full || doc.caret == null || Math.abs(issue.segmentStart + issue.start - doc.caret) < UNDERLINE_WINDOW;
       return {
         issues,
@@ -267,7 +287,8 @@ export function createChecker({ debounceMs, onChange }) {
         checking: pending.size > 0 || (timer !== null && checkable.some(wanted)),
         progress: doc.wholeDocument ? { done, total: checkable.length } : null,
         canCheckDocument: !doc.wholeDocument && !(doc.full && doc.length <= AUTO_CHECK_LIMIT),
-        error: lastError,
+        error: failedCount > 0 ? lastError : null,
+        failedCount,
         hasText: doc.length > 0,
       };
     },

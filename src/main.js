@@ -295,7 +295,10 @@ function renderOverlay() {
   document.querySelector("#overlay-card").addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button || button.disabled) return;
-    if (button.id === "check-document") {
+    if (button.id === "retry-check") {
+      overlay.holdOpen = true;
+      void emitTo("main", "retry-check");
+    } else if (button.id === "check-document") {
       overlay.holdOpen = true;
       void emitTo("main", "check-document");
     } else if (button.classList.contains("replacement")) {
@@ -424,8 +427,18 @@ function ignoreIssue(issue) {
 /** Rendering hundreds of suggestions makes the card sluggish; show the first ones. */
 const MAX_LISTED = 40;
 
+/** A user-facing description of a failed check. */
+function describeError(error) {
+  if (/request failed|error sending request|could not list the server|connection/i.test(error)) {
+    return { title: "Language server not reachable", detail: "Emendo could not connect to the language model. Check that the server is running and that the base URL in the settings is correct." };
+  }
+  if (/token budget/i.test(error)) return { title: "Check incomplete", detail: error };
+  return { title: "Check failed", detail: error };
+}
+
 function overlayTitle(data, issues) {
   if (data.progress && data.progress.done < data.progress.total) return `Checking document… ${data.progress.done}/${data.progress.total}`;
+  if (data.error && !issues.length) return describeError(data.error).title;
   if (issues.length) return issueSummary(issues).replace("issue", "suggestion").replace(" found", "");
   if (data.checking) return "Checking…";
   return "Looks good";
@@ -450,9 +463,10 @@ function renderOverlayState() {
   if (signature === overlay.renderedSignature) return;
   overlay.renderedSignature = signature;
   const issues = data.issues || [];
-  app.dataset.tone = issues.length ? "issues" : "clean";
+  const failed = Boolean(data.error);
+  app.dataset.tone = issues.length ? "issues" : failed ? "error" : "clean";
   app.dataset.checking = String(Boolean(data.checking));
-  const badgeContent = issues.length ? String(issues.length) : "✓";
+  const badgeContent = issues.length ? String(issues.length) : failed ? "!" : "✓";
   badge.textContent = badgeContent;
   const listed = anchored ? [anchored] : issues.slice(0, MAX_LISTED);
   card.innerHTML = `
@@ -477,8 +491,13 @@ function renderOverlayState() {
             </li>`;
         }).join("")}
         ${issues.length > listed.length ? `<li class="card-more">+ ${issues.length - listed.length} more further on in the document</li>` : ""}
-      </ol>` : `<p class="card-empty">${data.checking ? "Checking the text…" : "No issues found."}</p>`}
-    ${data.error ? `<p class="card-error">${escapeHtml(data.error)}</p>` : ""}
+      </ol>` : failed ? "" : `<p class="card-empty">${data.checking ? "Checking the text…" : "No issues found."}</p>`}
+    ${failed ? `
+      <div class="card-error">
+        ${issues.length ? `<strong>${escapeHtml(describeError(data.error).title)}</strong>` : ""}
+        <p>${escapeHtml(describeError(data.error).detail)}</p>
+        <button id="retry-check" class="card-action" type="button">${data.checking ? "Retrying…" : "Retry now"}</button>
+      </div>` : ""}
     ${data.canCheckDocument ? `<footer class="card-footer"><button id="check-document" class="card-action" type="button">Check whole document</button></footer>` : ""}
   `;
   overlay.listed = listed;
@@ -603,6 +622,7 @@ async function initMain() {
     }),
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
+    listen("retry-check", () => checker.retry()),
     listen("accessibility-status", ({ payload }) => {
       state.accessibility = Boolean(payload);
       updatePermissionUI();
