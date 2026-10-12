@@ -96,6 +96,7 @@ extern "C" {
     ) -> AXError;
     fn AXValueGetValue(value: AXValueRef, type_: AXValueType, value_ptr: *mut c_void) -> bool;
     fn AXValueCreate(type_: AXValueType, value_ptr: *const c_void) -> AXValueRef;
+    fn AXValueGetTypeID() -> core_foundation::base::CFTypeID;
     fn AXUIElementIsAttributeSettable(
         element: AXUIElementRef,
         attribute: CFStringRef,
@@ -108,6 +109,7 @@ extern "C" {
 extern "C" {
     fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     fn CFHash(value: CFTypeRef) -> usize;
+    fn CFGetTypeID(value: CFTypeRef) -> core_foundation::base::CFTypeID;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -230,11 +232,13 @@ impl AxElement {
         (unsafe { AXUIElementGetPid(self.0, &mut pid) } == K_AX_ERROR_SUCCESS).then_some(pid)
     }
 
+    /// A string attribute. Other value types (an AXValue of a slider is a
+    /// number) yield None: treating them as CFString raises an Objective-C
+    /// exception, which aborts the whole app.
     fn string(&self, attribute: &'static str) -> Option<String> {
-        let value = attr(self.0, attribute)?;
-        let text = cf_string(value);
-        unsafe { CFRelease(value) };
-        Some(text)
+        self.value(attribute)?
+            .downcast::<CFString>()
+            .map(|text| text.to_string())
     }
 
     fn rect(&self) -> Option<Rect> {
@@ -321,13 +325,11 @@ fn attr(element: AXUIElementRef, attribute: &'static str) -> Option<CFTypeRef> {
     }
 }
 
-fn cf_string(value: CFTypeRef) -> String {
-    // AXUIElementCopyAttributeValue returns a retained value. Borrow it while
-    // converting to Rust and let the caller release the original CF object.
-    unsafe { CFString::wrap_under_get_rule(value as CFStringRef).to_string() }
-}
-
 fn ax_value<T: Default>(value: CFTypeRef, kind: AXValueType) -> Option<T> {
+    // Apps may answer geometry attributes with other types; only read AXValues.
+    if unsafe { CFGetTypeID(value) != AXValueGetTypeID() } {
+        return None;
+    }
     let mut result = T::default();
     unsafe { AXValueGetValue(value as AXValueRef, kind, (&mut result as *mut T).cast()) }
         .then_some(result)
@@ -849,7 +851,13 @@ fn wake_lazy_documents(focused: &AxElement) {
 fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
     let role = element.string("AXRole")?;
     let secure = role == AX_SECURE_TEXT_FIELD_ROLE;
-    let exposes_editable_range = element.has("AXSelectedTextRange");
+    // Some apps (Electron) report a text selection on buttons and links too.
+    let control = matches!(
+        role.as_str(),
+        "AXButton" | "AXLink" | "AXRadioButton" | "AXCheckBox" | "AXMenuItem" | "AXMenuButton"
+            | "AXPopUpButton" | "AXSlider" | "AXTab" | "AXImage" | "AXStaticText"
+    );
+    let exposes_editable_range = !control && element.has("AXSelectedTextRange");
     if secure || (!is_text_role(&role) && !exposes_editable_range) {
         return None;
     }

@@ -87,13 +87,13 @@ fn system_prompt(categories: &[Category]) -> String {
     }
     prompt.push_str(
         "Only report problems that belong to one of these categories; leave everything else unchanged. \
-Return JSON only, with no markdown or explanation, in this exact shape: \
-{\"issues\":[{\"original\":\"exact text from the input\",\"replacement\":\"corrected text\",\"message\":\"Short explanation\",\"category\":\"<category id>\"}]}. \
+Return compact single-line JSON only, with no markdown or explanation, in this exact shape: \
+{\"issues\":[{\"original\":\"exact text from the input\",\"replacement\":\"corrected text\",\"category\":\"<category id>\"}]}. \
 Rules: `original` must be copied character for character from the input and contain at least one complete word; \
 include neighbouring words when needed to make it unique. `replacement` is the full corrected version of `original`. \
 For a missing punctuation mark, include the word before it, e.g. original \"gemacht weil\", replacement \"gemacht, weil\". \
 `category` must be one of the category ids above. Do not report offsets. \
-Write `message` in the language of the input text. Use an empty issues array when there are no problems.",
+Use an empty issues array when there are no problems.",
     );
     prompt
 }
@@ -137,6 +137,10 @@ struct AppState {
     client: Client,
     overlay: Mutex<OverlayLayout>,
     underlines: Mutex<Underlines>,
+    /// Running checks that can be cancelled, by request id.
+    requests: Mutex<std::collections::HashMap<u64, futures_util::future::AbortHandle>>,
+    /// Base URLs whose server rejected `response_format` (JSON schema).
+    schema_unsupported: Mutex<Vec<String>>,
     /// Model found on the server when none is configured: (base URL, model).
     detected_model: Mutex<Option<(String, String)>>,
 }
@@ -577,24 +581,6 @@ struct ChatMessage {
     content: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct ChatCompletionRequest<'a> {
-    model: &'a str,
-    messages: Vec<ChatMessageRequest<'a>>,
-    temperature: f32,
-    max_tokens: u32,
-    /// Turns off the "thinking" phase of reasoning models such as Qwen3
-    /// (understood by vLLM and SGLang). With thinking enabled the model spent
-    /// the whole token budget reasoning on longer texts and returned no JSON,
-    /// and was ~5x slower.
-    chat_template_kwargs: serde_json::Value,
-}
-
-#[derive(Debug, Serialize)]
-struct ChatMessageRequest<'a> {
-    role: &'a str,
-    content: &'a str,
-}
 
 fn chat_completions_endpoint(base_url: &str) -> String {
     format!("{}/chat/completions", base_url.trim_end_matches('/'))
@@ -721,45 +707,71 @@ async fn resolve_model(state: &AppState, config: &AppConfig) -> Result<String, S
     Ok(model)
 }
 
-#[tauri::command]
-async fn check_text(text: String, state: State<'_, AppState>) -> Result<Analysis, String> {
-    if text.trim().is_empty() {
-        return Ok(Analysis { issues: Vec::new() });
-    }
+/// JSON schema for the issue list. Constraining the output (vLLM / SGLang
+/// "guided decoding") keeps answers compact and always parseable; explanations
+/// are not part of it — they are fetched on demand (`explain_issues`), which
+/// made checks about three times faster.
+fn issues_schema(categories: &[Category]) -> serde_json::Value {
+    let ids: Vec<&str> = categories.iter().filter(|c| c.enabled).map(|c| c.id.as_str()).collect();
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "issues": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "original": { "type": "string" },
+                        "replacement": { "type": "string" },
+                        "category": { "type": "string", "enum": ids }
+                    },
+                    "required": ["original", "replacement", "category"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "required": ["issues"],
+        "additionalProperties": false
+    })
+}
 
-    let config = state
-        .config
-        .lock()
-        .map_err(|_| "config mutex poisoned")?
-        .clone();
+/// One chat completion that should answer with JSON matching `schema`.
+/// Servers that reject `response_format` are remembered and asked without it.
+async fn chat_json(
+    state: &AppState,
+    config: &AppConfig,
+    system: &str,
+    user: &str,
+    schema: serde_json::Value,
+    max_tokens: u32,
+) -> Result<String, String> {
     let endpoint = chat_completions_endpoint(&config.base_url);
-    let model = resolve_model(&state, &config).await?;
-    eprintln!(
-        "[emendo] check-text chars={} endpoint={} model={}",
-        text.chars().count(),
-        endpoint,
-        model
-    );
-    let system_prompt = system_prompt(&config.categories);
-    let request = ChatCompletionRequest {
-        model: &model,
-        messages: vec![
-            ChatMessageRequest {
-                role: "system",
-                content: &system_prompt,
-            },
-            ChatMessageRequest {
-                role: "user",
-                content: &text,
-            },
+    let model = resolve_model(state, config).await?;
+    let use_schema = !state
+        .schema_unsupported
+        .lock()
+        .map_err(|_| "schema mutex poisoned")?
+        .contains(&config.base_url);
+    let mut request = serde_json::json!({
+        "model": model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
         ],
-        temperature: config.temperature,
-        // Room for many issues in a long chunk; a cut-off answer is invalid JSON.
-        max_tokens: (512 + text.chars().count() as u32).min(4096),
-        chat_template_kwargs: serde_json::json!({ "enable_thinking": false }),
-    };
-
-    let mut builder = state.client.post(endpoint).json(&request);
+        "temperature": config.temperature,
+        "max_tokens": max_tokens,
+        // Turns off the "thinking" phase of reasoning models (Qwen3 etc.;
+        // understood by vLLM and SGLang). With thinking on, longer texts used
+        // the whole token budget and the answers were ~5x slower.
+        "chat_template_kwargs": { "enable_thinking": false },
+    });
+    if use_schema {
+        request["response_format"] = serde_json::json!({
+            "type": "json_schema",
+            "json_schema": { "name": "answer", "schema": schema, "strict": true },
+        });
+    }
+    let mut builder = state.client.post(&endpoint).json(&request);
     if !config.api_key.trim().is_empty() {
         builder = builder.bearer_auth(config.api_key.trim());
     }
@@ -772,7 +784,16 @@ async fn check_text(text: String, state: State<'_, AppState>) -> Result<Analysis
         .text()
         .await
         .map_err(|e| format!("Could not read backend response: {e}"))?;
-    eprintln!("[emendo] backend-response status={} bytes={}", status, body.len());
+    eprintln!("[emendo] backend-response status={} bytes={} schema={}", status, body.len(), use_schema);
+    if use_schema && (status.as_u16() == 400 || status.as_u16() == 422) {
+        eprintln!("[emendo] server rejected response_format; retrying without schema");
+        state
+            .schema_unsupported
+            .lock()
+            .map_err(|_| "schema mutex poisoned")?
+            .push(config.base_url.clone());
+        return Box::pin(chat_json(state, config, system, user, serde_json::Value::Null, max_tokens)).await;
+    }
     if !status.is_success() {
         return Err(format!("Backend returned {status}: {body}"));
     }
@@ -782,11 +803,59 @@ async fn check_text(text: String, state: State<'_, AppState>) -> Result<Analysis
         .choices
         .first()
         .ok_or("Backend returned no choices")?;
-    let content = choice.message.content.as_deref().unwrap_or_default().trim();
+    let content = choice.message.content.as_deref().unwrap_or_default().trim().to_string();
     if content.is_empty() && choice.finish_reason.as_deref() == Some("length") {
         return Err("The model used its whole token budget without answering (is a thinking/reasoning mode enabled?)".into());
     }
-    let mut analysis = parse_analysis(content)?;
+    Ok(content)
+}
+
+/// Checks `text`. `request_id` lets the frontend cancel the request with
+/// `cancel_check` once the text it was about is gone (the user kept typing);
+/// dropping the HTTP request also makes the server stop generating.
+#[tauri::command]
+async fn check_text(
+    text: String,
+    request_id: Option<u64>,
+    state: State<'_, AppState>,
+) -> Result<Analysis, String> {
+    if text.trim().is_empty() {
+        return Ok(Analysis { issues: Vec::new() });
+    }
+    let config = state
+        .config
+        .lock()
+        .map_err(|_| "config mutex poisoned")?
+        .clone();
+    eprintln!("[emendo] check-text chars={} request={:?}", text.chars().count(), request_id);
+    let (abort, registration) = futures_util::future::AbortHandle::new_pair();
+    if let Some(id) = request_id {
+        state.requests.lock().map_err(|_| "request mutex poisoned")?.insert(id, abort);
+    }
+    let system = system_prompt(&config.categories);
+    let request = chat_json(
+        &state,
+        &config,
+        &system,
+        &text,
+        issues_schema(&config.categories),
+        // Room for many issues in a long chunk; a cut-off answer is invalid JSON.
+        (256 + text.chars().count() as u32).min(4096),
+    );
+    let result = futures_util::future::Abortable::new(request, registration).await;
+    if let Some(id) = request_id {
+        if let Ok(mut requests) = state.requests.lock() {
+            requests.remove(&id);
+        }
+    }
+    let content = match result {
+        Ok(content) => content?,
+        Err(_) => {
+            eprintln!("[emendo] check-cancelled request={:?}", request_id);
+            return Err("cancelled".into());
+        }
+    };
+    let mut analysis = parse_analysis(&content)?;
     let reported = analysis.issues.len();
     analysis.issues = resolve_issues(&text, analysis.issues);
     for issue in &mut analysis.issues {
@@ -798,11 +867,119 @@ async fn check_text(text: String, state: State<'_, AppState>) -> Result<Analysis
             reported - analysis.issues.len()
         );
     }
-    eprintln!(
-        "[emendo] analysis-complete issues={}",
-        analysis.issues.len()
-    );
+    eprintln!("[emendo] analysis-complete issues={}", analysis.issues.len());
     Ok(analysis)
+}
+
+/// Bump when the request format changes in a way that changes results.
+const PROMPT_VERSION: &str = "2";
+
+/// FNV-1a: a stable hash (unlike std's DefaultHasher) for persisted keys.
+fn fnv1a(text: &str) -> u64 {
+    text.bytes().fold(0xcbf29ce484222325, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    })
+}
+
+/// Identifies everything that shapes a result — server, model, prompts — so
+/// cached results are only reused for the same configuration.
+#[tauri::command]
+fn prompt_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    let source = format!(
+        "{PROMPT_VERSION}\n{}\n{}\n{}",
+        config.base_url.trim_end_matches('/'),
+        config.model,
+        system_prompt(&config.categories)
+    );
+    Ok(format!("{:016x}", fnv1a(&source)))
+}
+
+fn result_cache_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("results.json"))
+}
+
+/// Results of earlier sessions, so reopening a document costs no requests.
+/// Keys are hashes; the values hold the suggested snippets, not whole texts.
+#[tauri::command]
+fn load_result_cache(app: AppHandle) -> Result<String, String> {
+    match fs::read_to_string(result_cache_path(&app)?) {
+        Ok(json) => Ok(json),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("[]".into()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+fn save_result_cache(app: AppHandle, data: String) -> Result<(), String> {
+    fs::write(result_cache_path(&app)?, data).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_check(state: State<'_, AppState>, request_id: u64) {
+    if let Some(abort) = state.requests.lock().ok().and_then(|mut r| r.remove(&request_id)) {
+        abort.abort();
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ExplainItem {
+    /// The sentence or paragraph the suggestion is in.
+    context: String,
+    original: String,
+    replacement: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Explanations {
+    #[serde(default)]
+    explanations: Vec<String>,
+}
+
+/// Short explanations for suggestions, fetched only when a card shows them.
+#[tauri::command]
+async fn explain_issues(items: Vec<ExplainItem>, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    let mut user = String::new();
+    for (index, item) in items.iter().enumerate() {
+        let context: String = item.context.chars().take(600).collect();
+        user.push_str(&format!(
+            "{}. Text: {}\n   Change: {:?} -> {:?}\n",
+            index + 1,
+            context,
+            item.original,
+            item.replacement
+        ));
+    }
+    let system = "You explain writing corrections. For each numbered change, write one short sentence \
+(at most 15 words) saying why the change improves the text. Write in the language of the text. \
+Return compact JSON: {\"explanations\":[\"...\"]} with exactly one entry per change, in order.";
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "explanations": {
+                "type": "array",
+                "items": { "type": "string" },
+                "minItems": items.len(),
+                "maxItems": items.len()
+            }
+        },
+        "required": ["explanations"],
+        "additionalProperties": false
+    });
+    let content = chat_json(&state, &config, system, &user, schema, 60 + 50 * items.len() as u32).await?;
+    let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+    let mut explanations = serde_json::from_str::<Explanations>(cleaned)
+        .or_else(|_| serde_json::from_str::<Explanations>(&escape_control_characters(cleaned)))
+        .map_err(|e| format!("Invalid explanations: {e}"))?
+        .explanations;
+    explanations.resize(items.len(), String::new());
+    Ok(explanations)
 }
 
 /// Locates each issue's `original` text in `text` and sets UTF-16 offsets.
@@ -1100,6 +1277,8 @@ pub fn run() {
             overlay: Mutex::new(OverlayLayout::default()),
             underlines: Mutex::new(Underlines::default()),
             detected_model: Mutex::new(None),
+            requests: Mutex::new(std::collections::HashMap::new()),
+            schema_unsupported: Mutex::new(Vec::new()),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
@@ -1108,6 +1287,11 @@ pub fn run() {
             get_process_path,
             open_accessibility_settings,
             check_text,
+            cancel_check,
+            prompt_fingerprint,
+            load_result_cache,
+            save_result_cache,
+            explain_issues,
             apply_fix,
             read_field_text,
             show_overlay,

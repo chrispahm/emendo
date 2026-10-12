@@ -669,6 +669,7 @@ name = "emendo"
 version = "0.1.0"
 dependencies = [
  "core-foundation",
+ "futures-util",
  "objc2",
  "png",
  "reqwest",

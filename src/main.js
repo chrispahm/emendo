@@ -258,7 +258,8 @@ async function saveSettings(event) {
   try {
     state.config = await invoke("save_config", { config: next });
     renderCategories(state.config.categories);
-    // Cached results were produced with the old prompts.
+    // Results of the old configuration no longer match the fingerprint.
+    await refreshFingerprint();
     checker.clearCache();
     document.querySelector("#save-status").textContent = "Saved. The monitor will use these settings on the next check.";
   } catch (error) {
@@ -281,6 +282,9 @@ const overlay = {
   expandTimer: null,
   // The underlined word whose card is open ({ key, rect }), if any.
   anchor: null,
+  // Explanations fetched on demand: issue identity -> text ("" = none,
+  // null = loading). Checks no longer include them; that made them ~3x faster.
+  explanations: new Map(),
   anchorTimer: null,
 };
 
@@ -376,6 +380,7 @@ async function setOverlayExpanded(expanded) {
     const direction = await invoke("set_overlay_expanded", { expanded, cardHeight, anchor: expanded ? overlay.anchor?.rect ?? null : null });
     app.dataset.direction = direction;
     console.info("[emendo] overlay", expanded ? "expanded" : "collapsed", { direction, cardHeight });
+    if (expanded) requestExplanations(overlay.listed);
     if (import.meta.env.DEV && expanded) requestAnimationFrame(() => window.__devLayout?.());
   } catch (error) {
     console.warn("[emendo] overlay resize failed", error);
@@ -417,6 +422,34 @@ function categoryLabel(id, categories = []) {
 
 function issuesOf(data) {
   return data?.issues || [];
+}
+
+const explanationKey = (issue) => `${issue.segmentText}\u0000${issue.start}:${issue.end}:${issue.replacement}`;
+/** At most this many explanations are requested at once (one request). */
+const EXPLAIN_BATCH = 8;
+
+/** Fetches explanations for the suggestions an open card shows. */
+function requestExplanations(listed) {
+  const missing = listed
+    .filter((issue) => !issue.message && !overlay.explanations.has(explanationKey(issue)))
+    .slice(0, EXPLAIN_BATCH);
+  if (!missing.length) return;
+  missing.forEach((issue) => overlay.explanations.set(explanationKey(issue), null));
+  const items = missing.map((issue) => ({
+    context: issue.segmentText,
+    original: issue.segmentText.slice(issue.start, issue.end),
+    replacement: issue.replacement ?? "",
+  }));
+  invoke("explain_issues", { items })
+    .then((texts) => missing.forEach((issue, i) => overlay.explanations.set(explanationKey(issue), texts[i] || "")))
+    .catch((error) => {
+      console.warn("[emendo] explanations failed", error);
+      missing.forEach((issue) => overlay.explanations.set(explanationKey(issue), ""));
+    })
+    .finally(() => {
+      renderOverlayState();
+      void fitExpandedCard();
+    });
 }
 
 /** Hides a suggestion for good (until the paragraph changes). */
@@ -462,7 +495,8 @@ function renderOverlayState() {
   }
   app.dataset.anchored = String(Boolean(anchored));
   const { fieldBounds, ...visible } = data;
-  const signature = JSON.stringify({ visible, anchor: anchored?.key });
+  const explanations = issuesOf(data).slice(0, MAX_LISTED).map((issue) => overlay.explanations.get(explanationKey(issue)));
+  const signature = JSON.stringify({ visible, anchor: anchored?.key, explanations });
   if (signature === overlay.renderedSignature) return;
   overlay.renderedSignature = signature;
   const issues = data.issues || [];
@@ -489,7 +523,11 @@ function renderOverlayState() {
                   ${original.trim() ? `<del>${escapeHtml(original)}</del>` : ""}
                   <ins>${escapeHtml(issue.replacement) || "<em>remove</em>"}</ins>
                 </button>` : ""}
-              <p>${escapeHtml(issue.message)}</p>
+              ${(() => {
+                const message = issue.message || overlay.explanations.get(explanationKey(issue));
+                if (message === null) return `<p class="explaining" aria-label="Loading explanation"></p>`;
+                return message ? `<p>${escapeHtml(message)}</p>` : "";
+              })()}
               <button class="ignore" data-index="${index}" type="button">Ignore</button>
             </li>`;
         }).join("")}
@@ -504,6 +542,7 @@ function renderOverlayState() {
     ${data.canCheckDocument ? `<footer class="card-footer"><button id="check-document" class="card-action" type="button">Check whole document</button></footer>` : ""}
   `;
   overlay.listed = listed;
+  if (overlay.expanded && app.dataset.mode !== "resizing") requestExplanations(listed);
   if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
 }
 
@@ -545,7 +584,20 @@ async function applyIssue(issue, button) {
 const checker = createChecker({
   debounceMs: () => state.config?.debounce_ms || 450,
   onChange: schedulePublish,
+  onCacheChange: scheduleCacheSave,
 });
+
+/** Persists results (debounced), so reopening a document costs no requests. */
+function scheduleCacheSave() {
+  clearTimeout(state.cacheSaveTimer);
+  state.cacheSaveTimer = setTimeout(() => {
+    invoke("save_result_cache", { data: JSON.stringify(checker.entries()) }).catch((error) => console.warn("[emendo] saving results failed", error));
+  }, 10_000);
+}
+
+async function refreshFingerprint() {
+  checker.setFingerprint(await invoke("prompt_fingerprint"));
+}
 
 /** Coalesces checker updates into one overlay update per animation-ish tick. */
 function schedulePublish() {
@@ -564,7 +616,7 @@ async function publishOverlay() {
     updateTrayStatus();
   }
   const stats = checker.stats();
-  setDiagnostic("check", view ? `${view.issues.length} issue(s) · ${stats.paragraphs} paragraphs · ${stats.pending} checking · ${stats.cached} cached${view.error ? ` · ${diagnosticError(view.error)}` : ""}` : "Waiting for a focused field");
+  setDiagnostic("check", view ? `${view.issues.length} issue(s) · ${stats.segments} segments · ${stats.pending} checking · ${stats.cached} cached${view.error ? ` · ${diagnosticError(view.error)}` : ""}` : "Waiting for a focused field");
   if (!field || !view || !view.hasText) {
     if (state.overlayVisible) await hideOverlay("Hidden (no text)");
     return;
@@ -670,6 +722,12 @@ async function initMain() {
   state.config = await invoke("get_config");
   state.accessibility = await invoke("get_accessibility_status");
   renderSettings();
+  await refreshFingerprint();
+  try {
+    checker.load(JSON.parse(await invoke("load_result_cache")));
+  } catch (error) {
+    console.warn("[emendo] loading results failed", error);
+  }
   // Start from a clean overlay and the field that is focused right now (also
   // after a dev hot reload, which wipes both windows' state).
   await invoke("hide_overlay");

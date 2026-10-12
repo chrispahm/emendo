@@ -24,10 +24,11 @@ const MOCK_CATEGORIES = [
   { id: "clarity", name: "Clarity", color: "#3e7bfa", prompt: "Hard-to-read text.", enabled: true },
   { id: "style", name: "Style & tone", color: "#8e4ec6", prompt: "Tone and consistency.", enabled: true },
 ];
+// Checks no longer return messages; the overlay fetches them on demand.
 const SAMPLE_ISSUES = [
-  { start: 28, end: 33, message: "Vor einem Nebensatz mit „weil“ steht ein Komma.", replacement: ", weil", category: "correctness" },
-  { start: 38, end: 42, message: "Substantive werden großgeschrieben.", replacement: "Zeit", category: "correctness" },
-  { start: 50, end: 72, message: "Kürzer und direkter formuliert.", replacement: "Das Ergebnis ist gut.", category: "clarity" },
+  { start: 28, end: 33, replacement: ", weil", category: "correctness" },
+  { start: 38, end: 42, replacement: "Zeit", category: "correctness" },
+  { start: 50, end: 72, replacement: "Das Ergebnis ist gut.", category: "clarity" },
 ];
 
 function mockOverlayPayload() {
@@ -54,6 +55,12 @@ const mockCommands = {
   get_process_path: () => "(browser mock)",
   check_text: () => ({ issues: SAMPLE_ISSUES }),
   read_field_text: () => SAMPLE_TEXT,
+  explain_issues: async ({ items }) => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    return items.map((item) => `Mock explanation for “${item.original}”.`);
+  },
+  set_underlines: () => null,
+  set_tray_status: () => null,
   apply_fix: () => null,
   show_overlay: () => null,
   hide_overlay: () => null,
