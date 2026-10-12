@@ -57,13 +57,22 @@ Hover is tracked natively (Rust polls the global cursor position while the overl
 
 ## Menu bar
 
-Emendo is a menu-bar app (no Dock icon, `LSUIElement`). The menu shows the current state (checking, paused, missing Accessibility access, language server not reachable) and offers *Pause/Resume Checking*, *Settings…* and *Quit Emendo*. Closing the settings window only hides it. On a start without Accessibility access the settings open automatically.
+Emendo is a menu-bar app (no Dock icon, `LSUIElement`). The menu shows the current state (checking, paused, missing Accessibility access, language server not reachable) and offers *Pause/Resume Checking*, *Turn Off Emendo in <app>* (permanently, or *for 1 Hour*) for the app in front, *Settings…* and *Quit Emendo*. Excluded apps are listed in the settings; Emendo never reads text in them. Terminals, code editors and password managers are excluded by default. Closing the settings window only hides it. On a start without Accessibility access the settings open automatically.
 
 ## Categories and underlines
 
 What the model checks for is configured as **categories** in the settings window: each has a name, a colour, a prompt that is sent to the model, and an on/off switch. The defaults are *Correctness* (red), *Clarity* (blue, may rewrite whole sentences) and *Style & tone* (purple); custom categories can be added. Changing them clears the result cache.
 
-Suggestions are underlined in the category's colour directly in the app you type in. A second click-through, non-activating panel lies over the visible part of the field; the native side asks the app for the screen rectangle of each suggestion (`AXBoundsForRange`, or `AXBoundsForTextMarkerRange` in WebKit), splits multi-line spans into one rectangle per line, and refreshes them every 200 ms so they follow scrolling. Resting the cursor on an underline opens the card for just that suggestion next to the word, with *Ignore* to dismiss it. Verified to match the apps' own word positions in TextEdit, Mail and Word; apps that report no usable bounds simply get no underlines and keep the badge.
+Suggestions are underlined in the category's colour directly in the app you type in. A second click-through, non-activating panel lies over the visible part of the field; the native side asks the app for the screen rectangle of each suggestion (`AXBoundsForRange`, or `AXBoundsForTextMarkerRange` in WebKit), splits multi-line spans into one rectangle per line, and keeps them on their words: one probe rectangle is checked every 50 ms, and as soon as the text moves (scrolling, window drag, app switch) the marks disappear, coming back about 150 ms after the movement stops. Resting the cursor on an underline opens the card for just that suggestion next to the word, with *Ignore* to dismiss it. Verified to match the apps' own word positions in TextEdit, Mail and Word; apps that report no usable bounds simply get no underlines and keep the badge.
+
+## Speed
+
+Measured against Gemma on vLLM, almost all of a check's time is spent generating the answer (time to first token ~0.07 s thanks to prefix caching, then ~40 tokens/s). Emendo therefore keeps answers short and avoids requests:
+
+- Answers are constrained by a JSON schema (`response_format`, guided decoding in vLLM/SGLang; servers without it are detected and asked without) and contain no explanations. Explanations are fetched on demand when a card shows a suggestion, several in one request. For a 5-paragraph sample this cut a check from 9.9 s / 395 tokens to 3.2 s / 126 tokens.
+- The sentence being typed at the caret is checked only once it ends (., !, ?, …) or typing pauses for 2 s; running checks whose text changed are cancelled, which also stops generation on the server.
+- Long paragraphs are split into groups of sentences, so an edit re-checks only its own sentences.
+- Results are cached per segment under a fingerprint of server, model and prompts, and persisted in `~/Library/Caches/org.emendo.app/results.json` (keys are hashes; values hold only the flagged snippets and suggestions).
 
 ## Checking long texts
 

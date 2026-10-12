@@ -670,6 +670,7 @@ version = "0.1.0"
 dependencies = [
  "core-foundation",
  "futures-util",
+ "libc",
  "objc2",
  "png",
  "reqwest",

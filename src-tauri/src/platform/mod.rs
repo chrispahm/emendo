@@ -73,6 +73,16 @@ pub struct FieldSnapshot {
     pub paragraph: Option<Segment>,
 }
 
+/// The app in front, for the menu-bar entries "Turn off Emendo in …".
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AppStatus {
+    pub bundle_id: String,
+    pub name: String,
+    pub excluded: bool,
+    /// Seconds since the Unix epoch until which Emendo is off in this app.
+    pub snoozed_until: Option<u64>,
+}
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -92,7 +102,15 @@ mod unsupported {
     pub fn open_accessibility_settings() -> Result<(), String> {
         Err("Accessibility monitoring is not implemented for this platform yet".into())
     }
-    pub fn start_monitor(_app: AppHandle, _on_geometry: impl Fn(&FieldSnapshot) + Send + 'static) {}
+    pub fn start_monitor(
+        _app: AppHandle,
+        _on_geometry: impl Fn(&FieldSnapshot) + Send + 'static,
+        _on_app: impl Fn(Option<AppStatus>) + Send + 'static,
+    ) {
+    }
+    pub fn set_excluded_apps(_bundle_ids: Vec<String>) {}
+    pub fn snooze_app(_bundle_id: &str, _seconds: u64) {}
+    pub fn unsnooze_app(_bundle_id: &str) {}
     pub fn make_overlay_panel(_ns_window: *mut std::ffi::c_void) {}
     pub fn resend_focused_field() {}
     pub fn overlay_panel_state(_ns_window: *mut std::ffi::c_void) -> String {
@@ -120,6 +138,12 @@ mod unsupported {
     }
     pub fn span_rects(_spans: &[(usize, usize, &str)], _clip: &Rect) -> Vec<Vec<Rect>> {
         Vec::new()
+    }
+    pub fn probe_rect(_start: usize, _end: usize) -> Option<Rect> {
+        None
+    }
+    pub fn frontmost_pid() -> Option<i32> {
+        None
     }
     pub fn read_target_text() -> Result<String, String> {
         Err("Reading text is not implemented for this platform yet".into())

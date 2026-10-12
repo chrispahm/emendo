@@ -105,6 +105,11 @@ function renderSettings() {
             <div id="category-list" class="category-list"></div>
             <button id="add-category" class="button secondary" type="button">Add category</button>
           </fieldset>
+          <fieldset class="categories">
+            <legend>Excluded apps <span class="muted">Emendo never reads text in these apps</span></legend>
+            <div id="excluded-list" class="excluded-list"></div>
+            <p class="muted">To turn Emendo off in another app, open that app and choose “Turn Off Emendo in …” from the menu-bar icon.</p>
+          </fieldset>
           <div class="form-footer">
             <p id="save-status" class="status-copy">Settings are saved locally.</p>
             <button class="button primary" type="submit">Save settings</button>
@@ -146,6 +151,14 @@ function renderSettings() {
   form.elements.debounce_ms.value = state.config.debounce_ms;
   form.elements.temperature.value = state.config.temperature;
   renderCategories(state.config.categories || []);
+  renderExcludedApps();
+  form.querySelector("#excluded-list").addEventListener("click", (event) => {
+    const button = event.target.closest(".remove-excluded");
+    if (!button) return;
+    state.config.excluded_apps = (state.config.excluded_apps || []).filter((app) => app.bundle_id !== button.dataset.id);
+    renderExcludedApps();
+    document.querySelector("#save-status").textContent = "Save settings to apply.";
+  });
   form.querySelector("#add-category").addEventListener("click", () => {
     const list = document.querySelector("#category-list");
     list.insertAdjacentHTML("beforeend", categoryRow({ id: "", name: "", color: "#2f9e75", prompt: "", enabled: true }));
@@ -213,6 +226,20 @@ function categoryRow(category) {
     </div>`;
 }
 
+function renderExcludedApps() {
+  const list = document.querySelector("#excluded-list");
+  if (!list) return;
+  const apps = state.config.excluded_apps || [];
+  list.innerHTML = apps.length
+    ? apps.map((app) => `
+        <div class="excluded-row">
+          <span class="excluded-name">${escapeHtml(app.name)}</span>
+          <span class="excluded-id">${escapeHtml(app.bundle_id)}</span>
+          <button class="remove-excluded remove-category" type="button" data-id="${escapeHtml(app.bundle_id)}" aria-label="Turn Emendo back on in ${escapeHtml(app.name)}" title="Turn Emendo back on">×</button>
+        </div>`).join("")
+    : `<p class="muted">No apps excluded.</p>`;
+}
+
 function renderCategories(categories) {
   document.querySelector("#category-list").innerHTML = categories.map(categoryRow).join("");
 }
@@ -254,6 +281,8 @@ async function saveSettings(event) {
     debounce_ms: Number(form.elements.debounce_ms.value),
     temperature: Number(form.elements.temperature.value),
     categories: readCategories(form),
+    // Managed in the list above and from the menu bar, not by form fields.
+    excluded_apps: state.config.excluded_apps || [],
   };
   try {
     state.config = await invoke("save_config", { config: next });
@@ -709,6 +738,11 @@ async function initMain() {
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
     listen("retry-check", () => checker.retry()),
+    // Excluded apps changed from the menu bar.
+    listen("config-changed", ({ payload }) => {
+      state.config = { ...state.config, excluded_apps: payload.excluded_apps };
+      renderExcludedApps();
+    }),
     listen("pause-changed", ({ payload }) => void setPaused(Boolean(payload))),
     listen("accessibility-status", ({ payload }) => {
       state.accessibility = Boolean(payload);
@@ -745,6 +779,10 @@ async function initOverlay() {
     }),
     listen("overlay-pointer", ({ payload }) => setOverlayPointer(Boolean(payload), "native")),
     listen("underline-hover", ({ payload }) => onUnderlineHover(payload)),
+    // The text scrolled or its window moved: a card at a word would be stale.
+    listen("underlines-moving", () => {
+      if (overlay.anchor && overlay.expanded) void setOverlayExpanded(false);
+    }),
     listen("overlay-hidden", () => {
       overlay.expanded = false;
       overlay.holdOpen = false;
@@ -775,6 +813,11 @@ function renderUnderlines() {
   });
   // Event names are global across windows (listen() hears every window's
   // events), so this must not reuse the overlay's "underline-hover".
+  // Hidden instantly while the text moves, faded back in once it is still.
+  void listen("underline-visibility", ({ payload }) => {
+    if (import.meta.env.DEV) console.info("[emendo] underlines", payload ? "shown" : "hidden (moving)");
+    app.classList.toggle("moving", !payload);
+  });
   void listen("underline-highlight", ({ payload }) => {
     hovered = payload;
     draw();

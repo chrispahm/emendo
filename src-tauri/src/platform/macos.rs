@@ -25,7 +25,7 @@ use objc2::{
 };
 use tauri::{AppHandle, Emitter};
 
-use super::{FieldSnapshot, Rect, Segment};
+use super::{AppStatus, FieldSnapshot, Rect, Segment};
 
 type AXUIElementRef = *const c_void;
 type AXValueRef = *const c_void;
@@ -302,6 +302,78 @@ static TARGET: Mutex<Option<AxElement>> = Mutex::new(None);
 /// Set by `resend_focused_field` to make the monitor emit the current field
 /// again, e.g. after the frontend (re)loaded and lost its state.
 static RESEND: AtomicBool = AtomicBool::new(false);
+
+/// Apps (bundle ids) the user turned Emendo off in, from the settings.
+static EXCLUDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Apps turned off temporarily: (bundle id, until seconds since the epoch).
+static SNOOZED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+fn now_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+pub fn set_excluded_apps(bundle_ids: Vec<String>) {
+    if let Ok(mut excluded) = EXCLUDED.lock() {
+        *excluded = bundle_ids;
+    }
+}
+
+pub fn snooze_app(bundle_id: &str, seconds: u64) {
+    if let Ok(mut snoozed) = SNOOZED.lock() {
+        snoozed.retain(|(id, _)| id != bundle_id);
+        snoozed.push((bundle_id.to_string(), now_seconds() + seconds));
+    }
+}
+
+pub fn unsnooze_app(bundle_id: &str) {
+    if let Ok(mut snoozed) = SNOOZED.lock() {
+        snoozed.retain(|(id, _)| id != bundle_id);
+    }
+}
+
+fn app_status(bundle_id: &str, name: &str) -> AppStatus {
+    let now = now_seconds();
+    let snoozed_until = SNOOZED.lock().ok().and_then(|mut snoozed| {
+        snoozed.retain(|(_, until)| *until > now);
+        snoozed.iter().find(|(id, _)| id == bundle_id).map(|(_, until)| *until)
+    });
+    AppStatus {
+        bundle_id: bundle_id.to_string(),
+        name: name.to_string(),
+        excluded: EXCLUDED.lock().is_ok_and(|excluded| excluded.iter().any(|id| id == bundle_id)),
+        snoozed_until,
+    }
+}
+
+fn ns_string(value: *mut AnyObject) -> Option<String> {
+    let value = unsafe { value.as_ref()? };
+    let utf8: *const std::ffi::c_char = unsafe { msg_send![value, UTF8String] };
+    (!utf8.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(utf8) }.to_string_lossy().into_owned())
+}
+
+/// Bundle id and display name of a running app.
+fn app_info(pid: i32) -> Option<(String, String)> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let class = AnyClass::get(c"NSRunningApplication")?;
+        let app: *mut AnyObject = msg_send![class, runningApplicationWithProcessIdentifier: pid];
+        let app = app.as_ref()?;
+        let bundle: *mut AnyObject = msg_send![app, bundleIdentifier];
+        let name: *mut AnyObject = msg_send![app, localizedName];
+        let bundle = ns_string(bundle)?;
+        Some((bundle.clone(), ns_string(name).unwrap_or(bundle)))
+    })
+}
+
+/// Whether Emendo is off in the app with `pid` (excluded or snoozed). Text of
+/// such apps is never read.
+fn app_blocked(pid: i32) -> bool {
+    app_info(pid).is_some_and(|(bundle, name)| {
+        let status = app_status(&bundle, &name);
+        status.excluded || status.snoozed_until.is_some()
+    })
+}
 
 /// Windows (pid, window hash) already searched for lazily built documents.
 static WOKEN: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
@@ -766,7 +838,7 @@ pub fn cursor_position() -> Option<(f64, f64)> {
 }
 
 /// Process id of the active app according to NSWorkspace.
-fn frontmost_pid() -> Option<i32> {
+pub fn frontmost_pid() -> Option<i32> {
     objc2::rc::autoreleasepool(|_| unsafe {
         let workspace: *mut AnyObject = msg_send![AnyClass::get(c"NSWorkspace")?, sharedWorkspace];
         let app: *mut AnyObject = msg_send![workspace.as_ref()?, frontmostApplication];
@@ -932,8 +1004,14 @@ fn rounded(rect: &Rect) -> [i64; 4] {
 /// frontend debounces and re-checks); pure geometry changes — scrolling,
 /// moving or resizing the window — only call `on_geometry` so the overlay can
 /// follow the field without another language check.
-pub fn start_monitor(app: AppHandle, on_geometry: impl Fn(&FieldSnapshot) + Send + 'static) {
+pub fn start_monitor(
+    app: AppHandle,
+    on_geometry: impl Fn(&FieldSnapshot) + Send + 'static,
+    on_app: impl Fn(Option<AppStatus>) + Send + 'static,
+) {
     thread::spawn(move || {
+        let own_pid = std::process::id() as i32;
+        let mut last_app: Option<AppStatus> = None;
         // What a change means for the checker: the text (or, for large
         // fields, the caret paragraph) and the length. Caret moves inside the
         // same paragraph are not reported.
@@ -945,6 +1023,15 @@ pub fn start_monitor(app: AppHandle, on_geometry: impl Fn(&FieldSnapshot) + Send
         // fail a single AX query; only treat repeated misses as focus loss.
         let mut misses = 0;
         loop {
+            // The app in front (not Emendo itself: clicking the menu-bar icon
+            // keeps the user's app in front) drives the menu entries.
+            if let Some(pid) = frontmost_pid().filter(|pid| *pid != own_pid) {
+                let status = app_info(pid).map(|(bundle, name)| app_status(&bundle, &name));
+                if status != last_app {
+                    last_app = status.clone();
+                    on_app(status);
+                }
+            }
             if own_app_is_frontmost() {
                 thread::sleep(Duration::from_millis(250));
                 continue;
@@ -952,7 +1039,8 @@ pub fn start_monitor(app: AppHandle, on_geometry: impl Fn(&FieldSnapshot) + Send
             if RESEND.swap(false, Ordering::Relaxed) {
                 last_text = None;
             }
-            let focused = focused_element();
+            // In apps the user turned Emendo off in, not even the text is read.
+            let focused = focused_element().filter(|element| !element.pid().is_some_and(app_blocked));
             let current = focused.as_ref().and_then(snapshot);
             if current.is_none() {
                 if let Some(element) = &focused {
@@ -1352,6 +1440,15 @@ pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>>
                 .collect()
         })
         .collect()
+}
+
+/// Cheap motion probe: the screen rectangle of the first character of a span
+/// (one AX call), used to notice scrolling and window moves quickly.
+pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
+    let target = TARGET.lock().ok()?;
+    let element = target.as_ref()?;
+    let model = text_model(element)?;
+    range_bounds(element, model, start, (start + 1).min(end))
 }
 
 /// Reads the whole text of the remembered field (for "check whole document").

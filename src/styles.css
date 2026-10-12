@@ -55,6 +55,10 @@ input:focus { border-color: #91dbbd; box-shadow: 0 0 0 3px rgba(145, 219, 189, .
 textarea { width: 100%; resize: vertical; border: 1px solid #3a4759; border-radius: 9px; outline: none; padding: 9px 11px; color: #ecf1f7; background: #18202b; font: inherit; font-size: 12px; line-height: 1.45; }
 textarea:focus { border-color: #91dbbd; box-shadow: 0 0 0 3px rgba(145, 219, 189, .1); }
 #add-category { justify-self: start; }
+.excluded-list { display: grid; gap: 6px; }
+.excluded-row { display: flex; align-items: center; gap: 10px; padding: 6px 6px 6px 12px; border-radius: 9px; background: rgba(15, 21, 29, .36); }
+.excluded-name { color: #dfe8f5; font-size: 13px; font-weight: 600; }
+.excluded-id { flex: 1; overflow: hidden; color: #718095; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .form-footer { display: flex; justify-content: space-between; align-items: center; gap: 16px; padding-top: 3px; }
 .status-copy { margin: 0; color: #738399; font-size: 12px; }
 .guide-card { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
@@ -155,7 +159,8 @@ html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; ove
 
 /* ---------- Underline layer (click-through window over the field) ---------- */
 html.underline-window, html.underline-window body { min-height: 0; height: 100%; overflow: hidden; background: transparent; }
-.underline-root { position: fixed; inset: 0; pointer-events: none; }
+.underline-root { position: fixed; inset: 0; pointer-events: none; transition: opacity .12s ease-out; }
+.underline-root.moving { opacity: 0; transition: none; }
 .mark { position: absolute; border-radius: 3px; transition: background-color .12s; }
 .mark::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 1px; background: var(--mark); }
 .mark.hovered { background: color-mix(in srgb, var(--mark) 18%, transparent); }

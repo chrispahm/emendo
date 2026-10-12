@@ -49,7 +49,7 @@ function mockOverlayPayload() {
 }
 
 const mockCommands = {
-  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES }),
+  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }] }),
   save_config: ({ config }) => config,
   get_accessibility_status: () => true,
   get_process_path: () => "(browser mock)",

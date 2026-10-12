@@ -28,6 +28,39 @@ pub struct AppConfig {
     /// model; its colour marks the suggestion in the UI.
     #[serde(default = "default_categories")]
     pub categories: Vec<Category>,
+    /// Apps Emendo stays off in (their text is never read).
+    #[serde(default = "default_excluded_apps")]
+    pub excluded_apps: Vec<ExcludedApp>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExcludedApp {
+    pub bundle_id: String,
+    pub name: String,
+}
+
+/// Terminals, code editors and password managers: their text is code,
+/// commands or secrets, not prose.
+fn default_excluded_apps() -> Vec<ExcludedApp> {
+    [
+        ("com.apple.Terminal", "Terminal"),
+        ("com.googlecode.iterm2", "iTerm"),
+        ("com.microsoft.VSCode", "Visual Studio Code"),
+        ("com.apple.dt.Xcode", "Xcode"),
+        ("com.apple.keychainaccess", "Keychain Access"),
+        ("com.apple.Passwords", "Passwords"),
+        ("com.1password.1password", "1Password"),
+    ]
+    .into_iter()
+    .map(|(bundle_id, name)| ExcludedApp {
+        bundle_id: bundle_id.into(),
+        name: name.into(),
+    })
+    .collect()
+}
+
+fn apply_excluded_apps(config: &AppConfig) {
+    platform::set_excluded_apps(config.excluded_apps.iter().map(|app| app.bundle_id.clone()).collect());
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +161,7 @@ impl Default for AppConfig {
             debounce_ms: default_debounce(),
             temperature: default_temperature(),
             categories: default_categories(),
+            excluded_apps: default_excluded_apps(),
         }
     }
 }
@@ -184,6 +218,8 @@ struct UnderlineMark {
 #[derive(Debug, Default)]
 struct Underlines {
     spans: Vec<UnderlineSpan>,
+    /// Span of one drawn mark, watched to notice scrolling quickly.
+    probe: Option<(usize, usize)>,
     /// Screen rectangles of the current marks, for hover hit-testing.
     hits: Vec<(String, Rect)>,
     window: Option<Rect>,
@@ -448,7 +484,11 @@ fn refresh_underlines(app: &AppHandle) {
     };
     let mut hits = Vec::new();
     let mut marks = Vec::new();
+    let mut probe = None;
     for (span, lines) in spans.iter().zip(rects) {
+        if probe.is_none() && !lines.is_empty() {
+            probe = Some((span.start, span.end));
+        }
         for rect in lines {
             hits.push((span.key.clone(), rect));
             marks.push(UnderlineMark {
@@ -469,6 +509,7 @@ fn refresh_underlines(app: &AppHandle) {
             return;
         };
         underlines.hits = hits;
+        underlines.probe = probe;
         let move_to = (underlines.window != Some(frame)).then_some(frame);
         let show = underlines.window.is_none();
         underlines.window = Some(frame);
@@ -497,10 +538,61 @@ fn refresh_underlines(app: &AppHandle) {
     }
 }
 
+/// Keeps the underlines on their words. Like Grammarly, marks disappear the
+/// moment the text moves (scrolling, window drag, app switch) and come back
+/// once it has been still for a moment, instead of trailing behind. Motion is
+/// detected cheaply every 50 ms via one probe rectangle; the full layout is
+/// recomputed only when things are still.
 fn start_underline_tracker(app: AppHandle) {
-    std::thread::spawn(move || loop {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        refresh_underlines(&app);
+    std::thread::spawn(move || {
+        const TICK: std::time::Duration = std::time::Duration::from_millis(50);
+        const STILL_TICKS: u32 = 3;
+        const REFRESH_EVERY: u64 = 4;
+        let (mut tick, mut still, mut hidden) = (0u64, 0u32, false);
+        let mut last_probe: Option<[i64; 4]> = None;
+        let mut last_front = None;
+        loop {
+            std::thread::sleep(TICK);
+            tick += 1;
+            let state = app.state::<AppState>();
+            let (probe, has_marks) = state
+                .underlines
+                .lock()
+                .map(|u| (u.probe, !u.sent.is_empty()))
+                .unwrap_or((None, false));
+            let front = platform::frontmost_pid();
+            let rounded = probe
+                .and_then(|(start, end)| platform::probe_rect(start, end))
+                .map(|r| [r.x, r.y, r.width, r.height].map(|v| v.round() as i64));
+            let moved = rounded != last_probe || front != last_front;
+            last_probe = rounded;
+            last_front = front;
+            if moved && has_marks {
+                if !hidden {
+                    hidden = true;
+                    if let Some(window) = app.get_webview_window("underlines") {
+                        let _ = window.emit("underline-visibility", false);
+                    }
+                    let _ = app.emit_to("overlay", "underlines-moving", ());
+                }
+                still = 0;
+                continue;
+            }
+            still += 1;
+            if hidden {
+                if still >= STILL_TICKS {
+                    refresh_underlines(&app);
+                    hidden = false;
+                    if let Some(window) = app.get_webview_window("underlines") {
+                        let _ = window.emit("underline-visibility", true);
+                    }
+                }
+                continue;
+            }
+            if tick % REFRESH_EVERY == 0 {
+                refresh_underlines(&app);
+            }
+        }
     });
 }
 
@@ -614,6 +706,11 @@ fn get_config(state: State<'_, AppState>) -> AppConfig {
     state.config.lock().expect("config mutex poisoned").clone()
 }
 
+fn write_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(config).map_err(|e| e.to_string())?;
+    fs::write(config_path(app)?, json).map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 fn save_config(
     app: AppHandle,
@@ -637,9 +734,9 @@ fn save_config(
     if !config.categories.iter().any(|c| c.enabled) {
         return Err("Enable at least one category".into());
     }
-    let json = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())?;
-    fs::write(config_path(&app)?, json).map_err(|e| e.to_string())?;
+    write_config(&app, &config)?;
     *state.config.lock().map_err(|_| "config mutex poisoned")? = config.clone();
+    apply_excluded_apps(&config);
     Ok(config)
 }
 
@@ -1187,6 +1284,104 @@ struct Tray {
     status: MenuItem<Wry>,
     pause: MenuItem<Wry>,
     paused: Mutex<bool>,
+    /// "Turn Off/On Emendo in <app>" for the app in front.
+    app_toggle: MenuItem<Wry>,
+    /// "Turn Off Emendo in <app> for 1 Hour".
+    app_snooze: MenuItem<Wry>,
+    app: Mutex<Option<platform::AppStatus>>,
+}
+
+const SNOOZE_SECONDS: u64 = 60 * 60;
+
+/// Local "HH:MM" for seconds since the epoch.
+fn local_time(seconds: u64) -> String {
+    let time = seconds as libc::time_t;
+    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&time, &mut parts) }.is_null() {
+        return String::new();
+    }
+    format!("{:02}:{:02}", parts.tm_hour, parts.tm_min)
+}
+
+/// Updates the per-app menu entries for the app in front.
+fn update_app_items(app: &AppHandle, status: Option<platform::AppStatus>) {
+    let tray = app.state::<Tray>();
+    let (toggle, toggle_enabled, snooze, snooze_enabled) = match &status {
+        None => ("Turn Off Emendo in This App".to_string(), false, "Turn Off Emendo for 1 Hour".to_string(), false),
+        Some(s) if s.excluded => (format!("Turn On Emendo in {}", s.name), true, format!("Turn Off Emendo in {} for 1 Hour", s.name), false),
+        Some(s) if s.snoozed_until.is_some() => (
+            format!("Turn On Emendo in {}", s.name),
+            true,
+            format!("Off in {} until {}", s.name, local_time(s.snoozed_until.unwrap_or_default())),
+            false,
+        ),
+        Some(s) => (format!("Turn Off Emendo in {}", s.name), true, format!("Turn Off Emendo in {} for 1 Hour", s.name), true),
+    };
+    let _ = tray.app_toggle.set_text(toggle);
+    let _ = tray.app_toggle.set_enabled(toggle_enabled);
+    let _ = tray.app_snooze.set_text(snooze);
+    let _ = tray.app_snooze.set_enabled(snooze_enabled);
+    let stored = tray.app.lock().map(|mut current| *current = status);
+    if stored.is_err() {
+        eprintln!("[emendo] tray app mutex poisoned");
+    }
+}
+
+/// Re-reads the front app's status after the user changed it from the menu.
+fn refresh_app_items(app: &AppHandle) {
+    let tray = app.state::<Tray>();
+    let current = tray.app.lock().ok().and_then(|current| current.clone());
+    if let Some(mut status) = current {
+        status.excluded = app
+            .state::<AppState>()
+            .config
+            .lock()
+            .is_ok_and(|config| config.excluded_apps.iter().any(|a| a.bundle_id == status.bundle_id));
+        update_app_items(app, Some(status));
+    }
+}
+
+fn toggle_front_app(app: &AppHandle) {
+    let Some(status) = app.state::<Tray>().app.lock().ok().and_then(|current| current.clone()) else {
+        return;
+    };
+    if status.snoozed_until.is_some() && !status.excluded {
+        platform::unsnooze_app(&status.bundle_id);
+        update_app_items(app, Some(platform::AppStatus { snoozed_until: None, ..status }));
+        return;
+    }
+    let state = app.state::<AppState>();
+    let config = {
+        let Ok(mut config) = state.config.lock() else { return };
+        if status.excluded {
+            config.excluded_apps.retain(|a| a.bundle_id != status.bundle_id);
+        } else {
+            config.excluded_apps.push(ExcludedApp {
+                bundle_id: status.bundle_id.clone(),
+                name: status.name.clone(),
+            });
+        }
+        config.clone()
+    };
+    platform::unsnooze_app(&status.bundle_id);
+    apply_excluded_apps(&config);
+    if let Err(error) = write_config(app, &config) {
+        eprintln!("[emendo] saving excluded apps failed: {error}");
+    }
+    let _ = app.emit_to("main", "config-changed", &config);
+    refresh_app_items(app);
+}
+
+fn snooze_front_app(app: &AppHandle) {
+    let Some(status) = app.state::<Tray>().app.lock().ok().and_then(|current| current.clone()) else {
+        return;
+    };
+    platform::snooze_app(&status.bundle_id, SNOOZE_SECONDS);
+    let until = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+        + SNOOZE_SECONDS;
+    update_app_items(app, Some(platform::AppStatus { snoozed_until: Some(until), ..status }));
 }
 
 /// The menu-bar icon: a template image (black + alpha) that macOS tints for
@@ -1212,6 +1407,8 @@ fn show_settings(app: &AppHandle) {
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "Starting…", false, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "Pause Checking", true, None::<&str>)?;
+    let app_toggle = MenuItem::with_id(app, "app_toggle", "Turn Off Emendo in This App", false, None::<&str>)?;
+    let app_snooze = MenuItem::with_id(app, "app_snooze", "Turn Off Emendo for 1 Hour", false, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
     let quit = MenuItem::with_id(app, "quit", "Quit Emendo", true, Some("CmdOrCtrl+Q"))?;
     let menu = Menu::with_items(
@@ -1220,6 +1417,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             &status,
             &PredefinedMenuItem::separator(app)?,
             &pause,
+            &app_toggle,
+            &app_snooze,
+            &PredefinedMenuItem::separator(app)?,
             &settings,
             &PredefinedMenuItem::separator(app)?,
             &quit,
@@ -1244,6 +1444,8 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     .set_text(if paused { "Resume Checking" } else { "Pause Checking" });
                 let _ = app.emit_to("main", "pause-changed", paused);
             }
+            "app_toggle" => toggle_front_app(app),
+            "app_snooze" => snooze_front_app(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -1252,6 +1454,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         status,
         pause,
         paused: Mutex::new(false),
+        app_toggle,
+        app_snooze,
+        app: Mutex::new(None),
     });
     Ok(())
 }
@@ -1303,6 +1508,7 @@ pub fn run() {
         ])
         .setup(|app| {
             let config = load_config(&app.handle());
+            apply_excluded_apps(&config);
             *app.state::<AppState>()
                 .config
                 .lock()
@@ -1332,9 +1538,12 @@ pub fn run() {
                 show_settings(app.handle());
             }
             let handle = app.handle().clone();
-            platform::start_monitor(app.handle().clone(), move |field| {
-                follow_field(&handle, field.bounds)
-            });
+            let app_handle = app.handle().clone();
+            platform::start_monitor(
+                app.handle().clone(),
+                move |field| follow_field(&handle, field.bounds),
+                move |status| update_app_items(&app_handle, status),
+            );
             Ok(())
         })
         .on_window_event(|window, event| {
