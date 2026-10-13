@@ -1128,9 +1128,20 @@ Return compact JSON: {\"explanations\":[\"...\"]} with exactly one entry per cha
     Ok(explanations)
 }
 
+/// Whether replacing `text[start..end]` only adds what is already right next
+/// to it, e.g. "das" -> "das." where a period follows (the model missed it, and
+/// applying would double it).
+fn repeats_neighbour(text: &str, start: usize, end: usize, original: &str, replacement: &str) -> bool {
+    let appended = replacement.strip_prefix(original).filter(|added| !added.is_empty());
+    let prepended = replacement.strip_suffix(original).filter(|added| !added.is_empty());
+    appended.is_some_and(|added| text[end..].starts_with(added))
+        || prepended.is_some_and(|added| text[..start].ends_with(added))
+}
+
 /// Locates each issue's `original` text in `text` and sets UTF-16 offsets.
-/// Issues whose original cannot be found, that change nothing, or that overlap
-/// an earlier issue are dropped rather than applied at a wrong position.
+/// Issues whose original cannot be found, that change nothing (also in
+/// context, see `repeats_neighbour`), or that overlap an earlier issue are
+/// dropped rather than applied at a wrong position.
 /// Repeated originals are matched to successive occurrences.
 fn resolve_issues(text: &str, issues: Vec<Issue>) -> Vec<Issue> {
     let mut taken: Vec<(usize, usize)> = Vec::new();
@@ -1139,9 +1150,11 @@ fn resolve_issues(text: &str, issues: Vec<Issue>) -> Vec<Issue> {
         if issue.original.is_empty() || issue.replacement.as_deref() == Some(issue.original.as_str()) {
             continue;
         }
+        let replacement = issue.replacement.as_deref().unwrap_or_default();
         let span = text
             .match_indices(issue.original.as_str())
             .map(|(byte, matched)| (byte, byte + matched.len()))
+            .filter(|&(start, end)| !repeats_neighbour(text, start, end, &issue.original, replacement))
             .find(|&(start, end)| taken.iter().all(|&(s, e)| end <= s || start >= e));
         let Some((byte_start, byte_end)) = span else {
             continue;
@@ -1668,6 +1681,22 @@ mod tests {
             vec![issue("nicht da", "x"), issue("gut", "gut"), issue("", "x")],
         );
         assert!(issues.is_empty());
+    }
+
+    #[test]
+    fn drops_issues_that_only_repeat_the_text_next_to_them() {
+        // The model suggested the period that already follows the span.
+        let text = "ja, committe das. Anschließend sollten wir";
+        assert!(resolve_issues(text, vec![issue("committe das", "committe das.")]).is_empty());
+        let text = "Er sagte „Hallo“";
+        assert!(resolve_issues(text, vec![issue("Hallo“", "„Hallo“")]).is_empty());
+    }
+
+    #[test]
+    fn skips_an_occurrence_where_the_suggestion_is_already_applied() {
+        let text = "Gut. Gut";
+        let issues = resolve_issues(text, vec![issue("Gut", "Gut.")]);
+        assert_eq!((issues.len(), issues[0].start), (1, 5));
     }
 
     #[test]
