@@ -4,7 +4,7 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
+        Mutex, MutexGuard, OnceLock, PoisonError,
     },
     thread,
     time::Duration,
@@ -16,7 +16,7 @@ use core_foundation::{
     boolean::CFBoolean,
     dictionary::{CFDictionary, CFDictionaryRef},
     number::CFNumber,
-    string::{CFString, CFStringRef},
+    string::{CFString, CFStringGetCharacters, CFStringGetLength, CFStringRef},
 };
 use objc2::{
     msg_send,
@@ -212,7 +212,7 @@ pub fn make_overlay_panel(ns_window: *mut c_void) {
                 | NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY
         ];
     }
-    eprintln!("[emendo] overlay converted to non-activating panel");
+    log!("[emendo] overlay converted to non-activating panel");
 }
 
 /// Debug helper: whether the overlay still has the non-activating style.
@@ -256,7 +256,7 @@ impl AxElement {
     fn string(&self, attribute: &'static str) -> Option<String> {
         self.value(attribute)?
             .downcast::<CFString>()
-            .map(|text| text.to_string())
+            .map(|text| lossy_string(&text))
     }
 
     fn rect(&self) -> Option<Rect> {
@@ -316,6 +316,12 @@ impl AxElement {
 /// activate Emendo and move system focus away, so replacements target
 /// this element instead of whatever is focused at click time.
 static TARGET: Mutex<Option<AxElement>> = Mutex::new(None);
+
+/// The remembered element. A panic while the lock was held must not take the
+/// field monitor down with it, so a poisoned lock is used as it is.
+fn target() -> MutexGuard<'static, Option<AxElement>> {
+    TARGET.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Set by `resend_focused_field` to make the monitor emit the current field
 /// again, e.g. after the frontend (re)loaded and lost its state.
@@ -598,6 +604,18 @@ fn is_complete_value(element: &AxElement, text: &str) -> bool {
     character_count(element).is_none_or(|count| count == text.encode_utf16().count())
 }
 
+/// The text of a CFString, read as UTF-16. A range that ends inside an
+/// emoji leaves half a surrogate pair, which `CFString::to_string` panics on;
+/// here it becomes U+FFFD, which keeps the UTF-16 length (and so all offsets).
+fn lossy_string(text: &CFString) -> String {
+    let string = text.as_concrete_TypeRef();
+    let length = unsafe { CFStringGetLength(string) };
+    let mut units = vec![0u16; length.max(0) as usize];
+    let whole = core_foundation::base::CFRange { location: 0, length };
+    unsafe { CFStringGetCharacters(string, whole, units.as_mut_ptr()) };
+    String::from_utf16_lossy(&units)
+}
+
 fn string_for_range(element: &AxElement, start: usize, length: usize) -> Option<String> {
     let range = CFRange {
         location: start as isize,
@@ -611,7 +629,7 @@ fn string_for_range(element: &AxElement, start: usize, length: usize) -> Option<
     element
         .param("AXStringForRange", value.as_CFTypeRef())?
         .downcast::<CFString>()
-        .map(|text| text.to_string())
+        .map(|text| lossy_string(&text))
 }
 
 fn text_model(element: &AxElement) -> Option<TextModel> {
@@ -747,7 +765,7 @@ fn marker_string(element: &AxElement, range: &CFType) -> Option<String> {
     element
         .param("AXStringForTextMarkerRange", range.as_CFTypeRef())?
         .downcast::<CFString>()
-        .map(|text| text.to_string())
+        .map(|text| lossy_string(&text))
 }
 
 fn marker_text(element: &AxElement) -> Option<String> {
@@ -924,7 +942,7 @@ fn wake_lazy_documents(focused: &AxElement) {
                 .value("AXChildren")
                 .and_then(|children| children.downcast::<CFArray>())
                 .map_or(0, |children| children.len());
-            eprintln!("[emendo] woke lazy document layout-area children={count}");
+            log!("[emendo] woke lazy document layout-area children={count}");
             continue;
         }
         if depth >= 8 || matches!(role.as_str(), "AXToolbar" | "AXTabGroup" | "AXMenuBar" | "AXButton" | "AXStaticText") {
@@ -1072,7 +1090,7 @@ pub fn start_monitor(
                 (Some(element), Some(snapshot)) => {
                     had_field = true;
                     misses = 0;
-                    *TARGET.lock().expect("target mutex poisoned") = Some(element);
+                    *target() = Some(element);
                     let text_key = (
                         snapshot.pid,
                         snapshot.role.clone(),
@@ -1084,7 +1102,7 @@ pub fn start_monitor(
                     if last_text.as_ref() != Some(&text_key) {
                         last_text = Some(text_key);
                         last_geometry = Some(geometry);
-                        eprintln!(
+                        log!(
                             "[emendo] field-update role={} length={} full={} paragraph={:?} bounds=({},{} {}x{}) caret={}",
                             snapshot.role,
                             snapshot.length,
@@ -1097,7 +1115,7 @@ pub fn start_monitor(
                             snapshot.caret_bounds.is_some()
                         );
                         if let Err(error) = app.emit("field-update", snapshot) {
-                            eprintln!("[emendo] field-update-emit-failed error={error}");
+                            log!("[emendo] field-update-emit-failed error={error}");
                         }
                     } else if last_geometry != Some(geometry) {
                         last_geometry = Some(geometry);
@@ -1110,20 +1128,20 @@ pub fn start_monitor(
                     last_geometry = None;
                     if had_field {
                         had_field = false;
-                        eprintln!("[emendo] field-cleared");
+                        log!("[emendo] field-cleared");
                         if let Err(error) = app.emit("field-cleared", true) {
-                            eprintln!("[emendo] field-cleared-emit-failed error={error}");
+                            log!("[emendo] field-cleared-emit-failed error={error}");
                         }
                     }
                 }
             }
             let trusted = accessibility_status();
             if last_trusted != Some(trusted) {
-                eprintln!("[emendo] accessibility-trusted={trusted}");
+                log!("[emendo] accessibility-trusted={trusted}");
                 last_trusted = Some(trusted);
             }
             if let Err(error) = app.emit("accessibility-status", trusted) {
-                eprintln!("[emendo] accessibility-status-emit-failed error={error}");
+                log!("[emendo] accessibility-status-emit-failed error={error}");
             }
             thread::sleep(Duration::from_millis(250));
         }
@@ -1178,7 +1196,7 @@ pub fn replace_range(
     if !accessibility_status() {
         return Err("Accessibility access is unavailable".into());
     }
-    let target = TARGET.lock().map_err(|_| "target mutex poisoned")?;
+    let target = target();
     let element = target.as_ref().ok_or("No focused text field was found")?;
     let model = text_model(element).ok_or("The text field is no longer available")?;
     if read_range(element, model, segment_start, segment.len()).as_deref() != Some(segment_text) {
@@ -1317,7 +1335,7 @@ fn replace_via_typing(element: &AxElement, model: TextModel, pid: i32, edit: &Ed
                     _ => set_selection(element, caret),
                 };
             }
-            eprintln!(
+            log!(
                 "[emendo] replace-typed verified after {:?} ({} polls)",
                 started.elapsed(),
                 attempt + 1
@@ -1433,9 +1451,7 @@ fn locate(element: &AxElement, model: TextModel, start: usize, text: &str) -> Op
 /// Rectangles (one per line) for each `(start, end, expected text)` span of
 /// the remembered field, limited to what is visible inside `clip`.
 pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>> {
-    let Ok(target) = TARGET.lock() else {
-        return Vec::new();
-    };
+    let target = target();
     let Some(element) = target.as_ref() else {
         return Vec::new();
     };
@@ -1501,14 +1517,14 @@ pub fn start_scroll_watch() {
         const MASK: u64 = (1 << 22) | (1 << 6); // scrollWheel, leftMouseDragged
         let tap = CGEventTapCreate(SESSION_TAP, HEAD_INSERT, LISTEN_ONLY, MASK, scroll_tap_callback, ptr::null_mut());
         if tap.is_null() {
-            eprintln!("[emendo] scroll-watch unavailable (event tap refused)");
+            log!("[emendo] scroll-watch unavailable (event tap refused)");
             return;
         }
         SCROLL_TAP.store(tap as *mut c_void, Ordering::Relaxed);
         let source = CFMachPortCreateRunLoopSource(ptr::null(), tap, 0);
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
         CGEventTapEnable(tap, true);
-        eprintln!("[emendo] scroll-watch started");
+        log!("[emendo] scroll-watch started");
         CFRunLoopRun();
     });
 }
@@ -1523,7 +1539,7 @@ pub fn millis_since_scroll_in(area: &Rect) -> Option<u64> {
 /// Cheap motion probe: the screen rectangle of the first character of a span
 /// (one AX call), used to notice scrolling and window moves quickly.
 pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
-    let target = TARGET.lock().ok()?;
+    let target = target();
     let element = target.as_ref()?;
     let model = text_model(element)?;
     range_bounds(element, model, start, (start + 1).min(end))
@@ -1531,7 +1547,7 @@ pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
 
 /// Reads the whole text of the remembered field (for "check whole document").
 pub fn read_target_text() -> Result<String, String> {
-    let target = TARGET.lock().map_err(|_| "target mutex poisoned")?;
+    let target = target();
     let element = target.as_ref().ok_or("No focused text field was found")?;
     let model = text_model(element).ok_or("The text field is no longer available")?;
     read_all(element, model).ok_or_else(|| "Could not read the document text".into())
@@ -1539,7 +1555,25 @@ pub fn read_target_text() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{nearest_occurrence, paragraph_around, shift_selection, CFRange};
+    use super::{lossy_string, nearest_occurrence, paragraph_around, shift_selection, CFRange};
+    use core_foundation::{
+        base::{kCFAllocatorDefault, TCFType},
+        string::{CFString, CFStringCreateWithCharacters},
+    };
+
+    #[test]
+    fn reads_a_string_cut_through_an_emoji_without_panicking() {
+        // "a" plus the first half of 😀: what a range ending mid-emoji returns.
+        let units = [0x61u16, 0xD83D];
+        let text = unsafe {
+            CFString::wrap_under_create_rule(CFStringCreateWithCharacters(
+                kCFAllocatorDefault,
+                units.as_ptr(),
+                units.len() as isize,
+            ))
+        };
+        assert_eq!(lossy_string(&text), "a\u{FFFD}");
+    }
 
     fn range(location: isize, length: isize) -> (isize, isize) {
         let r = shift_selection(CFRange { location, length }, CFRange { location: 10, length: 4 }, 6);

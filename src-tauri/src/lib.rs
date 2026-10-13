@@ -8,8 +8,52 @@ use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent, Wry,
 };
 
+/// `eprintln!` with the local time in front, so the dev log shows when
+/// things happened (e.g. how long before a hang a panic occurred).
+macro_rules! log {
+    ($($arg:tt)*) => {
+        eprintln!("{} {}", $crate::timestamp(), format_args!($($arg)*))
+    };
+}
+
 mod platform;
 use platform::Rect;
+
+/// Local time as `2026-10-13 09:29:01.123`.
+fn timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let seconds = now.as_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
+        return format!("{}.{:03}", now.as_secs(), now.subsec_millis());
+    }
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        now.subsec_millis()
+    )
+}
+
+/// Panics go to the log in one timestamped line (with a backtrace when
+/// RUST_BACKTRACE is set) instead of the default untimed message.
+fn log_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("unnamed");
+        log!("[emendo] panic thread={name} {info}");
+        let backtrace = std::backtrace::Backtrace::capture();
+        if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
+            eprintln!("{backtrace}");
+        }
+    }));
+}
 
 /// The default port of vLLM and SGLang's OpenAI-compatible servers.
 const DEFAULT_BASE_URL: &str = "http://localhost:8000/v1/";
@@ -525,7 +569,7 @@ fn refresh_underlines(app: &AppHandle) {
         let _ = window.show();
     }
     if let Some(marks) = send {
-        eprintln!(
+        log!(
             "[emendo] underline-marks spans={} marks={} frame=({},{} {}x{})",
             spans.len(),
             marks.len(),
@@ -604,7 +648,7 @@ fn start_underline_tracker(app: AppHandle) {
 /// The suggestions to underline (only those near the caret for long texts).
 #[tauri::command]
 fn set_underlines(app: AppHandle, state: State<'_, AppState>, spans: Vec<UnderlineSpan>) -> Result<(), String> {
-    eprintln!(
+    log!(
         "[emendo] set-underlines count={} keys={:?}",
         spans.len(),
         spans.iter().map(|s| s.key.as_str()).take(5).collect::<Vec<_>>()
@@ -629,7 +673,7 @@ fn follow_field(app: &AppHandle, field: Rect) {
         Ok(frame) => {
             let _ = app.emit_to("overlay", "overlay-direction", frame.direction);
         }
-        Err(error) => eprintln!("[emendo] overlay-follow-failed error={error}"),
+        Err(error) => log!("[emendo] overlay-follow-failed error={error}"),
     }
 }
 
@@ -886,9 +930,9 @@ async fn chat_json(
         .text()
         .await
         .map_err(|e| format!("Could not read backend response: {e}"))?;
-    eprintln!("[emendo] backend-response status={} bytes={} schema={}", status, body.len(), use_schema);
+    log!("[emendo] backend-response status={} bytes={} schema={}", status, body.len(), use_schema);
     if use_schema && (status.as_u16() == 400 || status.as_u16() == 422) {
-        eprintln!("[emendo] server rejected response_format; retrying without schema");
+        log!("[emendo] server rejected response_format; retrying without schema");
         state
             .schema_unsupported
             .lock()
@@ -929,7 +973,7 @@ async fn check_text(
         .lock()
         .map_err(|_| "config mutex poisoned")?
         .clone();
-    eprintln!("[emendo] check-text chars={} request={:?}", text.chars().count(), request_id);
+    log!("[emendo] check-text chars={} request={:?}", text.chars().count(), request_id);
     let (abort, registration) = futures_util::future::AbortHandle::new_pair();
     if let Some(id) = request_id {
         state.requests.lock().map_err(|_| "request mutex poisoned")?.insert(id, abort);
@@ -953,7 +997,7 @@ async fn check_text(
     let content = match result {
         Ok(content) => content?,
         Err(_) => {
-            eprintln!("[emendo] check-cancelled request={:?}", request_id);
+            log!("[emendo] check-cancelled request={:?}", request_id);
             return Err("cancelled".into());
         }
     };
@@ -964,12 +1008,12 @@ async fn check_text(
         issue.category = normalize_category(issue.category.as_deref(), &config.categories);
     }
     if analysis.issues.len() != reported {
-        eprintln!(
+        log!(
             "[emendo] dropped-issues count={} (original not found or no-op)",
             reported - analysis.issues.len()
         );
     }
-    eprintln!("[emendo] analysis-complete issues={}", analysis.issues.len());
+    log!("[emendo] analysis-complete issues={}", analysis.issues.len());
     Ok(analysis)
 }
 
@@ -1177,7 +1221,7 @@ fn apply_fix(
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
     let result = platform::replace_range(segment_start, &segment_text, start, end, &replacement);
-    eprintln!(
+    log!(
         "[emendo] apply-fix ok={} after {:?}{}",
         result.is_ok(),
         started.elapsed(),
@@ -1212,7 +1256,7 @@ fn show_overlay(
         layout.field = payload.field_bounds;
         apply_overlay_layout(&app, &mut layout)?
     };
-    eprintln!(
+    log!(
         "[emendo] show-overlay issues={} window=({},{} {}x{}) field=({},{} {}x{})",
         payload
             .state
@@ -1233,7 +1277,7 @@ fn show_overlay(
         .map_err(|e| e.to_string())?;
     window.show().map_err(|e| e.to_string())?;
     if let Ok(ns_window) = window.ns_window() {
-        eprintln!("[emendo] overlay-panel {}", platform::overlay_panel_state(ns_window));
+        log!("[emendo] overlay-panel {}", platform::overlay_panel_state(ns_window));
     }
     Ok(())
 }
@@ -1328,7 +1372,7 @@ fn update_app_items(app: &AppHandle, status: Option<platform::AppStatus>) {
     let _ = tray.app_snooze.set_enabled(snooze_enabled);
     let stored = tray.app.lock().map(|mut current| *current = status);
     if stored.is_err() {
-        eprintln!("[emendo] tray app mutex poisoned");
+        log!("[emendo] tray app mutex poisoned");
     }
 }
 
@@ -1371,7 +1415,7 @@ fn toggle_front_app(app: &AppHandle) {
     platform::unsnooze_app(&status.bundle_id);
     apply_excluded_apps(&config);
     if let Err(error) = write_config(app, &config) {
-        eprintln!("[emendo] saving excluded apps failed: {error}");
+        log!("[emendo] saving excluded apps failed: {error}");
     }
     let _ = app.emit_to("main", "config-changed", &config);
     refresh_app_items(app);
@@ -1474,6 +1518,7 @@ fn set_tray_status(tray: State<'_, Tray>, text: String) -> Result<(), String> {
 }
 
 pub fn run() {
+    log_panics();
     tauri::Builder::default()
         .manage(AppState {
             config: Mutex::new(AppConfig::default()),
@@ -1521,7 +1566,7 @@ pub fn run() {
             if let Some(overlay) = app.get_webview_window("overlay") {
                 match overlay.ns_window() {
                     Ok(ns_window) => platform::make_overlay_panel(ns_window),
-                    Err(error) => eprintln!("[emendo] overlay-panel-failed error={error}"),
+                    Err(error) => log!("[emendo] overlay-panel-failed error={error}"),
                 }
             }
             if let Some(underlines) = app.get_webview_window("underlines") {

@@ -124,6 +124,8 @@ codesign --force --sign "$IDENTITY" --identifier "$BUNDLE_ID" "$APP"
 #    process" for TCC (launching the binary from a shell would attribute the
 #    Accessibility check to the terminal instead).
 stop_app
+# Keep the previous run's log: after a hang or crash it holds the evidence.
+[ -f "$LOG" ] && mv "$LOG" "${LOG%.log}.previous.log"
 : >"$LOG"
 open -n --stdout "$LOG" --stderr "$LOG" "$APP"
 echo "▸ Launched. Native log: $LOG"
