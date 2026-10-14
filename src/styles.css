@@ -126,6 +126,8 @@ html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; ove
 .suggestion { padding: 9px 10px; border-radius: 10px; background: rgba(255, 255, 255, .045); }
 .category-dot { display: inline-block; width: 7px; height: 7px; margin-right: 6px; border-radius: 50%; vertical-align: 1px; }
 .suggestion-meta { margin-bottom: 6px; color: #8ba69f; font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+.suggestion-source { margin-left: 6px; font-weight: 500; opacity: .7; }
+.suggestion-source::before { content: "· "; }
 .suggestion p { margin: 6px 0 0; color: #b9c8c5; font-size: 12px; line-height: 1.4; }
 .replacement { display: inline-flex; flex-wrap: wrap; align-items: baseline; gap: 6px; max-width: 100%; border: 0; border-radius: 7px; padding: 6px 9px; color: inherit; background: rgba(127, 220, 174, .12); font-size: 13px; text-align: left; }
 .replacement:hover { background: rgba(127, 220, 174, .24); }

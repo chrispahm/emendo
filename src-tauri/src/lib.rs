@@ -75,6 +75,13 @@ pub struct AppConfig {
     /// Apps Emendo stays off in (their text is never read).
     #[serde(default = "default_excluded_apps")]
     pub excluded_apps: Vec<ExcludedApp>,
+    /// Optional LanguageTool server (e.g. `http://host:8010`). It runs next to
+    /// the model: its rule-based findings arrive within ~100 ms, the model's
+    /// after a few seconds.
+    #[serde(default)]
+    pub languagetool_enabled: bool,
+    #[serde(default)]
+    pub languagetool_url: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -206,6 +213,8 @@ impl Default for AppConfig {
             temperature: default_temperature(),
             categories: default_categories(),
             excluded_apps: default_excluded_apps(),
+            languagetool_enabled: false,
+            languagetool_url: String::new(),
         }
     }
 }
@@ -695,6 +704,9 @@ pub struct Issue {
     pub replacement: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
+    /// "languagetool" for LanguageTool findings; absent for the model's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -782,6 +794,9 @@ fn save_config(
     }
     if !config.categories.iter().any(|c| c.enabled) {
         return Err("Enable at least one category".into());
+    }
+    if config.languagetool_enabled && config.languagetool_url.trim().is_empty() {
+        return Err("Enter the LanguageTool server URL or turn LanguageTool off".into());
     }
     write_config(&app, &config)?;
     *state.config.lock().map_err(|_| "config mutex poisoned")? = config.clone();
@@ -1015,6 +1030,160 @@ async fn check_text(
     }
     log!("[emendo] analysis-complete issues={}", analysis.issues.len());
     Ok(analysis)
+}
+
+/// LanguageTool's check endpoint for a configured server URL, which may be
+/// given with or without the `/v2` API path.
+fn languagetool_endpoint(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let base = base.strip_suffix("/check").unwrap_or(base);
+    if base.ends_with("/v2") {
+        format!("{base}/check")
+    } else {
+        format!("{base}/v2/check")
+    }
+}
+
+/// The languages Emendo expects; LanguageTool detects which one a text is in
+/// and uses these variants for German and English.
+const LANGUAGETOOL_VARIANTS: &str = "de-DE,en-US";
+
+#[derive(Debug, Deserialize)]
+struct LanguageToolResponse {
+    #[serde(default)]
+    matches: Vec<LanguageToolMatch>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LanguageToolMatch {
+    #[serde(default)]
+    message: String,
+    /// UTF-16 offsets (Java string indices), like the Accessibility API.
+    offset: usize,
+    length: usize,
+    #[serde(default)]
+    replacements: Vec<LanguageToolReplacement>,
+    rule: LanguageToolRule,
+}
+
+#[derive(Debug, Deserialize)]
+struct LanguageToolReplacement {
+    value: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LanguageToolRule {
+    #[serde(default, rename = "issueType")]
+    issue_type: String,
+}
+
+/// LanguageTool marks suggestions in its messages as
+/// `<suggestion>…</suggestion>`; shown as quotes instead.
+fn languagetool_message(message: &str) -> String {
+    message.replace("<suggestion>", "“").replace("</suggestion>", "”")
+}
+
+/// Turns LanguageTool's matches into issues of the configured categories:
+/// style findings go to "style", everything else (spelling, grammar,
+/// punctuation, typography) to "correctness". Matches whose category is not
+/// enabled, or that offer no replacement, are left out.
+fn languagetool_issues(text: &str, response: LanguageToolResponse, categories: &[Category]) -> Vec<Issue> {
+    let enabled = |id: &str| categories.iter().any(|c| c.enabled && c.id == id);
+    let units: Vec<u16> = text.encode_utf16().collect();
+    let mut issues: Vec<Issue> = response
+        .matches
+        .into_iter()
+        .filter_map(|m| {
+            let end = m.offset.checked_add(m.length)?;
+            // A span cut through a surrogate pair is not valid text.
+            let original = String::from_utf16(units.get(m.offset..end)?).ok()?;
+            let replacement = m.replacements.into_iter().next()?.value;
+            let category = match m.rule.issue_type.as_str() {
+                "style" | "register" => "style",
+                _ => "correctness",
+            };
+            if original == replacement || !enabled(category) {
+                return None;
+            }
+            Some(Issue {
+                start: m.offset,
+                end,
+                original,
+                message: languagetool_message(&m.message),
+                replacement: Some(replacement),
+                category: Some(category.into()),
+                source: Some("languagetool".into()),
+            })
+        })
+        .collect();
+    issues.sort_by_key(|issue| issue.start);
+    // Overlapping matches cannot both be applied; keep the first.
+    let mut last_end = 0;
+    issues.retain(|issue| {
+        let keep = issue.start >= last_end;
+        if keep {
+            last_end = issue.end;
+        }
+        keep
+    });
+    issues
+}
+
+/// Checks `text` with the configured LanguageTool server. Fast (rule-based),
+/// so it runs alongside the model's check and is not cancellable.
+#[tauri::command]
+async fn check_languagetool(text: String, state: State<'_, AppState>) -> Result<Analysis, String> {
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    if !config.languagetool_enabled || config.languagetool_url.trim().is_empty() {
+        return Err("LanguageTool is turned off".into());
+    }
+    if text.trim().is_empty() {
+        return Ok(Analysis { issues: Vec::new() });
+    }
+    let started = std::time::Instant::now();
+    let response = state
+        .client
+        .post(languagetool_endpoint(&config.languagetool_url))
+        .timeout(std::time::Duration::from_secs(20))
+        .form(&[
+            ("text", text.as_str()),
+            ("language", "auto"),
+            ("preferredVariants", LANGUAGETOOL_VARIANTS),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("LanguageTool request failed: {e}"))?;
+    let status = response.status();
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("Could not read LanguageTool response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("LanguageTool returned {status}: {}", body.chars().take(200).collect::<String>()));
+    }
+    let parsed: LanguageToolResponse =
+        serde_json::from_str(&body).map_err(|e| format!("Invalid LanguageTool response: {e}"))?;
+    let issues = languagetool_issues(&text, parsed, &config.categories);
+    log!(
+        "[emendo] languagetool chars={} issues={} ms={}",
+        text.chars().count(),
+        issues.len(),
+        started.elapsed().as_millis()
+    );
+    Ok(Analysis { issues })
+}
+
+/// Identifies the LanguageTool configuration, so its cached results are only
+/// reused for the same server and categories. Empty when it is turned off.
+#[tauri::command]
+fn languagetool_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    if !config.languagetool_enabled || config.languagetool_url.trim().is_empty() {
+        return Ok(String::new());
+    }
+    let enabled: Vec<&str> = config.categories.iter().filter(|c| c.enabled).map(|c| c.id.as_str()).collect();
+    let source = format!("{}\n{}", languagetool_endpoint(&config.languagetool_url), enabled.join(","));
+    Ok(format!("{:016x}", fnv1a(&source)))
 }
 
 /// Bump when the request format changes in a way that changes results.
@@ -1555,6 +1724,8 @@ pub fn run() {
             get_process_path,
             open_accessibility_settings,
             check_text,
+            check_languagetool,
+            languagetool_fingerprint,
             cancel_check,
             prompt_fingerprint,
             load_result_cache,
@@ -1643,7 +1814,64 @@ mod tests {
             message: String::new(),
             replacement: Some(replacement.into()),
             category: None,
+            source: None,
         }
+    }
+
+    fn languagetool_response(json: &str) -> LanguageToolResponse {
+        serde_json::from_str(json).expect("valid LanguageTool response")
+    }
+
+    #[test]
+    fn languagetool_matches_keep_utf16_offsets_and_map_categories() {
+        // The emoji is two UTF-16 units: LanguageTool's offsets count it twice.
+        let text = "😀 Das ist ein Ergebniss. Sehr sehr gut.";
+        let response = languagetool_response(
+            r#"{"matches":[
+                {"message":"Möglicher Tippfehler: <suggestion>Ergebnis</suggestion>","offset":15,"length":9,
+                 "replacements":[{"value":"Ergebnis"},{"value":"Ergebnisse"}],"rule":{"id":"GERMAN_SPELLER_RULE","issueType":"misspelling"}},
+                {"message":"Wiederholung","offset":26,"length":9,"replacements":[{"value":"Sehr"}],"rule":{"id":"WORD_REPEAT","issueType":"style"}},
+                {"message":"No suggestion","offset":3,"length":3,"replacements":[],"rule":{"id":"X","issueType":"grammar"}}
+            ]}"#,
+        );
+        let issues = languagetool_issues(text, response, &default_categories());
+        assert_eq!(issues.len(), 2);
+        assert_eq!((issues[0].start, issues[0].end), (15, 24));
+        assert_eq!(issues[0].original, "Ergebniss");
+        assert_eq!(issues[0].replacement.as_deref(), Some("Ergebnis"));
+        assert_eq!(issues[0].category.as_deref(), Some("correctness"));
+        assert_eq!(issues[0].message, "Möglicher Tippfehler: “Ergebnis”");
+        assert_eq!(issues[0].source.as_deref(), Some("languagetool"));
+        assert_eq!(issues[1].original, "Sehr sehr");
+        assert_eq!(issues[1].category.as_deref(), Some("style"));
+    }
+
+    #[test]
+    fn languagetool_drops_disabled_categories_overlaps_and_bad_spans() {
+        let text = "She dont like it.";
+        let response = languagetool_response(
+            r#"{"matches":[
+                {"message":"a","offset":4,"length":4,"replacements":[{"value":"don't"}],"rule":{"issueType":"misspelling"}},
+                {"message":"b","offset":0,"length":8,"replacements":[{"value":"She doesn't"}],"rule":{"issueType":"grammar"}},
+                {"message":"c","offset":15,"length":9,"replacements":[{"value":"x"}],"rule":{"issueType":"grammar"}},
+                {"message":"d","offset":9,"length":4,"replacements":[{"value":"enjoy"}],"rule":{"issueType":"style"}}
+            ]}"#,
+        );
+        let mut categories = default_categories();
+        categories.iter_mut().filter(|c| c.id == "style").for_each(|c| c.enabled = false);
+        let issues = languagetool_issues(text, response, &categories);
+        // "b" overlaps "a" (kept: it starts first), "c" runs past the text,
+        // "d" belongs to the disabled style category.
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].original, "She dont");
+    }
+
+    #[test]
+    fn languagetool_endpoint_accepts_server_or_api_urls() {
+        assert_eq!(languagetool_endpoint("http://host:8010"), "http://host:8010/v2/check");
+        assert_eq!(languagetool_endpoint("http://host:8010/"), "http://host:8010/v2/check");
+        assert_eq!(languagetool_endpoint("http://host:8010/v2/"), "http://host:8010/v2/check");
+        assert_eq!(languagetool_endpoint(" http://host/lt/v2/check "), "http://host/lt/v2/check");
     }
 
     #[test]

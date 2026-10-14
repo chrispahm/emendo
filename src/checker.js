@@ -30,6 +30,17 @@ const UNDERLINE_WINDOW = 6_000;
 const RETRY_MS = 15_000;
 /** An unfinished sentence at the caret is checked after this much idle time. */
 const CARET_IDLE_MS = 2_000;
+/**
+ * LanguageTool (optional) answers in ~25 ms, so it gets its own queue that
+ * runs ahead of the model's. Each segment is a request of its own: LanguageTool
+ * detects one language per request, and documents mix German and English
+ * paragraphs. Its results are cached separately and merged with the model's in
+ * view().
+ */
+const LT_PARALLEL = 4;
+/** After a failed LanguageTool request, wait this long before the next. */
+const LT_RETRY_MS = 30_000;
+const LT_SOURCE = "languagetool";
 
 // Keep in sync with is_paragraph_separator() in src-tauri/src/platform/macos.rs.
 const SEPARATORS = new Set(["\n", "\r", "\u0007", "\u000c", " "]);
@@ -72,6 +83,26 @@ export function splitSegments(text, offset = 0) {
 /** Headings, numbers and empty table cells are not worth a request. */
 function isCheckable(text) {
   return /\p{L}{2,}.*\s.*\p{L}{2,}/u.test(text);
+}
+
+const overlaps = (a, b) => a.start < b.end && b.start < a.end;
+
+/** Splits issues of texts joined with JOINER back into per-text lists with text-relative offsets. */
+function splitIssues(texts, issues) {
+  let offset = 0;
+  const bounds = texts.map((text) => {
+    const range = [offset, offset + text.length];
+    offset += text.length + JOINER.length;
+    return range;
+  });
+  const perText = texts.map(() => []);
+  for (const issue of issues || []) {
+    const index = bounds.findIndex(([start, end]) => issue.start >= start && issue.end <= end);
+    if (index < 0) continue; // spans two segments
+    const [start] = bounds[index];
+    perText[index].push({ ...issue, start: issue.start - start, end: issue.end - start });
+  }
+  return perText;
 }
 
 function containsCaret(segment, caret) {
@@ -118,6 +149,16 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   let inflight = 0;
   let lastError = null;
   let retryTimer = null;
+  // LanguageTool: empty fingerprint = turned off.
+  let ltFingerprint = "";
+  const ltCache = new Map();
+  const ltKey = (text) => `${ltFingerprint}:${hash(text)}:${text.length}`;
+  const ltPending = new Set();
+  let ltInflight = 0;
+  let ltPausedUntil = 0;
+  let ltError = null;
+  let ltRetryTimer = null;
+  const ltCached = (text) => (ltFingerprint ? ltCache.get(ltKey(text)) : undefined);
 
   /** Clears the failure marks and tries the failed segments again. */
   function retry() {
@@ -125,6 +166,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     retryTimer = null;
     failed.clear();
     solo.clear();
+    ltPausedUntil = 0;
     pump();
   }
 
@@ -136,6 +178,14 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     cache.set(key, issues);
     if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
     onCacheChange();
+  }
+
+  function rememberLt(text, issues) {
+    if (!ltFingerprint) return;
+    const key = ltKey(text);
+    ltCache.delete(key);
+    ltCache.set(key, issues);
+    if (ltCache.size > CACHE_LIMIT) ltCache.delete(ltCache.keys().next().value);
   }
 
   /** Focus left the field; its state is kept for when the user comes back. */
@@ -200,25 +250,64 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   async function checkGroup(group, requestId) {
     const texts = [...new Set(group.map((s) => s.text))];
     const result = await invoke("check_text", { text: texts.join(JOINER), requestId });
-    let offset = 0;
-    const bounds = texts.map((text) => {
-      const range = [offset, offset + text.length];
-      offset += text.length + JOINER.length;
-      return range;
-    });
-    const perText = texts.map(() => []);
-    for (const issue of result.issues || []) {
-      const index = bounds.findIndex(([start, end]) => issue.start >= start && issue.end <= end);
-      if (index < 0) continue; // spans two segments
-      const [start] = bounds[index];
-      perText[index].push({ ...issue, start: issue.start - start, end: issue.end - start });
-    }
+    const perText = splitIssues(texts, result.issues);
     texts.forEach((text, i) => remember(text, perText[i]));
+  }
+
+  function ltWanted(segment) {
+    return (
+      isCheckable(segment.text) &&
+      !ltCache.has(ltKey(segment.text)) &&
+      !ltPending.has(segment.text) &&
+      caretSegmentReady(segment)
+    );
+  }
+
+  /** Next segment text for LanguageTool, caret first. */
+  function nextLtText() {
+    const segments = scope();
+    const caretIndex = Math.max(0, segments.findIndex((s) => containsCaret(s, doc.caret)));
+    for (let i = 0; i < segments.length; i++) {
+      const segment = segments[(caretIndex + i) % segments.length];
+      if (ltWanted(segment)) return segment.text;
+    }
+    return null;
+  }
+
+  function pumpLt() {
+    if (!doc || !ltFingerprint || Date.now() < ltPausedUntil) return;
+    while (ltInflight < LT_PARALLEL) {
+      const text = nextLtText();
+      if (text == null) break;
+      const fingerprintAtStart = ltFingerprint;
+      ltInflight++;
+      ltPending.add(text);
+      invoke("check_languagetool", { text })
+        .then((result) => {
+          ltError = null;
+          if (ltFingerprint !== fingerprintAtStart) return;
+          rememberLt(text, (result.issues || []).map((issue) => ({ ...issue, source: LT_SOURCE })));
+        })
+        .catch((error) => {
+          console.warn("[emendo] LanguageTool check failed", error);
+          ltError = String(error);
+          ltPausedUntil = Date.now() + LT_RETRY_MS;
+          clearTimeout(ltRetryTimer);
+          ltRetryTimer = setTimeout(pumpLt, LT_RETRY_MS);
+        })
+        .finally(() => {
+          ltInflight--;
+          ltPending.delete(text);
+          onChange();
+          pumpLt();
+        });
+    }
   }
 
   function pump() {
     timer = null;
     if (!doc) return;
+    pumpLt();
     while (inflight < MAX_PARALLEL) {
       const group = nextGroup();
       if (!group) break;
@@ -259,7 +348,8 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   function scheduleCaretCheck() {
     clearTimeout(caretTimer);
     const caretSegment = doc && scope().find((s) => containsCaret(s, doc.caret));
-    if (!caretSegment || caretSegmentReady(caretSegment) || !isCheckable(caretSegment.text) || cached(caretSegment.text)) return;
+    if (!caretSegment || caretSegmentReady(caretSegment) || !isCheckable(caretSegment.text)) return;
+    if (cached(caretSegment.text) && (!ltFingerprint || ltCached(caretSegment.text))) return;
     const wait = (doc.editedAt ?? 0) + CARET_IDLE_MS - Date.now();
     caretTimer = setTimeout(pump, Math.max(50, wait));
   }
@@ -292,6 +382,18 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     /** Identifies server, model and prompts (see `prompt_fingerprint`). */
     setFingerprint(value) {
       fingerprint = value;
+      onChange();
+    },
+
+    /** Identifies the LanguageTool server and categories; empty turns it off. */
+    setLanguageToolFingerprint(value) {
+      if (value === ltFingerprint) return;
+      ltFingerprint = value;
+      ltCache.clear();
+      ltPausedUntil = 0;
+      ltError = null;
+      clearTimeout(timer);
+      timer = setTimeout(pump, 0);
       onChange();
     },
 
@@ -345,7 +447,8 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
 
     /** The overlay applied a fix: record the new segment text and its remaining issues. */
     applied({ segmentStart, oldText, newText, remaining }) {
-      remember(newText, remaining);
+      remember(newText, remaining.filter((issue) => issue.source !== LT_SOURCE));
+      rememberLt(newText, remaining.filter((issue) => issue.source === LT_SOURCE));
       if (!doc) return;
       const delta = newText.length - oldText.length;
       doc.segments = doc.segments.map((s) => {
@@ -366,6 +469,8 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     clearCache() {
       failed.clear();
       solo.clear();
+      ltCache.clear();
+      ltPausedUntil = 0;
       clearTimeout(timer);
       timer = setTimeout(pump, 0);
       onChange();
@@ -376,11 +481,15 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       if (!doc) return null;
       const issues = [];
       for (const segment of doc.segments) {
-        for (const issue of cached(segment.text) || []) {
+        // LanguageTool's findings win over the model's for the same span and
+        // category: they arrive first and stay put when the model answers.
+        const lt = ltCached(segment.text) || [];
+        const model = (cached(segment.text) || []).filter((issue) => !lt.some((other) => other.category === issue.category && overlaps(issue, other)));
+        for (const issue of [...lt, ...model]) {
           if (ignored.has(ignoreKey(segment.text, issue))) continue;
           issues.push({
             ...issue,
-            key: `${segment.start}:${issue.start}:${issue.end}`,
+            key: `${segment.start}:${issue.start}:${issue.end}${issue.source === LT_SOURCE ? ":lt" : ""}`,
             segmentStart: segment.start,
             segmentText: segment.text,
           });
@@ -414,7 +523,13 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     },
 
     stats() {
-      return { segments: doc?.segments.length ?? 0, cached: cache.size, pending: pending.size, inflight };
+      return {
+        segments: doc?.segments.length ?? 0,
+        cached: cache.size,
+        pending: pending.size,
+        inflight,
+        languageTool: ltFingerprint ? { cached: ltCache.size, pending: ltPending.size, error: ltError } : null,
+      };
     },
   };
 }

@@ -111,6 +111,29 @@ The default backend is `http://localhost:8000/v1/` (the default port of vLLM and
 
 Both are editable in the app. The app sends a debounced OpenAI-compatible `POST /chat/completions` request and expects a JSON issue list where each issue quotes the `original` text span (with a little context) and its `replacement`. LLMs cannot count characters reliably — the model's own offsets were 3–6 characters off — so `resolve_issues()` in `lib.rs` locates each `original` in the text itself and drops issues it cannot find instead of applying them at a wrong position. Requests send `chat_template_kwargs: {"enable_thinking": false}` (vLLM/SGLang): with thinking enabled, Qwen3-style models spent the whole token budget reasoning on longer texts, returned no JSON and were ~5× slower.
 
+## LanguageTool (optional)
+
+Next to the model, Emendo can ask a [LanguageTool](https://languagetool.org) server (settings → *LanguageTool*, off by default, URL e.g. `http://host:8010`). Its rule-based spelling and grammar check answers in ~25 ms per paragraph instead of the model's seconds, so its suggestions appear first; the model's arrive later and add what rules cannot see (clarity, style, context).
+
+- `check_languagetool` in `lib.rs` posts to `/v2/check` with `language=auto` and `preferredVariants=de-DE,en-US`. LanguageTool reports UTF-16 offsets, like the Accessibility API, and its messages are shown as the explanation, so these suggestions need no explanation request. Style findings go to the *style* category, everything else to *correctness*; findings of a disabled category, and findings without a replacement, are left out.
+- The checker sends **one request per segment** (LanguageTool detects one language per request, and documents mix German and English paragraphs), up to 4 in parallel, and caches the results separately from the model's (in memory only).
+- Where a model suggestion overlaps a LanguageTool finding of the same category, the LanguageTool finding wins: it was shown first and does not move when the model answers. Suggestions of other categories (e.g. a clarity rewrite of the whole sentence) are kept.
+- If LanguageTool cannot be reached, checks continue with the model alone and LanguageTool is retried after 30 s; the debug panel shows the error.
+
+Server setup (Docker, image `erikvl87/languagetool`, with the German and English [n-gram data](https://languagetool.org/download/ngram-data/) for confusions such as *das/dass* or *their/there*):
+
+```bash
+docker run -d --name languagetool --restart unless-stopped -p 8010:8010 \
+  -v "$HOME/languagetool/ngrams:/ngrams:ro" \
+  -e Java_Xms=1g -e Java_Xmx=6g \
+  -e langtool_languageModel=/ngrams \
+  -e langtool_pipelineCaching=true -e langtool_pipelinePrewarming=true \
+  -e langtool_maxPipelinePoolSize=200 -e langtool_pipelineExpireTimeInSeconds=86400 \
+  erikvl87/languagetool:latest
+```
+
+`pipelineCaching` matters: without it the server builds a new pipeline for every request, and German checks took ~460 ms each because the German speller reloads its word lists. The server has no authentication; expose it only inside a trusted network.
+
 ## Current scope
 
 - macOS Accessibility monitoring via `AXUIElement` polling

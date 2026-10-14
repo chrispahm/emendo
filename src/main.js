@@ -101,6 +101,11 @@ function renderSettings() {
             <label>Temperature<input name="temperature" type="number" min="0" max="1" step="0.1" /></label>
           </div>
           <fieldset class="categories">
+            <legend>LanguageTool <span class="muted">optional — fast rule-based spelling and grammar check (German, English) alongside the model</span></legend>
+            <label class="toggle"><input name="languagetool_enabled" type="checkbox" /> Use LanguageTool</label>
+            <label>Server URL <span class="muted">e.g. http://host:8010</span><input name="languagetool_url" type="url" placeholder="http://localhost:8010" /></label>
+          </fieldset>
+          <fieldset class="categories">
             <legend>Categories <span class="muted">what the model checks for — each prompt is sent to the model</span></legend>
             <div id="category-list" class="category-list"></div>
             <button id="add-category" class="button secondary" type="button">Add category</button>
@@ -150,6 +155,8 @@ function renderSettings() {
   form.elements.api_key.value = state.config.api_key || "";
   form.elements.debounce_ms.value = state.config.debounce_ms;
   form.elements.temperature.value = state.config.temperature;
+  form.elements.languagetool_enabled.checked = Boolean(state.config.languagetool_enabled);
+  form.elements.languagetool_url.value = state.config.languagetool_url || "";
   renderCategories(state.config.categories || []);
   renderExcludedApps();
   form.querySelector("#excluded-list").addEventListener("click", (event) => {
@@ -280,6 +287,8 @@ async function saveSettings(event) {
     api_key: form.elements.api_key.value,
     debounce_ms: Number(form.elements.debounce_ms.value),
     temperature: Number(form.elements.temperature.value),
+    languagetool_enabled: form.elements.languagetool_enabled.checked,
+    languagetool_url: form.elements.languagetool_url.value.trim(),
     categories: readCategories(form),
     // Managed in the list above and from the menu bar, not by form fields.
     excluded_apps: state.config.excluded_apps || [],
@@ -443,10 +452,11 @@ async function openAnchoredCard(hover) {
   else await setOverlayExpanded(true);
 }
 
-function categoryLabel(id, categories = []) {
+function categoryLabel(id, categories = [], source) {
   const category = categories.find((c) => c.id === id);
   const color = category?.color || "#8ba69f";
-  return `<div class="suggestion-meta"><span class="category-dot" style="background:${escapeHtml(color)}"></span>${escapeHtml(category?.name || id || "Writing")}</div>`;
+  const via = source === "languagetool" ? `<span class="suggestion-source">LanguageTool</span>` : "";
+  return `<div class="suggestion-meta"><span class="category-dot" style="background:${escapeHtml(color)}"></span>${escapeHtml(category?.name || id || "Writing")}${via}</div>`;
 }
 
 function issuesOf(data) {
@@ -546,7 +556,7 @@ function renderOverlayState() {
           const original = issue.segmentText.slice(issue.start, issue.end);
           return `
             <li class="suggestion">
-              ${categoryLabel(issue.category, data.categories)}
+              ${categoryLabel(issue.category, data.categories, issue.source)}
               ${issue.replacement != null ? `
                 <button class="replacement" data-index="${index}" type="button" title="Apply suggestion">
                   ${original.trim() ? `<del>${escapeHtml(original)}</del>` : ""}
@@ -626,6 +636,7 @@ function scheduleCacheSave() {
 
 async function refreshFingerprint() {
   checker.setFingerprint(await invoke("prompt_fingerprint"));
+  checker.setLanguageToolFingerprint(await invoke("languagetool_fingerprint"));
 }
 
 /** Coalesces checker updates into one overlay update per animation-ish tick. */
@@ -645,7 +656,9 @@ async function publishOverlay() {
     updateTrayStatus();
   }
   const stats = checker.stats();
-  setDiagnostic("check", view ? `${view.issues.length} issue(s) · ${stats.segments} segments · ${stats.pending} checking · ${stats.cached} cached${view.error ? ` · ${diagnosticError(view.error)}` : ""}` : "Waiting for a focused field");
+  const lt = stats.languageTool;
+  const ltStatus = lt ? ` · LanguageTool ${lt.error ? `failed: ${diagnosticError(lt.error)}` : `${lt.pending} checking · ${lt.cached} cached`}` : "";
+  setDiagnostic("check", view ? `${view.issues.length} issue(s) · ${stats.segments} segments · ${stats.pending} checking · ${stats.cached} cached${view.error ? ` · ${diagnosticError(view.error)}` : ""}${ltStatus}` : "Waiting for a focused field");
   if (!field || !view || !view.hasText) {
     if (state.overlayVisible) await hideOverlay("Hidden (no text)");
     return;
