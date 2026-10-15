@@ -104,6 +104,7 @@ function renderSettings() {
             <legend>LanguageTool <span class="muted">optional — fast rule-based spelling and grammar check (German, English) alongside the model</span></legend>
             <label class="toggle"><input name="languagetool_enabled" type="checkbox" /> Use LanguageTool</label>
             <label>Server URL <span class="muted">e.g. http://host:8010</span><input name="languagetool_url" type="url" placeholder="http://localhost:8010" /></label>
+            <label>Dictionary <span class="muted">one word per line — names and terms LanguageTool should not flag as misspelled</span><textarea name="dictionary" rows="4" spellcheck="false" placeholder="Thünen"></textarea></label>
           </fieldset>
           <fieldset class="categories">
             <legend>Categories <span class="muted">what the model checks for — each prompt is sent to the model</span></legend>
@@ -157,6 +158,7 @@ function renderSettings() {
   form.elements.temperature.value = state.config.temperature;
   form.elements.languagetool_enabled.checked = Boolean(state.config.languagetool_enabled);
   form.elements.languagetool_url.value = state.config.languagetool_url || "";
+  renderDictionary();
   renderCategories(state.config.categories || []);
   renderExcludedApps();
   form.querySelector("#excluded-list").addEventListener("click", (event) => {
@@ -247,6 +249,11 @@ function renderExcludedApps() {
     : `<p class="muted">No apps excluded.</p>`;
 }
 
+function renderDictionary() {
+  const field = document.querySelector("#config-form")?.elements.dictionary;
+  if (field) field.value = (state.config.dictionary || []).join("\n");
+}
+
 function renderCategories(categories) {
   document.querySelector("#category-list").innerHTML = categories.map(categoryRow).join("");
 }
@@ -289,6 +296,7 @@ async function saveSettings(event) {
     temperature: Number(form.elements.temperature.value),
     languagetool_enabled: form.elements.languagetool_enabled.checked,
     languagetool_url: form.elements.languagetool_url.value.trim(),
+    dictionary: form.elements.dictionary.value.split("\n"),
     categories: readCategories(form),
     // Managed in the list above and from the menu bar, not by form fields.
     excluded_apps: state.config.excluded_apps || [],
@@ -296,6 +304,8 @@ async function saveSettings(event) {
   try {
     state.config = await invoke("save_config", { config: next });
     renderCategories(state.config.categories);
+    renderDictionary();
+    checker.setDictionary(state.config.dictionary || []);
     // Results of the old configuration no longer match the fingerprint.
     await refreshFingerprint();
     checker.clearCache();
@@ -350,6 +360,8 @@ function renderOverlay() {
       void applyIssue(overlay.listed[Number(button.dataset.index)], button);
     } else if (button.classList.contains("ignore")) {
       ignoreIssue(overlay.listed[Number(button.dataset.index)]);
+    } else if (button.classList.contains("add-word")) {
+      addToDictionary(overlay.listed[Number(button.dataset.index)]);
     }
   });
   // In Tauri, hover comes from the native cursor tracker ("overlay-pointer"),
@@ -499,6 +511,16 @@ function ignoreIssue(issue) {
   void emitTo("main", "issue-ignored", { segmentText: issue.segmentText, start: issue.start, end: issue.end, replacement: issue.replacement });
 }
 
+/** The word of a spelling finding is right: hide it everywhere, now and later. */
+function addToDictionary(issue) {
+  const word = issue.segmentText.slice(issue.start, issue.end);
+  const sameWord = (other) => other.spelling && other.segmentText.slice(other.start, other.end) === word;
+  state.overlay = { ...state.overlay, issues: state.overlay.issues.filter((other) => !sameWord(other)) };
+  overlay.holdOpen = true;
+  renderOverlayState();
+  invoke("add_to_dictionary", { word }).catch((error) => console.warn("[emendo] adding to the dictionary failed", error));
+}
+
 /** Rendering hundreds of suggestions makes the card sluggish; show the first ones. */
 const MAX_LISTED = 40;
 
@@ -567,7 +589,10 @@ function renderOverlayState() {
                 if (message === null) return `<p class="explaining" aria-label="Loading explanation"></p>`;
                 return message ? `<p>${escapeHtml(message)}</p>` : "";
               })()}
-              <button class="ignore" data-index="${index}" type="button">Ignore</button>
+              <div class="suggestion-actions">
+                <button class="ignore" data-index="${index}" type="button">Ignore</button>
+                ${issue.spelling ? `<button class="add-word" data-index="${index}" type="button">Add to dictionary</button>` : ""}
+              </div>
             </li>`;
         }).join("")}
         ${issues.length > listed.length ? `<li class="card-more">+ ${issues.length - listed.length} more further on in the document</li>` : ""}
@@ -755,10 +780,13 @@ async function initMain() {
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
     listen("retry-check", () => checker.retry()),
-    // Excluded apps changed from the menu bar.
+    // Excluded apps changed from the menu bar, or a word was added to the
+    // dictionary from a suggestion card.
     listen("config-changed", ({ payload }) => {
-      state.config = { ...state.config, excluded_apps: payload.excluded_apps };
+      state.config = { ...state.config, excluded_apps: payload.excluded_apps, dictionary: payload.dictionary };
       renderExcludedApps();
+      renderDictionary();
+      checker.setDictionary(payload.dictionary || []);
     }),
     listen("pause-changed", ({ payload }) => void setPaused(Boolean(payload))),
     listen("accessibility-status", ({ payload }) => {
@@ -771,6 +799,7 @@ async function initMain() {
   ];
   await Promise.all(listeners);
   state.config = await invoke("get_config");
+  checker.setDictionary(state.config.dictionary || []);
   state.accessibility = await invoke("get_accessibility_status");
   renderSettings();
   await refreshFingerprint();

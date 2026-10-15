@@ -27,7 +27,7 @@ const MOCK_CATEGORIES = [
 // Checks no longer return messages; the overlay fetches them on demand.
 const SAMPLE_ISSUES = [
   { start: 28, end: 33, replacement: ", weil", category: "correctness" },
-  { start: 38, end: 42, replacement: "Zeit", category: "correctness" },
+  { start: 38, end: 42, replacement: "Zeit", category: "correctness", source: "languagetool", spelling: true },
   { start: 50, end: 72, replacement: "Das Ergebnis ist gut.", category: "clarity" },
 ];
 
@@ -49,7 +49,8 @@ function mockOverlayPayload() {
 }
 
 const mockCommands = {
-  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "" }),
+  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"] }),
+  add_to_dictionary: () => null,
   save_config: ({ config }) => config,
   get_accessibility_status: () => true,
   get_process_path: () => "(browser mock)",

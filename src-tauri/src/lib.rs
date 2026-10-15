@@ -82,6 +82,10 @@ pub struct AppConfig {
     pub languagetool_enabled: bool,
     #[serde(default)]
     pub languagetool_url: String,
+    /// Words LanguageTool's spell checker does not know but the user does
+    /// (names, terms): its spelling findings for them are not shown.
+    #[serde(default)]
+    pub dictionary: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -217,6 +221,7 @@ impl Default for AppConfig {
             excluded_apps: default_excluded_apps(),
             languagetool_enabled: false,
             languagetool_url: String::new(),
+            dictionary: Vec::new(),
         }
     }
 }
@@ -755,6 +760,10 @@ pub struct Issue {
     /// "languagetool" for LanguageTool findings; absent for the model's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// A word LanguageTool's spell checker does not know: hidden when it is
+    /// in the dictionary, which it can be added to.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spelling: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,7 +833,7 @@ fn write_config(app: &AppHandle, config: &AppConfig) -> Result<(), String> {
 fn save_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    config: AppConfig,
+    mut config: AppConfig,
 ) -> Result<AppConfig, String> {
     if config.base_url.trim().is_empty() {
         return Err("The base URL is required".into());
@@ -846,10 +855,38 @@ fn save_config(
     if config.languagetool_enabled && config.languagetool_url.trim().is_empty() {
         return Err("Enter the LanguageTool server URL or turn LanguageTool off".into());
     }
+    config.dictionary = normalize_dictionary(std::mem::take(&mut config.dictionary));
     write_config(&app, &config)?;
     *state.config.lock().map_err(|_| "config mutex poisoned")? = config.clone();
     apply_excluded_apps(&config);
     Ok(config)
+}
+
+/// Dictionary words as entered, one each: trimmed, without blanks and
+/// duplicates, in their first order.
+fn normalize_dictionary(words: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    words
+        .into_iter()
+        .map(|word| word.trim().to_string())
+        .filter(|word| !word.is_empty() && seen.insert(word.clone()))
+        .collect()
+}
+
+/// Adds a word to the dictionary from a suggestion card; the main window
+/// hears of it through `config-changed`.
+#[tauri::command]
+fn add_to_dictionary(word: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let config = {
+        let mut config = state.config.lock().map_err(|_| "config mutex poisoned")?;
+        let mut words = config.dictionary.clone();
+        words.push(word);
+        config.dictionary = normalize_dictionary(words);
+        config.clone()
+    };
+    write_config(&app, &config)?;
+    let _ = app.emit_to("main", "config-changed", &config);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1349,6 +1386,7 @@ fn languagetool_issues(text: &str, response: LanguageToolResponse, categories: &
                 replacement: Some(replacement),
                 category: Some(category.into()),
                 source: Some("languagetool".into()),
+                spelling: m.rule.issue_type == "misspelling",
             })
         })
         .collect();
@@ -1959,6 +1997,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            add_to_dictionary,
             get_accessibility_status,
             get_process_path,
             open_accessibility_settings,
@@ -2059,6 +2098,7 @@ mod tests {
             replacement: Some(replacement.into()),
             category: None,
             source: None,
+            spelling: false,
         }
     }
 
@@ -2086,6 +2126,8 @@ mod tests {
         assert_eq!(issues[0].category.as_deref(), Some("correctness"));
         assert_eq!(issues[0].message, "Möglicher Tippfehler: “Ergebnis”");
         assert_eq!(issues[0].source.as_deref(), Some("languagetool"));
+        assert!(issues[0].spelling);
+        assert!(!issues[1].spelling);
         assert_eq!(issues[1].original, "Sehr sehr");
         assert_eq!(issues[1].category.as_deref(), Some("style"));
     }
@@ -2130,6 +2172,12 @@ mod tests {
         assert!(message.starts_with("Already reported"));
         assert!(message.contains("- \"Ergebniss\" -> \"Ergebnis\"\n"));
         assert!(message.ends_with("\nText:\nEin Ergebniss."));
+    }
+
+    #[test]
+    fn dictionary_words_are_trimmed_and_unique() {
+        let words = ["Thünen", " Pahmeyer ", "", "Thünen", "thünen"].map(String::from).to_vec();
+        assert_eq!(normalize_dictionary(words), ["Thünen", "Pahmeyer", "thünen"]);
     }
 
     #[test]

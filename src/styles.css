@@ -154,8 +154,9 @@ html.overlay-window, html.overlay-window body { min-height: 0; height: 100%; ove
 .overlay-root[data-anchored="true"] .card-more { display: none; }
 .overlay-root[data-anchored="true"] .suggestions { padding: 8px; }
 .overlay-root[data-anchored="true"] .suggestion { background: transparent; }
-.ignore { margin-top: 6px; border: 0; padding: 2px 0; color: #8ba69f; background: transparent; font-size: 11px; }
-.ignore:hover { color: #d7e2e0; text-decoration: underline; }
+.suggestion-actions { display: flex; gap: 12px; }
+.ignore, .add-word { margin-top: 6px; border: 0; padding: 2px 0; color: #8ba69f; background: transparent; font-size: 11px; }
+.ignore:hover, .add-word:hover { color: #d7e2e0; text-decoration: underline; }
 
 /* ---------- Underline layer (click-through window over the field) ---------- */
 html.underline-window, html.underline-window body { min-height: 0; height: 100%; overflow: hidden; background: transparent; }

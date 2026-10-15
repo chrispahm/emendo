@@ -169,7 +169,13 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   let ltPausedUntil = 0;
   let ltError = null;
   let ltRetryTimer = null;
-  const ltCached = (text) => (ltFingerprint ? ltCache.get(ltKey(text)) : undefined);
+  // Words the user knows to be right: LanguageTool's spelling findings for
+  // them are left out.
+  let dictionary = new Set();
+  const ltCached = (text) => {
+    const issues = ltFingerprint ? ltCache.get(ltKey(text)) : undefined;
+    return issues && issues.filter((issue) => !(issue.spelling && dictionary.has(text.slice(issue.start, issue.end))));
+  };
 
   /** Clears the failure marks and tries the failed segments again. */
   function retry() {
@@ -458,6 +464,12 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       ltError = null;
       clearTimeout(timer);
       timer = setTimeout(pump, 0);
+      onChange();
+    },
+
+    /** Words whose spelling findings are not shown. */
+    setDictionary(words) {
+      dictionary = new Set(words);
       onChange();
     },
 
