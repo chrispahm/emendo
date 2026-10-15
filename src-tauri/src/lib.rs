@@ -177,7 +177,9 @@ Rules: `original` must be copied character for character from the input and cont
 include neighbouring words when needed to make it unique. `replacement` is the full corrected version of `original`. \
 For a missing punctuation mark, include the word before it, e.g. original \"gemacht weil\", replacement \"gemacht, weil\". \
 `category` must be one of the category ids above. Do not report offsets. \
-Use an empty issues array when there are no problems.",
+Use an empty issues array when there are no problems. \
+The message may first list problems a spell checker already reported; do not report those again, \
+and check only the text after \"Text:\".",
     );
     prompt
 }
@@ -271,6 +273,9 @@ struct UnderlineMark {
 #[derive(Debug, Default)]
 struct Underlines {
     spans: Vec<UnderlineSpan>,
+    /// The app whose field the spans belong to: right after a switch they
+    /// must not be laid out over another app's text.
+    spans_pid: Option<i32>,
     /// Span of one drawn mark, watched to notice scrolling quickly.
     probe: Option<(usize, usize)>,
     /// Screen rectangles of the current marks, for hover hit-testing.
@@ -492,6 +497,38 @@ fn start_hover_tracker(app: AppHandle) {
     });
 }
 
+/// Whether the app of the underlined field is in front (Emendo itself counts,
+/// a click on the card may activate it).
+fn field_app_in_front() -> bool {
+    let front = platform::frontmost_pid();
+    platform::target_pid().is_some_and(|pid| front == Some(pid) || front == Some(std::process::id() as i32))
+}
+
+/// Removes the marks and hides the underline window.
+fn clear_underlines(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let was_shown = state.underlines.lock().is_ok_and(|mut underlines| {
+        underlines.hits.clear();
+        underlines.sent.clear();
+        underlines.window.take().is_some()
+    });
+    if let (true, Some(window)) = (was_shown, app.get_webview_window("underlines")) {
+        // Clear the drawing too: the window is reused for the next field,
+        // and stale marks would reappear there at the old offsets.
+        let _ = window.hide();
+        let _ = window.emit("underline-marks", Vec::<UnderlineMark>::new());
+    }
+}
+
+/// Another app came to the front: hide the marks at once, on the main
+/// thread, rather than on the next tick of the tracker, so they never linger
+/// over the next app's windows.
+fn on_app_activated(app: &AppHandle, pid: i32) {
+    if pid != std::process::id() as i32 && platform::target_pid() != Some(pid) {
+        clear_underlines(app);
+    }
+}
+
 /// Recomputes the underline marks for the focused field and moves the
 /// click-through underline window over it. Runs on a timer, because text can
 /// scroll inside a field without any other change we would notice.
@@ -505,23 +542,15 @@ fn refresh_underlines(app: &AppHandle) {
     let spans = state
         .underlines
         .lock()
+        .ok()
+        .filter(|underlines| underlines.spans_pid == platform::target_pid())
         .map(|underlines| underlines.spans.clone())
         .unwrap_or_default();
-    let Some(window) = app.get_webview_window("underlines") else {
+    let (Some(field), false, true) = (field, spans.is_empty(), field_app_in_front()) else {
+        clear_underlines(app);
         return;
     };
-    let (Some(field), false) = (field, spans.is_empty()) else {
-        let was_shown = state.underlines.lock().is_ok_and(|mut underlines| {
-            underlines.hits.clear();
-            underlines.sent.clear();
-            underlines.window.take().is_some()
-        });
-        if was_shown {
-            // Clear the drawing too: the window is reused for the next field,
-            // and stale marks would reappear there at the old offsets.
-            let _ = window.emit("underline-marks", Vec::<UnderlineMark>::new());
-            let _ = window.hide();
-        }
+    let Some(window) = app.get_webview_window("underlines") else {
         return;
     };
     let ranges: Vec<(usize, usize, &str)> = spans
@@ -604,6 +633,7 @@ fn start_underline_tracker(app: AppHandle) {
         let (mut tick, mut still, mut hidden) = (0u64, 0u32, false);
         let mut last_probe: Option<[i64; 4]> = None;
         let mut last_front = None;
+        let (mut last_span, mut had_marks) = (None, false);
         loop {
             std::thread::sleep(TICK);
             tick += 1;
@@ -622,9 +652,23 @@ fn start_underline_tracker(app: AppHandle) {
             let scrolling = frame
                 .and_then(|frame| platform::millis_since_scroll_in(&frame))
                 .is_some_and(|age| age < 120);
-            let moved = rounded != last_probe || front != last_front || scrolling;
+            // Marks that were just drawn (a new field, or back from another
+            // app) sit where the text is now: watch from here on instead of
+            // taking the new probe for motion, which made them blink out
+            // right after appearing.
+            let fresh = has_marks && (!had_marks || probe != last_span);
+            let moved = !fresh && (rounded != last_probe || front != last_front || scrolling);
             last_probe = rounded;
             last_front = front;
+            (last_span, had_marks) = (probe, has_marks);
+            if hidden && !has_marks {
+                // Cleared meanwhile (app switch): the next marks are fresh
+                // and must not wait for the motion to settle.
+                hidden = false;
+                if let Some(window) = app.get_webview_window("underlines") {
+                    let _ = window.emit("underline-visibility", true);
+                }
+            }
             if moved && has_marks {
                 if !hidden {
                     hidden = true;
@@ -662,7 +706,11 @@ fn set_underlines(app: AppHandle, state: State<'_, AppState>, spans: Vec<Underli
         spans.len(),
         spans.iter().map(|s| s.key.as_str()).take(5).collect::<Vec<_>>()
     );
-    state.underlines.lock().map_err(|_| "underline mutex poisoned")?.spans = spans;
+    {
+        let mut underlines = state.underlines.lock().map_err(|_| "underline mutex poisoned")?;
+        underlines.spans = spans;
+        underlines.spans_pid = platform::target_pid();
+    }
     refresh_underlines(&app);
     Ok(())
 }
@@ -896,8 +944,75 @@ fn issues_schema(categories: &[Category]) -> serde_json::Value {
     })
 }
 
+/// Called with the answer generated so far while it streams in.
+type OnPartial<'a> = &'a (dyn Fn(&str) + Send + Sync);
+
+#[derive(Debug, Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: StreamDelta,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct StreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+}
+
+/// Reads a server-sent-events completion, calling `on_partial` with the
+/// content so far after each network chunk that added to it.
+async fn read_stream(
+    mut response: reqwest::Response,
+    on_partial: OnPartial<'_>,
+) -> Result<(String, Option<String>), String> {
+    let mut pending: Vec<u8> = Vec::new();
+    let mut content = String::new();
+    let mut finish_reason = None;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("Could not read backend response: {e}"))?
+    {
+        pending.extend_from_slice(&chunk);
+        let mut grew = false;
+        // A newline byte never occurs inside a UTF-8 sequence.
+        while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
+            let line: Vec<u8> = pending.drain(..=end).collect();
+            let line = String::from_utf8_lossy(&line);
+            let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<StreamChunk>(data) else {
+                continue; // "[DONE]" and keep-alives
+            };
+            for choice in event.choices.into_iter().take(1) {
+                if let Some(text) = choice.delta.content {
+                    grew |= !text.is_empty();
+                    content.push_str(&text);
+                }
+                if choice.finish_reason.is_some() {
+                    finish_reason = choice.finish_reason;
+                }
+            }
+        }
+        if grew {
+            on_partial(&content);
+        }
+    }
+    Ok((content, finish_reason))
+}
+
 /// One chat completion that should answer with JSON matching `schema`.
 /// Servers that reject `response_format` are remembered and asked without it.
+/// With `on_partial` the answer is streamed and reported as it grows.
 async fn chat_json(
     state: &AppState,
     config: &AppConfig,
@@ -905,6 +1020,7 @@ async fn chat_json(
     user: &str,
     schema: serde_json::Value,
     max_tokens: u32,
+    on_partial: Option<OnPartial<'_>>,
 ) -> Result<String, String> {
     let endpoint = chat_completions_endpoint(&config.base_url);
     let model = resolve_model(state, config).await?;
@@ -926,6 +1042,9 @@ async fn chat_json(
         // the whole token budget and the answers were ~5x slower.
         "chat_template_kwargs": { "enable_thinking": false },
     });
+    if on_partial.is_some() {
+        request["stream"] = serde_json::json!(true);
+    }
     if use_schema {
         request["response_format"] = serde_json::json!({
             "type": "json_schema",
@@ -941,6 +1060,20 @@ async fn chat_json(
         .await
         .map_err(|e| format!("Backend request failed: {e}"))?;
     let status = response.status();
+    let streamed = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/event-stream"));
+    if let (true, Some(on_partial)) = (status.is_success() && streamed, on_partial) {
+        let (content, finish_reason) = read_stream(response, on_partial).await?;
+        log!("[emendo] backend-response status={} bytes={} schema={} stream=true", status, content.len(), use_schema);
+        let content = content.trim().to_string();
+        if content.is_empty() && finish_reason.as_deref() == Some("length") {
+            return Err("The model used its whole token budget without answering (is a thinking/reasoning mode enabled?)".into());
+        }
+        return Ok(content);
+    }
     let body = response
         .text()
         .await
@@ -953,7 +1086,7 @@ async fn chat_json(
             .lock()
             .map_err(|_| "schema mutex poisoned")?
             .push(config.base_url.clone());
-        return Box::pin(chat_json(state, config, system, user, serde_json::Value::Null, max_tokens)).await;
+        return Box::pin(chat_json(state, config, system, user, serde_json::Value::Null, max_tokens, on_partial)).await;
     }
     if !status.is_success() {
         return Err(format!("Backend returned {status}: {body}"));
@@ -971,13 +1104,98 @@ async fn chat_json(
     Ok(content)
 }
 
+/// A problem LanguageTool already reported for the text being checked.
+#[derive(Debug, Deserialize)]
+struct KnownIssue {
+    original: String,
+    replacement: String,
+}
+
+/// The user message: problems already reported, then the text. Listing them
+/// keeps the model from repeating LanguageTool's findings, which made its
+/// answers about half as long (and as slow).
+fn check_message(text: &str, known: &[KnownIssue]) -> String {
+    if known.is_empty() {
+        return text.to_string();
+    }
+    let mut message = String::from("Already reported by a spell checker (do not report these again):\n");
+    for issue in known {
+        message.push_str(&format!(
+            "- {} -> {}\n",
+            serde_json::to_string(&issue.original).unwrap_or_default(),
+            serde_json::to_string(&issue.replacement).unwrap_or_default()
+        ));
+    }
+    message.push_str("\nText:\n");
+    message.push_str(text);
+    message
+}
+
+/// The issue objects already complete in a JSON answer that is still being
+/// generated: `{"issues":[{…},{…},{"orig` gives the first two.
+fn complete_issues(partial: &str) -> Vec<Issue> {
+    let Some(array) = partial.find('[') else {
+        return Vec::new();
+    };
+    let mut issues = Vec::new();
+    let (mut depth, mut in_string, mut escaped, mut start) = (0usize, false, false, None);
+    for (offset, ch) in partial[array + 1..].char_indices() {
+        let index = array + 1 + offset;
+        if in_string {
+            match ch {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(index);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if let (0, Some(from)) = (depth, start) {
+                    start = None;
+                    let object = &partial[from..=index];
+                    let parsed = serde_json::from_str::<Issue>(object)
+                        .or_else(|_| serde_json::from_str::<Issue>(&escape_control_characters(object)));
+                    if let Ok(issue) = parsed {
+                        issues.push(issue);
+                    }
+                }
+            }
+            ']' if depth == 0 => break,
+            _ => {}
+        }
+    }
+    issues
+}
+
+/// Suggestions of a check that is still running, for the main window.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialCheck {
+    request_id: u64,
+    issues: Vec<Issue>,
+}
+
 /// Checks `text`. `request_id` lets the frontend cancel the request with
 /// `cancel_check` once the text it was about is gone (the user kept typing);
-/// dropping the HTTP request also makes the server stop generating.
+/// dropping the HTTP request also makes the server stop generating. With a
+/// request id the answer is streamed: each suggestion is sent to the main
+/// window as `check-partial` as soon as the model has written it.
 #[tauri::command]
 async fn check_text(
     text: String,
     request_id: Option<u64>,
+    known: Option<Vec<KnownIssue>>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Analysis, String> {
     if text.trim().is_empty() {
@@ -994,14 +1212,32 @@ async fn check_text(
         state.requests.lock().map_err(|_| "request mutex poisoned")?.insert(id, abort);
     }
     let system = system_prompt(&config.categories);
+    let message = check_message(&text, known.as_deref().unwrap_or_default());
+    let reported = std::sync::atomic::AtomicUsize::new(0);
+    let on_partial = |content: &str| {
+        let Some(request_id) = request_id else {
+            return;
+        };
+        let issues = complete_issues(content);
+        if issues.len() <= reported.swap(issues.len(), std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let mut issues = resolve_issues(&text, issues);
+        for issue in &mut issues {
+            issue.category = normalize_category(issue.category.as_deref(), &config.categories);
+        }
+        log!("[emendo] check-partial request={request_id} issues={}", issues.len());
+        let _ = app.emit_to("main", "check-partial", PartialCheck { request_id, issues });
+    };
     let request = chat_json(
         &state,
         &config,
         &system,
-        &text,
+        &message,
         issues_schema(&config.categories),
         // Room for many issues in a long chunk; a cut-off answer is invalid JSON.
         (256 + text.chars().count() as u32).min(4096),
+        Some(&on_partial),
     );
     let result = futures_util::future::Abortable::new(request, registration).await;
     if let Some(id) = request_id {
@@ -1201,8 +1437,11 @@ fn fnv1a(text: &str) -> u64 {
 #[tauri::command]
 fn prompt_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
     let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    // With LanguageTool on, the model is told not to repeat its findings, so
+    // its results are incomplete without them.
+    let languagetool = config.languagetool_enabled && !config.languagetool_url.trim().is_empty();
     let source = format!(
-        "{PROMPT_VERSION}\n{}\n{}\n{}",
+        "{PROMPT_VERSION}\n{}\n{}\n{}\n{languagetool}",
         config.base_url.trim_end_matches('/'),
         config.model,
         system_prompt(&config.categories)
@@ -1287,7 +1526,7 @@ Return compact JSON: {\"explanations\":[\"...\"]} with exactly one entry per cha
         "required": ["explanations"],
         "additionalProperties": false
     });
-    let content = chat_json(&state, &config, system, &user, schema, 60 + 50 * items.len() as u32).await?;
+    let content = chat_json(&state, &config, system, &user, schema, 60 + 50 * items.len() as u32, None).await?;
     let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
     let mut explanations = serde_json::from_str::<Explanations>(cleaned)
         .or_else(|_| serde_json::from_str::<Explanations>(&escape_control_characters(cleaned)))
@@ -1749,7 +1988,10 @@ pub fn run() {
                 .expect("config mutex poisoned") = config;
             if let Some(overlay) = app.get_webview_window("overlay") {
                 match overlay.ns_window() {
-                    Ok(ns_window) => platform::make_overlay_panel(ns_window),
+                    Ok(ns_window) => {
+                        platform::make_overlay_panel(ns_window);
+                        platform::raise_panel_level(ns_window);
+                    }
                     Err(error) => log!("[emendo] overlay-panel-failed error={error}"),
                 }
             }
@@ -1763,6 +2005,8 @@ pub fn run() {
             start_hover_tracker(app.handle().clone());
             start_underline_tracker(app.handle().clone());
             platform::start_scroll_watch();
+            let handle = app.handle().clone();
+            platform::watch_app_activation(move |pid| on_app_activated(&handle, pid));
             // A menu-bar app: no Dock icon, no app menu, settings via the tray.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -1864,6 +2108,28 @@ mod tests {
         // "d" belongs to the disabled style category.
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].original, "She dont");
+    }
+
+    #[test]
+    fn complete_issues_reads_finished_objects_of_a_growing_answer() {
+        let partial = r#"{"issues":[{"original":"a {b}","replacement":"c \"d\"","category":"correctness"},{"original":"Ergeb"#;
+        let issues = complete_issues(partial);
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].original, "a {b}");
+        assert_eq!(issues[0].replacement.as_deref(), Some("c \"d\""));
+        let done = format!("{partial}niss\",\"replacement\":\"Ergebnis\",\"category\":\"correctness\"}}]}}");
+        assert_eq!(complete_issues(&done).len(), 2);
+        assert!(complete_issues(r#"{"iss"#).is_empty());
+    }
+
+    #[test]
+    fn check_message_lists_known_issues_before_the_text() {
+        assert_eq!(check_message("Text ohne Hinweise.", &[]), "Text ohne Hinweise.");
+        let known = [KnownIssue { original: "Ergebniss".into(), replacement: "Ergebnis".into() }];
+        let message = check_message("Ein Ergebniss.", &known);
+        assert!(message.starts_with("Already reported"));
+        assert!(message.contains("- \"Ergebniss\" -> \"Ergebnis\"\n"));
+        assert!(message.ends_with("\nText:\nEin Ergebniss."));
     }
 
     #[test]

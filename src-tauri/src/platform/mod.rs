@@ -41,6 +41,13 @@ impl Rect {
     }
 }
 
+/// A range of a field's text in UTF-16 offsets, `end` exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct TextRange {
+    pub start: usize,
+    pub end: usize,
+}
+
 /// A piece of a field's text: `text` starts at UTF-16 offset `start`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Segment {
@@ -71,6 +78,11 @@ pub struct FieldSnapshot {
     pub caret: Option<usize>,
     /// The paragraph containing the caret.
     pub paragraph: Option<Segment>,
+    /// The text shown on screen, when the app can tell. Checks follow it, so
+    /// scrolling through a long document checks what comes into view.
+    pub visible: Option<TextRange>,
+    /// Large fields (no `text`): the whole paragraphs around `visible`.
+    pub visible_text: Option<Segment>,
 }
 
 /// The app in front, for the menu-bar entries "Turn off Emendo in …".
@@ -140,6 +152,11 @@ mod unsupported {
         Vec::new()
     }
     pub fn start_scroll_watch() {}
+    pub fn raise_panel_level(_ns_window: *mut std::ffi::c_void) {}
+    pub fn watch_app_activation(_on_activate: impl Fn(i32) + Send + Sync + 'static) {}
+    pub fn target_pid() -> Option<i32> {
+        None
+    }
     pub fn millis_since_scroll_in(_area: &Rect) -> Option<u64> {
         None
     }

@@ -3,7 +3,7 @@ use std::{
     process::Command,
     ptr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         Mutex, MutexGuard, OnceLock, PoisonError,
     },
     thread,
@@ -25,7 +25,7 @@ use objc2::{
 };
 use tauri::{AppHandle, Emitter};
 
-use super::{AppStatus, FieldSnapshot, Rect, Segment};
+use super::{AppStatus, FieldSnapshot, Rect, Segment, TextRange};
 
 type AXUIElementRef = *const c_void;
 type AXValueRef = *const c_void;
@@ -215,6 +215,21 @@ pub fn make_overlay_panel(ns_window: *mut c_void) {
     log!("[emendo] overlay converted to non-activating panel");
 }
 
+/// Puts a panel one level above the other `alwaysOnTop` windows, so the
+/// suggestion card stays above the underline panel, which is shown (and so
+/// ordered to the front) after it. Must run on the main thread.
+pub fn raise_panel_level(ns_window: *mut c_void) {
+    let window = ns_window.cast::<AnyObject>();
+    if window.is_null() {
+        return;
+    }
+    unsafe {
+        let window = &*window;
+        let level: isize = msg_send![window, level];
+        let _: () = msg_send![window, setLevel: level + 1];
+    }
+}
+
 /// Debug helper: whether the overlay still has the non-activating style.
 pub fn overlay_panel_state(ns_window: *mut c_void) -> String {
     let window = ns_window.cast::<AnyObject>();
@@ -230,6 +245,58 @@ pub fn overlay_panel_state(ns_window: *mut c_void) -> String {
             style_mask & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL != 0
         )
     }
+}
+
+static ON_ACTIVATE: OnceLock<Box<dyn Fn(i32) + Send + Sync>> = OnceLock::new();
+
+/// Calls `on_activate(pid)` on the main thread whenever an app becomes the
+/// active one. macOS posts this as the switch begins, before the app's
+/// windows are drawn in front, so marks over the previous app can go before
+/// the user sees them linger. Must be called on the main thread (the
+/// notification arrives on its run loop).
+pub fn watch_app_activation(on_activate: impl Fn(i32) + Send + Sync + 'static) {
+    if ON_ACTIVATE.set(Box::new(on_activate)).is_err() {
+        return;
+    }
+    extern "C-unwind" fn activated(_this: &AnyObject, _sel: Sel, notification: *mut AnyObject) {
+        let pid = objc2::rc::autoreleasepool(|_| unsafe {
+            let key = CFString::from_static_string("NSWorkspaceApplicationKey");
+            let info: *mut AnyObject = msg_send![notification.as_ref()?, userInfo];
+            let app: *mut AnyObject =
+                msg_send![info.as_ref()?, objectForKey: key.as_concrete_TypeRef().cast::<AnyObject>()];
+            let pid: i32 = msg_send![app.as_ref()?, processIdentifier];
+            Some(pid)
+        });
+        if let (Some(pid), Some(on_activate)) = (pid, ON_ACTIVATE.get()) {
+            on_activate(pid);
+        }
+    }
+    let Some(superclass) = AnyClass::get(c"NSObject") else { return };
+    let Some(mut builder) = ClassBuilder::new(c"EmendoActivationObserver", superclass) else {
+        return;
+    };
+    unsafe {
+        builder.add_method(sel!(activated:), activated as extern "C-unwind" fn(_, _, _));
+    }
+    let class = builder.register();
+    objc2::rc::autoreleasepool(|_| unsafe {
+        // Never released: it observes for the lifetime of the app.
+        let observer: *mut AnyObject = msg_send![class, new];
+        let Some(workspace) = AnyClass::get(c"NSWorkspace") else { return };
+        let workspace: *mut AnyObject = msg_send![workspace, sharedWorkspace];
+        let Some(workspace) = workspace.as_ref() else { return };
+        let center: *mut AnyObject = msg_send![workspace, notificationCenter];
+        let Some(center) = center.as_ref() else { return };
+        let name = CFString::from_static_string("NSWorkspaceDidActivateApplicationNotification");
+        let _: () = msg_send![
+            center,
+            addObserver: observer,
+            selector: sel!(activated:),
+            name: name.as_concrete_TypeRef().cast::<AnyObject>(),
+            object: ptr::null::<AnyObject>()
+        ];
+    });
+    log!("[emendo] app-activation watch started");
 }
 
 /// Owned (retained) AXUIElement reference, released on drop.
@@ -321,6 +388,15 @@ static TARGET: Mutex<Option<AxElement>> = Mutex::new(None);
 /// field monitor down with it, so a poisoned lock is used as it is.
 fn target() -> MutexGuard<'static, Option<AxElement>> {
     TARGET.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Process of the remembered element, readable without waiting for the
+/// `TARGET` lock (held during slow AX calls into a busy app).
+static TARGET_PID: AtomicI32 = AtomicI32::new(0);
+
+/// Process id of the app whose field is remembered.
+pub fn target_pid() -> Option<i32> {
+    Some(TARGET_PID.load(Ordering::Relaxed)).filter(|pid| *pid != 0)
 }
 
 /// Set by `resend_focused_field` to make the monitor emit the current field
@@ -591,6 +667,11 @@ enum TextModel {
 const FULL_TEXT_LIMIT: usize = 50_000;
 /// Text read around the caret to find its paragraph in large fields.
 const PARAGRAPH_WINDOW: usize = 6_000;
+/// Large fields: text read beyond the visible range, so the paragraphs cut
+/// by the screen edges are complete…
+const VISIBLE_MARGIN: usize = 2_000;
+/// …and at most this much (zoomed-out views can show many pages).
+const VISIBLE_LIMIT: usize = 30_000;
 const RANGE_CHUNK: usize = 20_000;
 
 /// Total length (UTF-16) the field reports, if it does.
@@ -759,6 +840,72 @@ fn paragraph_around(window: &str, window_start: usize, caret: usize) -> Segment 
         start: window_start + start,
         text: String::from_utf16_lossy(&units[start..end]),
     }
+}
+
+/// The whole paragraphs of `window` (text starting at `window_start`): a
+/// paragraph cut at either edge is dropped, unless that edge is the start or
+/// end of the field. Offsets are UTF-16.
+fn whole_paragraphs(window: &str, window_start: usize, field_length: usize) -> Option<Segment> {
+    let units: Vec<u16> = window.encode_utf16().collect();
+    let first = if window_start == 0 {
+        0
+    } else {
+        units.iter().position(|&unit| is_paragraph_separator(unit))? + 1
+    };
+    let last = if window_start + units.len() >= field_length {
+        units.len()
+    } else {
+        units.iter().rposition(|&unit| is_paragraph_separator(unit))?
+    };
+    (first < last).then(|| Segment {
+        start: window_start + first,
+        text: String::from_utf16_lossy(&units[first..last]),
+    })
+}
+
+/// The character (UTF-16 offset) at a screen point.
+fn index_at(element: &AxElement, x: f64, y: f64) -> Option<usize> {
+    let point = CGPoint { x, y };
+    let value = unsafe { AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&point as *const CGPoint).cast()) };
+    if value.is_null() {
+        return None;
+    }
+    let value = unsafe { CFType::wrap_under_create_rule(value as CFTypeRef) };
+    let range: CFRange = ax_value(
+        element.param("AXRangeForPosition", value.as_CFTypeRef())?.as_CFTypeRef(),
+        K_AX_VALUE_CF_RANGE_TYPE,
+    )?;
+    usize::try_from(range.location).ok()
+}
+
+/// The text shown within `bounds` (the field's visible part): the characters
+/// at its left and right edges, sampled at several heights — a point in the
+/// gap between two Word pages answers the end of the page above, so the
+/// corners alone can miss most of the screen. Word answers this across pages,
+/// while its `AXVisibleCharacterRange` covers whole pages.
+fn visible_range(element: &AxElement, model: TextModel, bounds: &Rect, length: usize) -> Option<TextRange> {
+    if model == TextModel::Markers || bounds.width < 8.0 || bounds.height < 8.0 {
+        return None;
+    }
+    let rows = 5;
+    let indices: Vec<usize> = (0..rows)
+        .flat_map(|row| {
+            let y = bounds.y + 4.0 + (bounds.height - 8.0) * row as f64 / (rows - 1) as f64;
+            [bounds.x + 4.0, bounds.right() - 4.0].map(|x| (x, y))
+        })
+        .filter_map(|(x, y)| index_at(element, x, y))
+        .collect();
+    let start = *indices.iter().min()?;
+    let end = (*indices.iter().max()?).min(length);
+    (start <= end).then_some(TextRange { start, end })
+}
+
+/// Large fields: the whole paragraphs on screen, read with a margin.
+fn visible_paragraphs(element: &AxElement, model: TextModel, visible: TextRange, length: usize) -> Option<Segment> {
+    let start = visible.start.saturating_sub(VISIBLE_MARGIN);
+    let end = (visible.end + VISIBLE_MARGIN).min(length).min(start + VISIBLE_LIMIT);
+    let window = read_range(element, model, start, end.checked_sub(start)?)?;
+    whole_paragraphs(&window, start, length)
 }
 
 fn marker_string(element: &AxElement, range: &CFType) -> Option<String> {
@@ -956,9 +1103,40 @@ fn wake_lazy_documents(focused: &AxElement) {
     }
 }
 
+/// Whether a field label, placeholder or id names a user name, e-mail address,
+/// password or one-time code.
+fn login_label(label: &str) -> bool {
+    const PARTS: [&str; 15] = [
+        "username", "user name", "user id", "userid", "benutzer", "email", "e-mail", "login", "log in",
+        "sign in", "signin", "anmelde", "passw", "kennwort", "passcode",
+    ];
+    const CODES: [&str; 6] = ["one-time", "one_time", "verification code", "bestätigungscode", "sicherheitscode", "2fa"];
+    const WORDS: [&str; 3] = ["pin", "otp", "tan"];
+    let label = label.to_lowercase();
+    PARTS.iter().chain(&CODES).any(|part| label.contains(part))
+        || label.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
+}
+
+/// Single-line fields for logging in (user name, e-mail, one-time code). Their
+/// text is private and never prose worth checking, so it is not even read.
+fn is_login_field(element: &AxElement, role: &str) -> bool {
+    if !matches!(role, "AXTextField" | "AXComboBox") {
+        return false;
+    }
+    let attributes = ["AXDescription", "AXPlaceholderValue", "AXTitle", "AXIdentifier", "AXDOMIdentifier"];
+    let title = element.child("AXTitleUIElement").and_then(|title| title.string("AXValue"));
+    attributes
+        .iter()
+        .filter_map(|attribute| element.string(attribute))
+        .chain(title)
+        .any(|label| login_label(&label))
+}
+
 fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
     let role = element.string("AXRole")?;
-    let secure = role == AX_SECURE_TEXT_FIELD_ROLE;
+    // Password fields are AXTextFields with this subrole (in browsers too).
+    let secure = role == AX_SECURE_TEXT_FIELD_ROLE
+        || element.string("AXSubrole").as_deref() == Some(AX_SECURE_TEXT_FIELD_ROLE);
     // Some apps (Electron) report a text selection on buttons and links too.
     let control = matches!(
         role.as_str(),
@@ -966,10 +1144,19 @@ fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
             | "AXPopUpButton" | "AXSlider" | "AXTab" | "AXImage" | "AXStaticText"
     );
     let exposes_editable_range = !control && element.has("AXSelectedTextRange");
-    if secure || (!is_text_role(&role) && !exposes_editable_range) {
+    // Selectable but read-only text, e.g. sent messages in Webex or a message
+    // shown in Mail: the same roles as fields, but the value cannot be set.
+    // Editable web content says so through AXEditableAncestor instead.
+    let read_only = !element.is_settable("AXValue") && !element.has("AXEditableAncestor");
+    if secure
+        || read_only
+        || (!is_text_role(&role) && !exposes_editable_range)
+        || is_login_field(element, &role)
+    {
         return None;
     }
     let rect = element.rect().unwrap_or_default();
+    let bounds = visible_rect(element, rect);
     let model = text_model(element);
     let length = model.and_then(|model| field_length(element, model)).unwrap_or(0);
     let caret = model
@@ -994,6 +1181,11 @@ fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
         }
         None => (Some(String::new()), None),
     };
+    let visible = model.and_then(|model| visible_range(element, model, &bounds, length));
+    let visible_text = match (model, visible) {
+        (Some(model), Some(visible)) if text.is_none() => visible_paragraphs(element, model, visible, length),
+        _ => None,
+    };
     let window = element
         .child("AXWindow")
         .map_or(0, |window| unsafe { CFHash(window.0) } as u64);
@@ -1001,7 +1193,7 @@ fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
         pid: element.pid().unwrap_or_default(),
         window,
         own_process: element.pid() == Some(std::process::id() as i32),
-        bounds: visible_rect(element, rect),
+        bounds,
         caret_bounds: caret_bounds(element.0),
         role,
         secure,
@@ -1009,6 +1201,8 @@ fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
         text,
         caret,
         paragraph,
+        visible,
+        visible_text,
     })
 }
 
@@ -1051,7 +1245,8 @@ pub fn start_monitor(
         // What a change means for the checker: the text (or, for large
         // fields, the caret paragraph) and the length. Caret moves inside the
         // same paragraph are not reported.
-        let mut last_text: Option<(i32, String, usize, Option<String>, Option<Segment>)> = None;
+        // The visible range counts too: what scrolls into view gets checked.
+        let mut last_text: Option<(i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>)> = None;
         let mut last_geometry: Option<[i64; 4]> = None;
         let mut last_trusted: Option<bool> = None;
         let mut had_field = false;
@@ -1090,6 +1285,7 @@ pub fn start_monitor(
                 (Some(element), Some(snapshot)) => {
                     had_field = true;
                     misses = 0;
+                    TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
                     *target() = Some(element);
                     let text_key = (
                         snapshot.pid,
@@ -1097,17 +1293,20 @@ pub fn start_monitor(
                         snapshot.length,
                         snapshot.text.clone(),
                         snapshot.paragraph.clone(),
+                        snapshot.visible,
                     );
                     let geometry = rounded(&snapshot.bounds);
                     if last_text.as_ref() != Some(&text_key) {
                         last_text = Some(text_key);
                         last_geometry = Some(geometry);
                         log!(
-                            "[emendo] field-update role={} length={} full={} paragraph={:?} bounds=({},{} {}x{}) caret={}",
+                            "[emendo] field-update role={} length={} full={} paragraph={:?} visible={:?} visible-text={:?} bounds=({},{} {}x{}) caret={}",
                             snapshot.role,
                             snapshot.length,
                             snapshot.text.is_some(),
                             snapshot.paragraph.as_ref().map(|p| (p.start, p.text.encode_utf16().count())),
+                            snapshot.visible.map(|v| (v.start, v.end)),
+                            snapshot.visible_text.as_ref().map(|p| (p.start, p.text.encode_utf16().count())),
                             snapshot.bounds.x,
                             snapshot.bounds.y,
                             snapshot.bounds.width,
@@ -1370,10 +1569,107 @@ fn range_bounds(element: &AxElement, model: TextModel, start: usize, end: usize)
                 location: start as isize,
                 length: (end - start) as isize,
             },
-        )?,
+        )
+        .or_else(|| leaf_range_bounds(element, start, end))?,
     };
     // Word answers 1×1 rectangles for text outside the visible pages.
     (bounds.width >= 2.0 && bounds.height >= 4.0).then_some(bounds)
+}
+
+/// The text leaves of a web editor, with their UTF-16 range in its text.
+struct TextLeaves {
+    editor: AxElement,
+    text: String,
+    leaves: Vec<(AxElement, usize, usize)>,
+}
+
+/// Leaves of the last editor asked about; rebuilt when its text changes.
+static TEXT_LEAVES: Mutex<Option<TextLeaves>> = Mutex::new(None);
+
+/// UTF-16 ranges of `pieces` found in order in `text` (pieces not found,
+/// such as list bullets, are skipped).
+fn piece_ranges(text: &str, pieces: &[String]) -> Vec<Option<(usize, usize)>> {
+    let (mut byte, mut unit) = (0, 0);
+    pieces
+        .iter()
+        .map(|piece| {
+            if piece.is_empty() {
+                return None;
+            }
+            let found = byte + text[byte..].find(piece.as_str())?;
+            let start = unit + text[byte..found].encode_utf16().count();
+            let end = start + piece.encode_utf16().count();
+            (byte, unit) = (found + piece.len(), end);
+            Some((start, end))
+        })
+        .collect()
+}
+
+fn text_leaves(editor: &AxElement) -> Option<TextLeaves> {
+    let text = editor.string("AXValue")?;
+    let mut leaves = Vec::new();
+    let mut stack = vec![AxElement(unsafe { CFRetain(editor.0) })];
+    let mut visited = 0;
+    while let Some(element) = stack.pop() {
+        visited += 1;
+        if visited > 2_000 {
+            break;
+        }
+        if element.string("AXRole").as_deref() == Some("AXStaticText") {
+            leaves.push(element);
+            continue;
+        }
+        if let Some(children) = element.value("AXChildren").and_then(|c| c.downcast::<CFArray>()) {
+            // Reversed, so the stack yields them in document order.
+            for child in children.iter().collect::<Vec<_>>().into_iter().rev() {
+                stack.push(AxElement(unsafe { CFRetain(*child) }));
+            }
+        }
+    }
+    let pieces: Vec<String> = leaves.iter().map(|leaf| leaf.string("AXValue").unwrap_or_default()).collect();
+    let leaves = leaves
+        .into_iter()
+        .zip(piece_ranges(&text, &pieces))
+        .filter_map(|(leaf, range)| range.map(|(start, end)| (leaf, start, end)))
+        .collect();
+    Some(TextLeaves {
+        editor: AxElement(unsafe { CFRetain(editor.0) }),
+        text,
+        leaves,
+    })
+}
+
+/// Chromium (Chrome and Electron apps such as Slack or Claude) answers
+/// AXBoundsForRange on a rich-text editor with an empty rectangle, but its
+/// text leaves (one AXStaticText per run of text) answer it for their own
+/// text. Measures `start..end` of the editor's text piece by piece there.
+fn leaf_range_bounds(element: &AxElement, start: usize, end: usize) -> Option<Rect> {
+    if !element.has("AXEditableAncestor") {
+        return None;
+    }
+    let mut cache = TEXT_LEAVES.lock().ok()?;
+    let fresh = cache.as_ref().is_some_and(|cached| {
+        cached.editor.is_same(element) && element.string("AXValue").as_deref() == Some(cached.text.as_str())
+    });
+    if !fresh {
+        *cache = text_leaves(element);
+    }
+    let pieces = &cache.as_ref()?.leaves;
+    pieces
+        .iter()
+        .filter(|(_, from, to)| *from < end && *to > start)
+        .filter_map(|(leaf, from, to)| {
+            let local = start.max(*from) - from;
+            let length = end.min(*to) - from - local;
+            bounds_for_range(
+                leaf.0,
+                CFRange {
+                    location: local as isize,
+                    length: length as isize,
+                },
+            )
+        })
+        .reduce(|whole, piece| whole.union(&piece))
 }
 
 /// One rectangle per line the range covers.
@@ -1464,11 +1760,10 @@ pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>>
             if end <= start {
                 return Vec::new();
             }
-            let Some(start) = locate(element, model, start, text) else {
+            let Some(found) = locate(element, model, start, text) else {
                 return Vec::new();
             };
-            let end = start + (end - start);
-            line_rects(element, model, start, end)
+            line_rects(element, model, found, found + (end - start))
                 .into_iter()
                 .filter_map(|rect| rect.intersect(clip))
                 .collect()
@@ -1555,11 +1850,57 @@ pub fn read_target_text() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lossy_string, nearest_occurrence, paragraph_around, shift_selection, CFRange};
+    use super::{
+        login_label, lossy_string, nearest_occurrence, paragraph_around, piece_ranges, shift_selection,
+        whole_paragraphs, CFRange,
+    };
     use core_foundation::{
         base::{kCFAllocatorDefault, TCFType},
         string::{CFString, CFStringCreateWithCharacters},
     };
+
+    #[test]
+    fn maps_text_leaves_to_editor_offsets_in_order() {
+        // A Chromium editor: paragraphs joined by \n, a bold run as its own
+        // leaf, a list bullet that is not part of the text, a repeated word.
+        let text = "Habe 😀 ein live Dashboard.\n• Punkt Punkt";
+        let pieces = ["Habe 😀 ein ", "live Dashboard", ".", "• ", "Punkt", " ", "Punkt", ""].map(String::from);
+        assert_eq!(
+            piece_ranges(text, &pieces),
+            vec![
+                Some((0, 12)),
+                Some((12, 26)),
+                Some((26, 27)),
+                Some((28, 30)),
+                Some((30, 35)),
+                Some((35, 36)),
+                Some((36, 41)),
+                None
+            ]
+        );
+        assert_eq!(piece_ranges("abc", &["x".into(), "b".into()]), vec![None, Some((1, 2))]);
+    }
+
+    #[test]
+    fn recognises_login_labels() {
+        for label in [
+            "Email or phone",
+            "E-Mail-Adresse",
+            "login_field",
+            "Benutzername",
+            "Username",
+            "Passwort",
+            "Enter your PIN",
+            "Bestätigungscode",
+            "one-time-code",
+            "Anmeldename",
+        ] {
+            assert!(login_label(label), "{label}");
+        }
+        for label in ["Message #general", "Betreff", "Subject", "Search", "Kommentar", "Spinning", "Shopping list"] {
+            assert!(!login_label(label), "{label}");
+        }
+    }
 
     #[test]
     fn reads_a_string_cut_through_an_emoji_without_panicking() {
@@ -1615,5 +1956,18 @@ mod tests {
         let window = "a😀b\u{7}Zelle zwei\nnext";
         let cell = paragraph_around(window, 1000, 1007);
         assert_eq!((cell.start, cell.text.as_str()), (1005, "Zelle zwei"));
+    }
+
+    #[test]
+    fn visible_window_keeps_only_whole_paragraphs() {
+        // Cut at both edges: the partial first and last paragraphs go.
+        let window = "ende.\rGanz 😀 drin.\rAuch drin.\ram Anf";
+        let inner = whole_paragraphs(window, 500, 10_000).expect("whole paragraphs");
+        assert_eq!((inner.start, inner.text.as_str()), (506, "Ganz 😀 drin.\rAuch drin."));
+        // At the start and end of the field nothing is cut.
+        let all = whole_paragraphs("Erster.\rZweiter", 0, 15).expect("whole field");
+        assert_eq!((all.start, all.text.as_str()), (0, "Erster.\rZweiter"));
+        // No separator inside a cut window: nothing whole to check.
+        assert!(whole_paragraphs("mitten im Absatz", 100, 10_000).is_none());
     }
 }

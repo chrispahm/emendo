@@ -667,21 +667,24 @@ async function publishOverlay() {
   const colorOf = (id) => categories.find((c) => c.id === id)?.color || "#8ba69f";
   const { underlines, ...overlayView } = view;
   const spans = underlines.map((span) => ({ key: span.key, start: span.start, end: span.end, text: span.text, color: colorOf(span.category) }));
+  const payload = { ...overlayView, categories, fieldBounds: field.bounds };
+  const signature = JSON.stringify(payload);
+  if (!state.overlayVisible || signature !== state.lastPublished) {
+    try {
+      await invoke("show_overlay", { payload });
+      state.overlayVisible = true;
+      state.lastPublished = signature;
+      setDiagnostic("overlay", `Showing ${view.issues.length} issue(s)`);
+    } catch (error) {
+      setDiagnostic("overlay", `Show failed: ${diagnosticError(error)}`);
+    }
+  }
+  // After show_overlay: the underlines are laid out over the field it
+  // stored, which would otherwise still be the previous field (another app).
   const spanSignature = JSON.stringify(spans);
   if (spanSignature !== state.lastUnderlines) {
     state.lastUnderlines = spanSignature;
     invoke("set_underlines", { spans }).catch((error) => console.warn("[emendo] set_underlines failed", error));
-  }
-  const payload = { ...overlayView, categories, fieldBounds: field.bounds };
-  const signature = JSON.stringify(payload);
-  if (state.overlayVisible && signature === state.lastPublished) return;
-  try {
-    await invoke("show_overlay", { payload });
-    state.overlayVisible = true;
-    state.lastPublished = signature;
-    setDiagnostic("overlay", `Showing ${view.issues.length} issue(s)`);
-  } catch (error) {
-    setDiagnostic("overlay", `Show failed: ${diagnosticError(error)}`);
   }
 }
 
@@ -748,6 +751,7 @@ async function initMain() {
     listen("check-document", () => {
       checker.checkWholeDocument().catch((error) => setDiagnostic("check", `Reading document failed: ${diagnosticError(error)}`));
     }),
+    listen("check-partial", ({ payload }) => checker.partial(payload)),
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
     listen("retry-check", () => checker.retry()),

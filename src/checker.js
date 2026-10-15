@@ -3,10 +3,12 @@
 // Texts are split into paragraphs, and long paragraphs into groups of
 // sentences ("segments"). Results are cached per segment, so an edit only
 // re-checks the segment that changed. The segment at the caret goes first, but
-// only once the sentence being typed is finished (or typing paused). Small
-// fields are checked completely; long documents only at the caret until the
-// user asks for the whole document. All offsets are UTF-16 (JavaScript string
-// indices = Accessibility API units).
+// only once the sentence being typed is finished (or typing paused), then the
+// text on screen. Small fields are checked completely; long documents at the
+// caret and where the user scrolls to, until the user asks for the whole
+// document. LanguageTool, being cheap, checks whole documents whenever their
+// text is known. All offsets are UTF-16 (JavaScript string indices =
+// Accessibility API units).
 import { invoke } from "./bridge.js";
 
 /** Fields up to this length are checked completely without being asked. */
@@ -20,12 +22,19 @@ const CHUNK_CHARS = 1_500;
 const CHUNK_SEGMENTS = 8;
 /** …and joined with a blank line, so the model sees them as separate. */
 const JOINER = "\n\n";
-const MAX_PARALLEL = 2;
+/** The server batches parallel requests: 4 gave 99 tokens/s, 2 gave 70, 1 gave 39. */
+const MAX_PARALLEL = 4;
 const CACHE_LIMIT = 5_000;
 /** Fields whose state (e.g. a whole-document check) survives switching apps. */
 const REMEMBERED_FIELDS = 8;
-/** Long documents: only underline suggestions this close to the caret. */
+/** Long documents: only underline suggestions this close to the caret… */
 const UNDERLINE_WINDOW = 6_000;
+/**
+ * …or, when the app reports what is on screen, this close to it: text just
+ * outside the screen is checked and underlined too, so scrolling a little
+ * finds it ready.
+ */
+const VISIBLE_MARGIN = 1_500;
 /** While checks fail (e.g. the server is down), retry this often. */
 const RETRY_MS = 15_000;
 /** An unfinished sentence at the caret is checked after this much idle time. */
@@ -141,6 +150,8 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   const ignoreKey = (text, issue) => `${keyOf(text)}:${issue.start}:${issue.end}:${issue.replacement}`;
   // Running requests: id -> { docKey, texts }, cancelled when their text is gone.
   const requests = new Map();
+  // Suggestions of running requests, by segment text, shown until the answer is complete.
+  const partials = new Map();
   let nextRequestId = 1;
   const docs = new Map(); // field key -> state, most recently used last
   let doc = null;
@@ -196,11 +207,37 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     timer = null;
   }
 
-  /** Segments that should be checked now, in priority order. */
+  /** Whether a span overlaps the text on screen (widened by `margin`). */
+  function onScreen(start, end, margin = VISIBLE_MARGIN) {
+    const visible = doc.visible;
+    return visible != null && start < visible.end + margin && end > visible.start - margin;
+  }
+
+  const segmentOnScreen = (segment) => onScreen(segment.start, segment.start + segment.text.length);
+
+  /** Segments the model should check now: all of small fields, else the caret's and those on screen. */
   function scope() {
     if (!doc) return [];
     const checkAll = doc.wholeDocument || (doc.full && doc.length <= AUTO_CHECK_LIMIT);
-    return checkAll ? doc.segments : doc.segments.filter((s) => containsCaret(s, doc.caret));
+    return checkAll ? doc.segments : doc.segments.filter((s) => containsCaret(s, doc.caret) || segmentOnScreen(s));
+  }
+
+  /** LanguageTool is cheap: it checks every segment whose text is known. */
+  function ltScope() {
+    return doc.full || doc.wholeDocument ? doc.segments : scope();
+  }
+
+  /** Indices into `segments` in check order: the caret's, those on screen, those near it, then onwards from the caret. */
+  function checkOrder(segments) {
+    const caretIndex = Math.max(0, segments.findIndex((s) => containsCaret(s, doc.caret)));
+    const rank = (segment) => {
+      if (containsCaret(segment, doc.caret)) return 0;
+      if (onScreen(segment.start, segment.start + segment.text.length, 0)) return 1;
+      return segmentOnScreen(segment) ? 2 : 3;
+    };
+    return [...segments.keys()]
+      .map((i) => (caretIndex + i) % segments.length)
+      .sort((a, b) => rank(segments[a]) - rank(segments[b]));
   }
 
   /**
@@ -215,22 +252,27 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     return Date.now() - (doc.editedAt ?? 0) >= CARET_IDLE_MS;
   }
 
+  /**
+   * The model is told what LanguageTool found (so it does not spend time
+   * repeating it): wait for LanguageTool, unless it is off or failing.
+   */
+  const ltSettled = (text) => !ltFingerprint || Date.now() < ltPausedUntil || ltCache.has(ltKey(text));
+
   function wanted(segment) {
     return (
       isCheckable(segment.text) &&
       !cache.has(keyOf(segment.text)) &&
       !pending.has(segment.text) &&
       !failed.has(segment.text) &&
-      caretSegmentReady(segment)
+      caretSegmentReady(segment) &&
+      ltSettled(segment.text)
     );
   }
 
-  /** Next batch: the first wanted segment (caret first, then onwards) plus its wanted neighbours. */
+  /** Next batch: the first wanted segment (see checkOrder) plus its wanted neighbours. */
   function nextGroup() {
     const segments = scope();
-    const caretIndex = Math.max(0, segments.findIndex((s) => containsCaret(s, doc.caret)));
-    const order = [...segments.keys()].map((i) => (caretIndex + i) % segments.length);
-    for (const first of order) {
+    for (const first of checkOrder(segments)) {
       if (!wanted(segments[first])) continue;
       const group = [segments[first]];
       if (solo.has(segments[first].text)) return group;
@@ -247,9 +289,16 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     return null;
   }
 
+  /** LanguageTool's findings in `texts`, which the model need not report again. */
+  function knownIssues(texts) {
+    return texts.flatMap((text) =>
+      (ltCached(text) || []).map((issue) => ({ original: text.slice(issue.start, issue.end), replacement: issue.replacement ?? "" })),
+    );
+  }
+
   async function checkGroup(group, requestId) {
     const texts = [...new Set(group.map((s) => s.text))];
-    const result = await invoke("check_text", { text: texts.join(JOINER), requestId });
+    const result = await invoke("check_text", { text: texts.join(JOINER), requestId, known: knownIssues(texts) });
     const perText = splitIssues(texts, result.issues);
     texts.forEach((text, i) => remember(text, perText[i]));
   }
@@ -263,13 +312,11 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     );
   }
 
-  /** Next segment text for LanguageTool, caret first. */
+  /** Next segment text for LanguageTool (see checkOrder). */
   function nextLtText() {
-    const segments = scope();
-    const caretIndex = Math.max(0, segments.findIndex((s) => containsCaret(s, doc.caret)));
-    for (let i = 0; i < segments.length; i++) {
-      const segment = segments[(caretIndex + i) % segments.length];
-      if (ltWanted(segment)) return segment.text;
+    const segments = ltScope();
+    for (const index of checkOrder(segments)) {
+      if (ltWanted(segments[index])) return segments[index].text;
     }
     return null;
   }
@@ -299,7 +346,10 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
           ltInflight--;
           ltPending.delete(text);
           onChange();
-          pumpLt();
+          // The model may have been waiting for this result (see ltSettled);
+          // a pending debounce timer pumps by itself.
+          if (timer === null) pump();
+          else pumpLt();
         });
     }
   }
@@ -312,7 +362,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       const group = nextGroup();
       if (!group) break;
       const requestId = nextRequestId++;
-      requests.set(requestId, { docKey: doc.key, texts: group.map((s) => s.text) });
+      requests.set(requestId, { docKey: doc.key, texts: [...new Set(group.map((s) => s.text))] });
       inflight++;
       group.forEach((s) => pending.add(s.text));
       checkGroup(group, requestId)
@@ -335,7 +385,10 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
         .finally(() => {
           requests.delete(requestId);
           inflight--;
-          group.forEach((s) => pending.delete(s.text));
+          group.forEach((s) => {
+            pending.delete(s.text);
+            partials.delete(s.text);
+          });
           onChange();
           pump();
         });
@@ -360,7 +413,10 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     for (const [id, request] of requests) {
       if (request.docKey !== doc.key || request.texts.some((text) => present.has(text))) continue;
       requests.delete(id);
-      request.texts.forEach((text) => pending.delete(text));
+      request.texts.forEach((text) => {
+        pending.delete(text);
+        partials.delete(text);
+      });
       invoke("cancel_check", { requestId: id }).catch(() => {});
     }
   }
@@ -372,6 +428,14 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       .filter((s) => s.start < paragraph.start || s.start > oldEnd)
       .map((s) => (s.start > oldEnd ? { ...s, start: s.start + delta } : s));
     doc.segments.push(...splitLong(paragraph));
+    doc.segments.sort((a, b) => a.start - b.start);
+  }
+
+  /** Large fields: replace what we know about the paragraphs on screen (offsets are current). */
+  function mergeWindow(window) {
+    const end = window.start + window.text.length;
+    doc.segments = doc.segments.filter((s) => s.start + s.text.length <= window.start || s.start >= end);
+    doc.segments.push(...splitSegments(window.text, window.start));
     doc.segments.sort((a, b) => a.start - b.start);
   }
 
@@ -422,9 +486,13 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       doc.caret = snapshot.caret ?? doc.caret;
       doc.full = snapshot.text != null;
       doc.text = snapshot.text ?? null;
+      doc.visible = snapshot.visible ?? null;
       if (delta !== 0 || (doc.full && previousText !== doc.text)) doc.editedAt = Date.now();
       if (doc.full) doc.segments = splitSegments(snapshot.text);
-      else if (snapshot.paragraph) mergeParagraph(snapshot.paragraph, delta);
+      else {
+        if (snapshot.paragraph) mergeParagraph(snapshot.paragraph, delta);
+        if (snapshot.visibleText) mergeWindow(snapshot.visibleText);
+      }
       cancelObsolete();
       failed.clear();
       // Check after the user paused typing; cached results show right away.
@@ -459,6 +527,17 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       onChange();
     },
 
+    /** Suggestions a running check has streamed so far (`check-partial`). */
+    partial({ requestId, issues }) {
+      const request = requests.get(requestId);
+      if (!request) return;
+      const perText = splitIssues(request.texts, issues);
+      request.texts.forEach((text, i) => {
+        if (!cache.has(keyOf(text))) partials.set(text, perText[i]);
+      });
+      onChange();
+    },
+
     /** The user dismissed a suggestion. */
     ignore({ segmentText, start, end, replacement }) {
       ignored.add(ignoreKey(segmentText, { start, end, replacement }));
@@ -484,7 +563,9 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
         // LanguageTool's findings win over the model's for the same span and
         // category: they arrive first and stay put when the model answers.
         const lt = ltCached(segment.text) || [];
-        const model = (cached(segment.text) || []).filter((issue) => !lt.some((other) => other.category === issue.category && overlaps(issue, other)));
+        const duplicate = (issue, other) => overlaps(issue, other) && (other.category === issue.category || other.replacement === issue.replacement);
+        const answer = cached(segment.text) || partials.get(segment.text) || [];
+        const model = answer.filter((issue) => !lt.some((other) => duplicate(issue, other)));
         for (const issue of [...lt, ...model]) {
           if (ignored.has(ignoreKey(segment.text, issue))) continue;
           issues.push({
@@ -503,10 +584,16 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       // Segments we should have checked but could not: the field is not
       // "clean", it is unchecked.
       const failedCount = checkable.filter((s) => failed.has(s.text) && !cached(s.text)).length;
-      const nearCaret = (issue) => doc.full || doc.caret == null || Math.abs(issue.segmentStart + issue.start - doc.caret) < UNDERLINE_WINDOW;
+      // Each underline costs the app a bounds query per refresh: only those on
+      // screen when the app says what that is, else those near the caret.
+      const underlined = (issue) => {
+        const start = issue.segmentStart + issue.start;
+        if (doc.visible) return onScreen(start, issue.segmentStart + issue.end);
+        return doc.full || doc.caret == null || Math.abs(start - doc.caret) < UNDERLINE_WINDOW;
+      };
       return {
         issues,
-        underlines: issues.filter(nearCaret).map((issue) => ({
+        underlines: issues.filter(underlined).map((issue) => ({
           key: issue.key,
           start: issue.segmentStart + issue.start,
           end: issue.segmentStart + issue.end,
