@@ -1,11 +1,9 @@
 // Thin wrapper around the Tauri API. Outside Tauri (a plain browser tab on the
 // Vite dev server) it switches to a mock so the UI can be iterated on visually:
 //
-//   http://127.0.0.1:1420/?window=overlay            badge with sample issues
+//   http://127.0.0.1:1420/?window=overlay            card of the first underlined word
+//   http://127.0.0.1:1420/?window=overlay&anchor=2    card of the third one
 //   http://127.0.0.1:1420/?window=overlay&dir=up      card opening upwards
-//   http://127.0.0.1:1420/?window=overlay&issues=0    "looks good" state
-//   …&long  "check whole document" button, …&progress  document progress,
-//   …&checking  spinner, …&error=Text  error line, …&anchor=2  card at a word
 //   http://127.0.0.1:1420/?window=main                settings window
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, emitTo as tauriEmitTo, listen as tauriListen } from "@tauri-apps/api/event";
@@ -32,17 +30,15 @@ const SAMPLE_ISSUES = [
 ];
 
 function mockOverlayPayload() {
-  const count = Number(params.get("issues") ?? SAMPLE_ISSUES.length);
-  const issues = SAMPLE_ISSUES.slice(0, count).map((issue) => ({ ...issue, key: `0:${issue.start}:${issue.end}`, segmentStart: 0, segmentText: SAMPLE_TEXT }));
-  const longDocument = params.has("long");
+  const issues = SAMPLE_ISSUES.map((issue) => ({ ...issue, key: `0:${issue.start}:${issue.end}`, segmentStart: 0, segmentText: SAMPLE_TEXT }));
   return {
     issues,
     categories: MOCK_CATEGORIES,
-    checking: params.has("checking"),
-    progress: params.has("progress") ? { done: 12, total: 268 } : null,
-    canCheckDocument: longDocument,
-    error: params.get("error"),
-    failedCount: params.get("error") ? 1 : 0,
+    checking: false,
+    progress: null,
+    canCheckDocument: false,
+    error: null,
+    failedCount: 0,
     hasText: true,
     fieldBounds: { x: 0, y: 0, width: 0, height: 0 },
   };
@@ -64,31 +60,29 @@ const mockCommands = {
     return items.map((item) => `Mock explanation for “${item.original}”.`);
   },
   set_underlines: () => null,
-  set_tray_status: () => null,
+  set_document_state: () => null,
   apply_fix: () => null,
   show_overlay: () => null,
   hide_overlay: () => null,
   refresh_field: () => null,
   open_accessibility_settings: () => null,
-  set_overlay_expanded: ({ expanded, cardHeight }) => {
-    // Same geometry as overlay_frame() in lib.rs, for the fixed mock field.
+  set_overlay_expanded: ({ expanded, cardHeight, anchor }) => {
+    // Same geometry as anchored_frame() in lib.rs (gap 6), for the mock word.
     const style = getComputedStyle(document.documentElement);
     const css = (name) => parseFloat(style.getPropertyValue(name));
-    const [pad, badge, inset, cardWidth] = [css("--pad"), css("--badge"), css("--card-inset"), css("--card-width")];
-    const field = document.querySelector(".mock-field").getBoundingClientRect();
-    const badgeX = field.right - 6 - badge;
-    const badgeY = field.bottom - 6 - badge;
+    const [pad, cardWidth] = [css("--pad"), css("--card-width")];
     const direction = params.get("dir") || "down";
     const height = Math.min(cardHeight, css("--card-max-height"));
-    const frame = expanded
-      ? {
-          left: badgeX + badge + inset + pad - (cardWidth + 2 * pad),
-          top: direction === "down" ? badgeY - inset - pad : badgeY + badge + inset + pad - (height + 2 * pad),
-          width: cardWidth + 2 * pad,
-          height: height + 2 * pad,
-        }
-      : { left: badgeX - pad, top: badgeY - pad, width: badge + 2 * pad, height: badge + 2 * pad };
-    Object.assign(document.querySelector("#mock-window").style, Object.fromEntries(Object.entries(frame).map(([k, v]) => [k, `${v}px`])));
+    const mockWindow = document.querySelector("#mock-window");
+    mockWindow.hidden = !(expanded && anchor);
+    if (mockWindow.hidden) return "down";
+    const frame = {
+      left: anchor.x - pad,
+      top: direction === "down" ? anchor.y + anchor.height + 6 - pad : anchor.y - 6 - height - pad,
+      width: cardWidth + 2 * pad,
+      height: height + 2 * pad,
+    };
+    Object.assign(mockWindow.style, Object.fromEntries(Object.entries(frame).map(([k, v]) => [k, `${v}px`])));
     return direction;
   },
 };
@@ -132,9 +126,10 @@ export function mountOverlayMock() {
   desktop.querySelector("#mock-window").append(app);
   mockCommands.set_overlay_expanded({ expanded: false, cardHeight: 0 });
   mockListeners.get("overlay-state")?.({ payload: mockOverlayPayload() });
-  // ?anchor=<n>: open the card of the n-th suggestion as if its underline was hovered.
-  if (params.has("anchor")) {
-    const issue = SAMPLE_ISSUES[Number(params.get("anchor") || 0)];
-    mockListeners.get("underline-hover")?.({ payload: { key: `0:${issue.start}:${issue.end}`, rect: { x: 0, y: 0, width: 50, height: 16 } } });
-  }
+  // Open the card of the n-th suggestion (?anchor=<n>, default the first) as
+  // if the cursor rested on its underline.
+  const issue = SAMPLE_ISSUES[Number(params.get("anchor") || 0)];
+  const field = desktop.querySelector(".mock-field").getBoundingClientRect();
+  const y = params.get("dir") === "up" ? field.bottom - 30 : field.top + 14;
+  mockListeners.get("underline-hover")?.({ payload: { key: `0:${issue.start}:${issue.end}`, rect: { x: field.left + 40, y, width: 50, height: 18 } } });
 }

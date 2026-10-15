@@ -15,8 +15,7 @@ const state = {
   lastPublished: "",
   lastUnderlines: "",
   paused: false,
-  serverError: null,
-  trayStatus: "",
+  documentState: "",
   diagnostics: {
     field: "Waiting for a focused text field",
     check: "Not started",
@@ -32,11 +31,6 @@ function escapeHtml(value) {
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;")
     .replaceAll("'", "&#039;");
-}
-
-function issueSummary(issues) {
-  if (!issues.length) return "No issues found";
-  return `${issues.length} issue${issues.length === 1 ? "" : "s"} found`;
 }
 
 function diagnosticError(error) {
@@ -144,7 +138,7 @@ function renderSettings() {
         </dl>
         <div class="diagnostics-actions">
           <button id="test-overlay-button" class="button secondary" type="button">Test floating card</button>
-          <span>Shows the badge for a fake field near the top-left of the screen.</span>
+          <span>Opens a suggestion card at a fake word near the top-left of the screen.</span>
         </div>
       </section>
     </main>
@@ -193,6 +187,7 @@ async function testOverlay() {
     await invoke("show_overlay", {
       payload: {
         issues: [{
+          key: "test",
           start: 0,
           end: 4,
           segmentStart: 0,
@@ -204,6 +199,8 @@ async function testOverlay() {
         fieldBounds: { x: 120, y: 120, width: 360, height: 80 },
       },
     });
+    // As if the cursor rested on the (fake) underlined word.
+    await emitTo("overlay", "underline-hover", { key: "test", rect: { x: 130, y: 130, width: 40, height: 18 } });
     state.overlayVisible = true;
     setDiagnostic("overlay", "Fixed test request succeeded");
   } catch (error) {
@@ -317,8 +314,8 @@ async function saveSettings(event) {
 
 const overlay = {
   expanded: false,
-  // After a suggestion was applied the card may shrink away from under the
-  // cursor; keep it open so further suggestions can be accepted.
+  // After a suggestion was applied or ignored, keep the card open a little
+  // longer, so it does not vanish the moment the cursor leaves it.
   holdOpen: false,
   renderedSignature: "",
   listed: [],
@@ -327,36 +324,28 @@ const overlay = {
   cardHeight: 0,
   busy: false,
   collapseTimer: null,
-  expandTimer: null,
   // The underlined word whose card is open ({ key, rect }), if any.
   anchor: null,
   // Explanations fetched on demand: issue identity -> text ("" = none,
   // null = loading). Checks no longer include them; that made them ~3x faster.
   explanations: new Map(),
-  anchorTimer: null,
 };
 
+/**
+ * The suggestion card of one underlined word. There is no badge in the field:
+ * the card opens when the cursor rests on an underline, and its window exists
+ * only while it is open.
+ */
 function renderOverlay() {
   document.documentElement.classList.add("overlay-window");
   app.className = "overlay-root";
   app.dataset.mode = "collapsed";
   app.dataset.direction = "down";
-  app.innerHTML = `
-    <button id="overlay-badge" class="overlay-badge" type="button" aria-label="Show writing suggestions"></button>
-    <section id="overlay-card" class="overlay-card" aria-live="polite"></section>
-  `;
-  const badge = document.querySelector("#overlay-badge");
-  badge.addEventListener("click", () => void setOverlayExpanded(true));
+  app.innerHTML = `<section id="overlay-card" class="overlay-card" aria-live="polite"></section>`;
   document.querySelector("#overlay-card").addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button || button.disabled) return;
-    if (button.id === "retry-check") {
-      overlay.holdOpen = true;
-      void emitTo("main", "retry-check");
-    } else if (button.id === "check-document") {
-      overlay.holdOpen = true;
-      void emitTo("main", "check-document");
-    } else if (button.classList.contains("replacement")) {
+    if (button.classList.contains("replacement")) {
       void applyIssue(overlay.listed[Number(button.dataset.index)], button);
     } else if (button.classList.contains("ignore")) {
       ignoreIssue(overlay.listed[Number(button.dataset.index)]);
@@ -367,7 +356,7 @@ function renderOverlay() {
   // In Tauri, hover comes from the native cursor tracker ("overlay-pointer"),
   // because WebKit gets no mouse-moved events while the app is inactive. DOM
   // events still drive the browser mock.
-  badge.addEventListener("pointerenter", () => setOverlayPointer(true, "dom"));
+  app.addEventListener("pointerenter", () => setOverlayPointer(true, "dom"));
   app.addEventListener("pointerleave", () => setOverlayPointer(false, "dom"));
   renderOverlayState();
 }
@@ -375,11 +364,9 @@ function renderOverlay() {
 function setOverlayPointer(inside, source) {
   if (import.meta.env.DEV) console.info("[emendo] pointer", inside ? "inside" : "outside", source, { holdOpen: overlay.holdOpen });
   overlay.pointerInside = inside;
-  clearTimeout(overlay.expandTimer);
   clearTimeout(overlay.collapseTimer);
   if (inside) {
     overlay.holdOpen = false;
-    overlay.expandTimer = setTimeout(() => void setOverlayExpanded(true), 90);
   } else {
     overlay.collapseTimer = setTimeout(() => void setOverlayExpanded(false), overlay.holdOpen ? 4000 : 350);
   }
@@ -439,21 +426,19 @@ async function setOverlayExpanded(expanded) {
     app.dataset.mode = overlay.expanded ? "expanded" : "collapsed";
     overlay.busy = false;
     if (!overlay.expanded && overlay.anchor) {
-      // Back to the badge: the next expansion shows the full list again.
       overlay.anchor = null;
       renderOverlayState();
     }
   }
 }
 
-/** The cursor rests on an underlined word: open the card for that suggestion. */
+/**
+ * The cursor rests on an underlined word (the native tracker waits until it
+ * does): open the card for that suggestion.
+ */
 function onUnderlineHover(hover) {
-  clearTimeout(overlay.anchorTimer);
   if (!hover || overlay.anchor?.key === hover.key) return;
-  if (overlay.expanded && !overlay.anchor) return; // the full list is open
-  overlay.anchorTimer = setTimeout(() => {
-    openAnchoredCard(hover).catch((error) => console.error("[emendo] anchored card failed", String(error)));
-  }, 250);
+  openAnchoredCard(hover).catch((error) => console.error("[emendo] anchored card failed", String(error)));
 }
 
 async function openAnchoredCard(hover) {
@@ -521,90 +506,44 @@ function addToDictionary(issue) {
   invoke("add_to_dictionary", { word }).catch((error) => console.warn("[emendo] adding to the dictionary failed", error));
 }
 
-/** Rendering hundreds of suggestions makes the card sluggish; show the first ones. */
-const MAX_LISTED = 40;
-
-/** A user-facing description of a failed check. */
-function describeError(error) {
-  if (/request failed|error sending request|could not list the server|connection/i.test(error)) {
-    return { title: "Language server not reachable", detail: "Emendo could not connect to the language model. Check that the server is running and that the base URL in the settings is correct." };
-  }
-  if (/token budget/i.test(error)) return { title: "Check incomplete", detail: error };
-  return { title: "Check failed", detail: error };
-}
-
-function overlayTitle(data, issues) {
-  if (data.progress && data.progress.done < data.progress.total) return `Checking document… ${data.progress.done}/${data.progress.total}`;
-  if (data.error && !issues.length) return describeError(data.error).title;
-  if (issues.length) return issueSummary(issues).replace("issue", "suggestion").replace(" found", "");
-  if (data.checking) return "Checking…";
-  return "Looks good";
-}
-
 function renderOverlayState() {
-  const badge = document.querySelector("#overlay-badge");
   const card = document.querySelector("#overlay-card");
   const data = state.overlay;
-  if (!badge || !card || !data) return;
+  if (!card || !data) return;
   // Rebuilding the card between mouse-down and mouse-up swallows the click,
   // so only touch the DOM when something visible changed.
-  let anchored = overlay.anchor && issuesOf(data).find((issue) => issue.key === overlay.anchor.key);
+  const anchored = overlay.anchor && issuesOf(data).find((issue) => issue.key === overlay.anchor.key);
   if (overlay.anchor && !anchored) {
     // The suggestion was applied, ignored or re-checked away.
     overlay.anchor = null;
     if (overlay.expanded) void setOverlayExpanded(false);
   }
-  app.dataset.anchored = String(Boolean(anchored));
-  const { fieldBounds, ...visible } = data;
-  const explanations = issuesOf(data).slice(0, MAX_LISTED).map((issue) => overlay.explanations.get(explanationKey(issue)));
-  const signature = JSON.stringify({ visible, anchor: anchored?.key, explanations });
+  const listed = anchored ? [anchored] : [];
+  const explanations = listed.map((issue) => overlay.explanations.get(explanationKey(issue)));
+  const signature = JSON.stringify({ listed, categories: data.categories, explanations });
   if (signature === overlay.renderedSignature) return;
   overlay.renderedSignature = signature;
-  const issues = data.issues || [];
-  const failed = Boolean(data.error);
-  app.dataset.tone = issues.length ? "issues" : failed ? "error" : "clean";
-  app.dataset.checking = String(Boolean(data.checking));
-  const badgeContent = issues.length ? String(issues.length) : failed ? "!" : "✓";
-  badge.textContent = badgeContent;
-  const listed = anchored ? [anchored] : issues.slice(0, MAX_LISTED);
   card.innerHTML = `
-    <header class="card-header">
-      <span class="card-title">${escapeHtml(overlayTitle(data, issues))}</span>
-      <span class="overlay-badge static" aria-hidden="true">${escapeHtml(badgeContent)}</span>
-    </header>
-    ${issues.length ? `
-      <ol class="suggestions">
-        ${listed.map((issue, index) => {
-          const original = issue.segmentText.slice(issue.start, issue.end);
-          return `
-            <li class="suggestion">
-              ${categoryLabel(issue.category, data.categories, issue.source)}
-              ${issue.replacement != null ? `
-                <button class="replacement" data-index="${index}" type="button" title="Apply suggestion">
-                  ${original.trim() ? `<del>${escapeHtml(original)}</del>` : ""}
-                  <ins>${escapeHtml(issue.replacement) || "<em>remove</em>"}</ins>
-                </button>` : ""}
-              ${(() => {
-                const message = issue.message || overlay.explanations.get(explanationKey(issue));
-                if (message === null) return `<p class="explaining" aria-label="Loading explanation"></p>`;
-                return message ? `<p>${escapeHtml(message)}</p>` : "";
-              })()}
-              <div class="suggestion-actions">
-                <button class="ignore" data-index="${index}" type="button">Ignore</button>
-                ${issue.spelling ? `<button class="add-word" data-index="${index}" type="button">Add to dictionary</button>` : ""}
-              </div>
-            </li>`;
-        }).join("")}
-        ${issues.length > listed.length ? `<li class="card-more">+ ${issues.length - listed.length} more further on in the document</li>` : ""}
-      </ol>` : failed ? "" : `<p class="card-empty">${data.checking ? "Checking the text…" : "No issues found."}</p>`}
-    ${failed ? `
-      <div class="card-error">
-        ${issues.length ? `<strong>${escapeHtml(describeError(data.error).title)}</strong>` : ""}
-        <p>${escapeHtml(describeError(data.error).detail)}</p>
-        <button id="retry-check" class="card-action" type="button">${data.checking ? "Retrying…" : "Retry now"}</button>
-      </div>` : ""}
-    ${data.canCheckDocument ? `<footer class="card-footer"><button id="check-document" class="card-action" type="button">Check whole document</button></footer>` : ""}
-  `;
+    <ol class="suggestions">
+      ${listed.map((issue, index) => {
+        const original = issue.segmentText.slice(issue.start, issue.end);
+        const message = issue.message || overlay.explanations.get(explanationKey(issue));
+        return `
+          <li class="suggestion">
+            ${categoryLabel(issue.category, data.categories, issue.source)}
+            ${issue.replacement != null ? `
+              <button class="replacement" data-index="${index}" type="button" title="Apply suggestion">
+                ${original.trim() ? `<del>${escapeHtml(original)}</del>` : ""}
+                <ins>${escapeHtml(issue.replacement) || "<em>remove</em>"}</ins>
+              </button>` : ""}
+            ${message === null ? `<p class="explaining" aria-label="Loading explanation"></p>` : message ? `<p>${escapeHtml(message)}</p>` : ""}
+            <div class="suggestion-actions">
+              <button class="ignore" data-index="${index}" type="button">Ignore</button>
+              ${issue.spelling ? `<button class="add-word" data-index="${index}" type="button">Add to dictionary</button>` : ""}
+            </div>
+          </li>`;
+      }).join("")}
+    </ol>`;
   overlay.listed = listed;
   if (overlay.expanded && app.dataset.mode !== "resizing") requestExplanations(listed);
   if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
@@ -676,10 +615,7 @@ function schedulePublish() {
 async function publishOverlay() {
   const field = state.latestField;
   const view = state.paused ? null : checker.view();
-  if (view) {
-    state.serverError = view.error && /request failed|error sending request|could not list the server|connection/i.test(view.error) ? view.error : null;
-    updateTrayStatus();
-  }
+  publishDocumentState(field && view?.hasText ? view : null);
   const stats = checker.stats();
   const lt = stats.languageTool;
   const ltStatus = lt ? ` · LanguageTool ${lt.error ? `failed: ${diagnosticError(lt.error)}` : `${lt.pending} checking · ${lt.verifying} judging words · ${lt.cached} cached`}` : "";
@@ -724,24 +660,25 @@ async function hideOverlay(reason) {
   }
 }
 
-/** The status line of the menu-bar menu. */
-function updateTrayStatus() {
-  const text = state.paused
-    ? "Checking paused"
-    : !state.accessibility
-      ? "Needs Accessibility access"
-      : state.serverError
-        ? "Language server not reachable"
-        : "Checking as you type";
-  if (text === state.trayStatus) return;
-  state.trayStatus = text;
-  invoke("set_tray_status", { text }).catch(() => {});
+/**
+ * Tells the menu bar whether "Check Whole Document" applies and how far it
+ * got; the menu bar works out the rest of its status itself.
+ */
+function publishDocumentState(view) {
+  const document = {
+    canCheckDocument: Boolean(view?.canCheckDocument),
+    progress: view?.progress ? [view.progress.done, view.progress.total] : null,
+  };
+  const signature = JSON.stringify(document);
+  if (signature === state.documentState) return;
+  state.documentState = signature;
+  invoke("set_document_state", { document }).catch(() => {});
 }
 
 async function setPaused(paused) {
   state.paused = paused;
-  updateTrayStatus();
   if (paused) {
+    publishDocumentState(null);
     checker.reset();
     await invoke("set_underlines", { spans: [] }).catch(() => {});
     await hideOverlay("Paused");
@@ -769,6 +706,7 @@ async function initMain() {
     listen("field-cleared", () => {
       state.latestField = null;
       checker.reset();
+      publishDocumentState(null);
       setDiagnostic("field", "No eligible focused field");
       setDiagnostic("event", `Focus cleared at ${timestamp()}`);
       void hideOverlay("Hidden after focus change");
@@ -779,7 +717,6 @@ async function initMain() {
     listen("check-partial", ({ payload }) => checker.partial(payload)),
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
-    listen("retry-check", () => checker.retry()),
     // Excluded apps changed from the menu bar, or a word was added to the
     // dictionary from a suggestion card.
     listen("config-changed", ({ payload }) => {
@@ -792,7 +729,6 @@ async function initMain() {
     listen("accessibility-status", ({ payload }) => {
       state.accessibility = Boolean(payload);
       updatePermissionUI();
-      updateTrayStatus();
     }),
     listen("overlay-ready", () => setDiagnostic("overlay", "Webview ready")),
     listen("overlay-rendered", ({ payload }) => setDiagnostic("overlay", `Rendered ${payload.issueCount || 0} issue(s)`)),
@@ -832,6 +768,7 @@ async function initOverlay() {
     listen("overlay-hidden", () => {
       overlay.expanded = false;
       overlay.holdOpen = false;
+      overlay.anchor = null;
       app.dataset.mode = "collapsed";
     }),
     listen("overlay-direction", ({ payload }) => {

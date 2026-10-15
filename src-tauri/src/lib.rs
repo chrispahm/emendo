@@ -237,6 +237,69 @@ struct AppState {
     schema_unsupported: Mutex<Vec<String>>,
     /// Model found on the server when none is configured: (base URL, model).
     detected_model: Mutex<Option<(String, String)>>,
+    /// What the language model's and LanguageTool's servers last answered.
+    health: Mutex<Health>,
+}
+
+/// What Emendo last heard from a server.
+#[derive(Debug, Clone, PartialEq, Default)]
+enum Reach {
+    #[default]
+    Unknown,
+    Ok,
+    /// No connection: refused, timed out, name not found…
+    Unreachable(String),
+    /// The server answered, with an error.
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct ServerHealth {
+    reach: Reach,
+    /// When the server was last heard from (or tried).
+    checked: std::time::Instant,
+    /// A probe is running.
+    probing: bool,
+}
+
+impl Default for ServerHealth {
+    fn default() -> Self {
+        Self {
+            reach: Reach::Unknown,
+            checked: std::time::Instant::now(),
+            probing: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Server {
+    Model,
+    LanguageTool,
+}
+
+#[derive(Debug, Default)]
+struct Health {
+    model: ServerHealth,
+    languagetool: ServerHealth,
+}
+
+impl Health {
+    fn of(&mut self, server: Server) -> &mut ServerHealth {
+        match server {
+            Server::Model => &mut self.model,
+            Server::LanguageTool => &mut self.languagetool,
+        }
+    }
+}
+
+/// Records the outcome of a request to `server`.
+fn note_reach(state: &AppState, server: Server, reach: Reach) {
+    if let Ok(mut health) = state.health.lock() {
+        let entry = health.of(server);
+        entry.reach = reach;
+        entry.checked = std::time::Instant::now();
+    }
 }
 
 /// What the overlay window is anchored to and how it is currently shown.
@@ -248,8 +311,7 @@ struct OverlayLayout {
     card_height: f64,
     /// Current native window frame, used for hover hit-testing.
     window: Rect,
-    /// When set, the card belongs to one underlined word and opens next to
-    /// it instead of growing out of the badge.
+    /// The underlined word whose card is open; the card opens next to it.
     anchor: Option<Rect>,
 }
 
@@ -293,15 +355,9 @@ struct Underlines {
 const UNDERLINE_MARGIN: f64 = 4.0;
 
 // Overlay geometry in logical points. Keep in sync with the CSS variables in
-// src/styles.css (--badge, --pad, --card-width, --card-inset).
-const BADGE_SIZE: f64 = 26.0;
+// src/styles.css (--pad, --card-width, --card-max-height).
 /// Transparent margin around the visible content so its shadow is not clipped.
 const WINDOW_PAD: f64 = 10.0;
-/// Distance between the badge and the field's bottom-right corner.
-const BADGE_INSET: f64 = 6.0;
-/// The expanded card extends this far beyond the badge, so the badge copy in
-/// the card header lands exactly where the collapsed badge was.
-const CARD_INSET: f64 = 6.0;
 const CARD_WIDTH: f64 = 320.0;
 const CARD_MAX_HEIGHT: f64 = 440.0;
 const SCREEN_MARGIN: f64 = 4.0;
@@ -323,65 +379,13 @@ fn clamp(value: f64, min: f64, max: f64) -> f64 {
     value.min(max).max(min)
 }
 
-/// Badge position: bottom-right corner inside the visible field, or vertically
-/// centred at the right edge of single-line fields. Always kept on screen.
-fn badge_rect(field: &Rect, screen: &Rect) -> Rect {
-    let x = field.right() - BADGE_INSET - BADGE_SIZE;
-    let y = if field.height >= BADGE_SIZE + 2.0 * BADGE_INSET {
-        field.bottom() - BADGE_INSET - BADGE_SIZE
-    } else {
-        field.y + (field.height - BADGE_SIZE) / 2.0
-    };
-    Rect {
-        x: clamp(x, screen.x + SCREEN_MARGIN, screen.right() - SCREEN_MARGIN - BADGE_SIZE),
-        y: clamp(y, screen.y + SCREEN_MARGIN, screen.bottom() - SCREEN_MARGIN - BADGE_SIZE),
-        width: BADGE_SIZE,
-        height: BADGE_SIZE,
-    }
-}
-
-/// Window frame for the overlay. Collapsed, the window is just the badge (so it
-/// never blocks clicks on the app underneath). Expanded, the card grows from
-/// the badge: right edges aligned, downward if it fits on screen, else upward.
-fn overlay_frame(layout: &OverlayLayout, screen: &Rect) -> OverlayFrame {
-    let badge = badge_rect(&layout.field, screen);
-    if !layout.expanded {
-        return OverlayFrame {
-            window: Rect {
-                x: badge.x - WINDOW_PAD,
-                y: badge.y - WINDOW_PAD,
-                width: BADGE_SIZE + 2.0 * WINDOW_PAD,
-                height: BADGE_SIZE + 2.0 * WINDOW_PAD,
-            },
-            direction: Direction::Down,
-        };
-    }
-    let card_height = clamp(layout.card_height, BADGE_SIZE + 2.0 * CARD_INSET, CARD_MAX_HEIGHT)
-        .min(screen.height - 2.0 * SCREEN_MARGIN);
-    let width = CARD_WIDTH + 2.0 * WINDOW_PAD;
-    let height = card_height + 2.0 * WINDOW_PAD;
-    if let Some(anchor) = layout.anchor {
-        return anchored_frame(&anchor, card_height, screen);
-    }
-    let card_right = badge.right() + CARD_INSET;
-    let x = clamp(
-        card_right + WINDOW_PAD - width,
-        screen.x + SCREEN_MARGIN - WINDOW_PAD,
-        screen.right() - SCREEN_MARGIN + WINDOW_PAD - width,
-    );
-    let card_top = badge.y - CARD_INSET;
-    let fits_below = card_top + card_height <= screen.bottom() - SCREEN_MARGIN;
-    let (y, direction) = if fits_below {
-        (card_top - WINDOW_PAD, Direction::Down)
-    } else {
-        let card_bottom = badge.bottom() + CARD_INSET;
-        let y = (card_bottom - card_height - WINDOW_PAD).max(screen.y + SCREEN_MARGIN - WINDOW_PAD);
-        (y, Direction::Up)
-    };
-    OverlayFrame {
-        window: Rect { x, y, width, height },
-        direction,
-    }
+/// Window frame for the overlay: only the card of an underlined word is ever
+/// shown, so without an open card there is no window at all (and nothing that
+/// could block clicks on the app underneath).
+fn overlay_frame(layout: &OverlayLayout, screen: &Rect) -> Option<OverlayFrame> {
+    let anchor = layout.anchor.filter(|_| layout.expanded)?;
+    let card_height = clamp(layout.card_height, 0.0, CARD_MAX_HEIGHT).min(screen.height - 2.0 * SCREEN_MARGIN);
+    Some(anchored_frame(&anchor, card_height, screen))
 }
 
 /// Gap between an underlined word and its card.
@@ -414,11 +418,21 @@ fn anchored_frame(anchor: &Rect, card_height: f64, screen: &Rect) -> OverlayFram
     }
 }
 
-fn apply_overlay_layout(app: &AppHandle, layout: &mut OverlayLayout) -> Result<OverlayFrame, String> {
+/// Shows the card where `layout` says, or hides the overlay window when no
+/// card is open.
+fn apply_overlay_layout(app: &AppHandle, layout: &mut OverlayLayout) -> Result<Direction, String> {
     let window = app
         .get_webview_window("overlay")
         .ok_or("Overlay window not found")?;
-    let frame = overlay_frame(layout, &platform::display_bounds(&layout.field));
+    let frame = layout
+        .visible
+        .then(|| overlay_frame(layout, &platform::display_bounds(&layout.field)))
+        .flatten();
+    let Some(frame) = frame else {
+        layout.window = Rect::default();
+        window.hide().map_err(|e| e.to_string())?;
+        return Ok(Direction::Down);
+    };
     layout.window = frame.window;
     window
         .set_size(tauri::Size::Logical(tauri::LogicalSize::new(
@@ -432,10 +446,11 @@ fn apply_overlay_layout(app: &AppHandle, layout: &mut OverlayLayout) -> Result<O
             frame.window.y,
         )))
         .map_err(|e| e.to_string())?;
-    Ok(frame)
+    window.show().map_err(|e| e.to_string())?;
+    Ok(frame.direction)
 }
 
-/// Tells the overlay whether the cursor is over its visible content (badge or
+/// Tells the overlay whether the cursor is over its visible content (the
 /// card). Polled because the inactive overlay webview gets no hover events.
 fn contains(rect: &Rect, x: f64, y: f64, inset: f64) -> bool {
     x >= rect.x + inset && x <= rect.right() - inset && y >= rect.y + inset && y <= rect.bottom() - inset
@@ -447,16 +462,25 @@ struct UnderlineHover {
     rect: Rect,
 }
 
+/// How long the cursor rests on an underline before its card opens.
+const HOVER_DWELL: std::time::Duration = std::time::Duration::from_millis(250);
+
 fn start_hover_tracker(app: AppHandle) {
     std::thread::spawn(move || {
         let mut inside = false;
         let mut hovered: Option<UnderlineHover> = None;
+        let mut hovered_since = std::time::Instant::now();
+        // The hovered word the overlay was told about.
+        let mut reported: Option<UnderlineHover> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(40));
             let state = app.state::<AppState>();
             let (window, anchor) = {
                 let Ok(layout) = state.overlay.lock() else { continue };
-                (layout.visible.then_some(layout.window), layout.anchor)
+                (
+                    (layout.visible && layout.expanded).then_some(layout.window),
+                    layout.anchor,
+                )
             };
             let hits = state
                 .underlines
@@ -495,8 +519,18 @@ fn start_hover_tracker(app: AppHandle) {
             };
             if now_hovered != hovered {
                 hovered = now_hovered;
-                let _ = app.emit_to("overlay", "underline-hover", &hovered);
+                hovered_since = std::time::Instant::now();
                 let _ = app.emit_to("underlines", "underline-highlight", hovered.as_ref().map(|h| &h.key));
+                if hovered.is_none() && reported.take().is_some() {
+                    let _ = app.emit_to("overlay", "underline-hover", None::<UnderlineHover>);
+                }
+            }
+            // The card opens once the cursor rests on the word. Timed here,
+            // not in the overlay: its window is hidden until the card opens,
+            // and WebKit throttles timers in hidden pages.
+            if hovered.is_some() && hovered != reported && hovered_since.elapsed() >= HOVER_DWELL {
+                reported = hovered.clone();
+                let _ = app.emit_to("overlay", "underline-hover", &reported);
             }
         }
     });
@@ -732,8 +766,8 @@ fn follow_field(app: &AppHandle, field: Rect) {
     }
     layout.field = field;
     match apply_overlay_layout(app, &mut layout) {
-        Ok(frame) => {
-            let _ = app.emit_to("overlay", "overlay-direction", frame.direction);
+        Ok(direction) => {
+            let _ = app.emit_to("overlay", "overlay-direction", direction);
         }
         Err(error) => log!("[emendo] overlay-follow-failed error={error}"),
     }
@@ -859,6 +893,10 @@ fn save_config(
     write_config(&app, &config)?;
     *state.config.lock().map_err(|_| "config mutex poisoned")? = config.clone();
     apply_excluded_apps(&config);
+    // Other servers, perhaps: the menu-bar status asks them anew.
+    if let Ok(mut health) = state.health.lock() {
+        *health = Health::default();
+    }
     Ok(config)
 }
 
@@ -1047,10 +1085,39 @@ async fn read_stream(
     Ok((content, finish_reason))
 }
 
+/// Requests that never reached the language model's server.
+fn is_connection_error(error: &str) -> bool {
+    ["Backend request failed", "Could not read backend response", "Could not list the server's models"]
+        .iter()
+        .any(|prefix| error.starts_with(prefix))
+}
+
+/// One chat completion that should answer with JSON matching `schema`
+/// (see `chat_json_once`); the outcome feeds the menu-bar status.
+async fn chat_json(
+    state: &AppState,
+    config: &AppConfig,
+    system: &str,
+    user: &str,
+    schema: serde_json::Value,
+    max_tokens: u32,
+    on_partial: Option<OnPartial<'_>>,
+) -> Result<String, String> {
+    let result = chat_json_once(state, config, system, user, schema, max_tokens, on_partial).await;
+    let reach = match &result {
+        Err(error) if is_connection_error(error) => Reach::Unreachable(error.clone()),
+        // Running out of tokens is about this text, not the server.
+        Err(error) if !error.contains("token budget") => Reach::Failed(error.clone()),
+        _ => Reach::Ok,
+    };
+    note_reach(state, Server::Model, reach);
+    result
+}
+
 /// One chat completion that should answer with JSON matching `schema`.
 /// Servers that reject `response_format` are remembered and asked without it.
 /// With `on_partial` the answer is streamed and reported as it grows.
-async fn chat_json(
+async fn chat_json_once(
     state: &AppState,
     config: &AppConfig,
     system: &str,
@@ -1123,7 +1190,7 @@ async fn chat_json(
             .lock()
             .map_err(|_| "schema mutex poisoned")?
             .push(config.base_url.clone());
-        return Box::pin(chat_json(state, config, system, user, serde_json::Value::Null, max_tokens, on_partial)).await;
+        return Box::pin(chat_json_once(state, config, system, user, serde_json::Value::Null, max_tokens, on_partial)).await;
     }
     if !status.is_success() {
         return Err(format!("Backend returned {status}: {body}"));
@@ -1414,13 +1481,26 @@ async fn check_languagetool(text: String, state: State<'_, AppState>) -> Result<
     if text.trim().is_empty() {
         return Ok(Analysis { issues: Vec::new() });
     }
+    let result = languagetool_request(&state, &config, &text).await;
+    let reach = match &result {
+        Ok(_) => Reach::Ok,
+        Err(error) if error.starts_with("LanguageTool request failed") || error.starts_with("Could not read LanguageTool") => {
+            Reach::Unreachable(error.clone())
+        }
+        Err(error) => Reach::Failed(error.clone()),
+    };
+    note_reach(&state, Server::LanguageTool, reach);
+    result
+}
+
+async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) -> Result<Analysis, String> {
     let started = std::time::Instant::now();
     let response = state
         .client
         .post(languagetool_endpoint(&config.languagetool_url))
         .timeout(std::time::Duration::from_secs(20))
         .form(&[
-            ("text", text.as_str()),
+            ("text", text),
             ("language", "auto"),
             ("preferredVariants", LANGUAGETOOL_VARIANTS),
         ])
@@ -1437,7 +1517,7 @@ async fn check_languagetool(text: String, state: State<'_, AppState>) -> Result<
     }
     let parsed: LanguageToolResponse =
         serde_json::from_str(&body).map_err(|e| format!("Invalid LanguageTool response: {e}"))?;
-    let issues = languagetool_issues(&text, parsed, &config.categories);
+    let issues = languagetool_issues(text, parsed, &config.categories);
     log!(
         "[emendo] languagetool chars={} issues={} ms={}",
         text.chars().count(),
@@ -1804,26 +1884,22 @@ fn show_overlay(
     let window = app
         .get_webview_window("overlay")
         .ok_or("Overlay window not found")?;
-    let frame = {
+    {
         let mut layout = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
         // Keep an open card open when a re-check result arrives; the UI
         // re-measures and resizes it right after rendering.
         layout.expanded = layout.visible && layout.expanded;
         layout.visible = true;
         layout.field = payload.field_bounds;
-        apply_overlay_layout(&app, &mut layout)?
-    };
+        apply_overlay_layout(&app, &mut layout)?;
+    }
     log!(
-        "[emendo] show-overlay issues={} window=({},{} {}x{}) field=({},{} {}x{})",
+        "[emendo] show-overlay issues={} field=({},{} {}x{})",
         payload
             .state
             .get("issues")
             .and_then(|issues| issues.as_array())
             .map_or(0, Vec::len),
-        frame.window.x,
-        frame.window.y,
-        frame.window.width,
-        frame.window.height,
         payload.field_bounds.x,
         payload.field_bounds.y,
         payload.field_bounds.width,
@@ -1832,15 +1908,11 @@ fn show_overlay(
     window
         .emit("overlay-state", payload)
         .map_err(|e| e.to_string())?;
-    window.show().map_err(|e| e.to_string())?;
-    if let Ok(ns_window) = window.ns_window() {
-        log!("[emendo] overlay-panel {}", platform::overlay_panel_state(ns_window));
-    }
     Ok(())
 }
 
-/// Grows the overlay into the suggestion card (or shrinks it back to the
-/// badge). Returns which way the card opened so the UI can mirror its layout.
+/// Opens the card of an underlined word next to it, resizes it, or closes it.
+/// Returns which way the card opened so the UI can mirror its layout.
 #[tauri::command]
 fn set_overlay_expanded(
     app: AppHandle,
@@ -1849,17 +1921,20 @@ fn set_overlay_expanded(
     card_height: f64,
     anchor: Option<Rect>,
 ) -> Result<Direction, String> {
-    let frame = {
-        let mut layout = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
-        if !layout.visible {
-            return Err("Overlay is hidden".into());
+    let mut layout = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
+    if !layout.visible {
+        return Err("Overlay is hidden".into());
+    }
+    layout.expanded = expanded && anchor.is_some();
+    layout.card_height = card_height;
+    layout.anchor = if expanded { anchor } else { None };
+    let direction = apply_overlay_layout(&app, &mut layout)?;
+    if let (true, Some(window)) = (layout.expanded, app.get_webview_window("overlay")) {
+        if let Ok(ns_window) = window.ns_window() {
+            log!("[emendo] overlay-panel {}", platform::overlay_panel_state(ns_window));
         }
-        layout.expanded = expanded;
-        layout.card_height = card_height;
-        layout.anchor = if expanded { anchor } else { None };
-        apply_overlay_layout(&app, &mut layout)?
-    };
-    Ok(frame.direction)
+    }
+    Ok(direction)
 }
 
 /// Re-emits the focused field, so a freshly (re)loaded frontend starts from
@@ -1888,6 +1963,9 @@ fn hide_overlay(app: AppHandle, state: State<'_, AppState>) -> Result<(), String
 /// quitting live here.
 struct Tray {
     status: MenuItem<Wry>,
+    check_document: MenuItem<Wry>,
+    /// What the main window reports about the focused field's document.
+    document: Mutex<DocumentState>,
     pause: MenuItem<Wry>,
     paused: Mutex<bool>,
     /// "Turn Off/On Emendo in <app>" for the app in front.
@@ -2012,6 +2090,7 @@ fn show_settings(app: &AppHandle) {
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "Starting…", false, None::<&str>)?;
+    let check_document = MenuItem::with_id(app, "check_document", "Check Whole Document", false, None::<&str>)?;
     let pause = MenuItem::with_id(app, "pause", "Pause Checking", true, None::<&str>)?;
     let app_toggle = MenuItem::with_id(app, "app_toggle", "Turn Off Emendo in This App", false, None::<&str>)?;
     let app_snooze = MenuItem::with_id(app, "app_snooze", "Turn Off Emendo for 1 Hour", false, None::<&str>)?;
@@ -2021,6 +2100,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         app,
         &[
             &status,
+            &check_document,
             &PredefinedMenuItem::separator(app)?,
             &pause,
             &app_toggle,
@@ -2050,6 +2130,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                     .set_text(if paused { "Resume Checking" } else { "Pause Checking" });
                 let _ = app.emit_to("main", "pause-changed", paused);
             }
+            "check_document" => {
+                let _ = app.emit_to("main", "check-document", ());
+            }
             "app_toggle" => toggle_front_app(app),
             "app_snooze" => snooze_front_app(app),
             "quit" => app.exit(0),
@@ -2058,6 +2141,8 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         .build(app)?;
     app.manage(Tray {
         status,
+        check_document,
+        document: Mutex::new(DocumentState::default()),
         pause,
         paused: Mutex::new(false),
         app_toggle,
@@ -2067,11 +2152,215 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// The status line at the top of the menu-bar menu (set by the main window,
-/// which knows about permissions, pauses and server errors).
+/// The focused field's document, as far as the menu bar cares.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DocumentState {
+    /// A long document of which only a part is checked.
+    can_check_document: bool,
+    /// (done, total) segments of a running whole-document check.
+    progress: Option<(usize, usize)>,
+}
+
+/// Set by the main window, which runs the checks.
 #[tauri::command]
-fn set_tray_status(tray: State<'_, Tray>, text: String) -> Result<(), String> {
-    tray.status.set_text(text).map_err(|e| e.to_string())
+fn set_document_state(tray: State<'_, Tray>, document: DocumentState) -> Result<(), String> {
+    *tray.document.lock().map_err(|_| "tray mutex poisoned")? = document;
+    Ok(())
+}
+
+/// What the menu bar shows: the status line, the tooltip and the dot.
+#[derive(Debug, Clone, PartialEq)]
+struct TrayView {
+    status: String,
+    tooltip: String,
+    dot: Option<platform::StatusDot>,
+    can_check_document: bool,
+}
+
+/// Everything the menu-bar status is made of.
+struct TrayInputs {
+    paused: bool,
+    app: Option<platform::AppStatus>,
+    now: u64,
+    accessibility: bool,
+    model: Reach,
+    /// `None` while LanguageTool is turned off.
+    languagetool: Option<Reach>,
+    document: DocumentState,
+}
+
+/// Green: Emendo checks in the app in front and its servers answer. Red:
+/// something keeps it from working. No dot: it is off in this app (or paused),
+/// or has not heard from the language model yet.
+fn tray_view(inputs: &TrayInputs) -> TrayView {
+    use platform::StatusDot::{Green, Red};
+    let off_in_app = inputs.app.as_ref().and_then(|app| {
+        if app.excluded {
+            Some(format!("Off in {}", app.name))
+        } else {
+            app.snoozed_until
+                .filter(|until| *until > inputs.now)
+                .map(|until| format!("Off in {} until {}", app.name, local_time(until)))
+        }
+    });
+    let (status, detail, dot) = if inputs.paused {
+        ("Checking paused".to_string(), None, None)
+    } else if let Some(off) = off_in_app {
+        (off, None, None)
+    } else if !inputs.accessibility {
+        ("Needs Accessibility access".to_string(), None, Some(Red))
+    } else if let Reach::Unreachable(error) = &inputs.model {
+        ("Language server not reachable".to_string(), Some(error.clone()), Some(Red))
+    } else if let Reach::Failed(error) = &inputs.model {
+        ("Language server error".to_string(), Some(error.clone()), Some(Red))
+    } else if let Some(Reach::Unreachable(error)) = &inputs.languagetool {
+        ("LanguageTool not reachable".to_string(), Some(error.clone()), Some(Red))
+    } else if let Some(Reach::Failed(error)) = &inputs.languagetool {
+        ("LanguageTool error".to_string(), Some(error.clone()), Some(Red))
+    } else if inputs.model == Reach::Unknown {
+        ("Connecting to the language server…".to_string(), None, None)
+    } else if let Some((done, total)) = inputs.document.progress.filter(|(done, total)| done < total) {
+        (format!("Checking document… {done}/{total}"), None, Some(Green))
+    } else {
+        ("Checking as you type".to_string(), None, Some(Green))
+    };
+    let tooltip = match detail {
+        Some(detail) => format!("Emendo: {status}\n{}", detail.chars().take(200).collect::<String>()),
+        None => format!("Emendo: {status}"),
+    };
+    TrayView {
+        can_check_document: dot == Some(Green) && inputs.document.can_check_document && inputs.document.progress.is_none(),
+        status,
+        tooltip,
+        dot,
+    }
+}
+
+fn tray_inputs(app: &AppHandle) -> TrayInputs {
+    let tray = app.state::<Tray>();
+    let state = app.state::<AppState>();
+    let languagetool_enabled = state
+        .config
+        .lock()
+        .is_ok_and(|config| config.languagetool_enabled && !config.languagetool_url.trim().is_empty());
+    let (model, languagetool) = state
+        .health
+        .lock()
+        .map(|health| (health.model.reach.clone(), health.languagetool.reach.clone()))
+        .unwrap_or_default();
+    TrayInputs {
+        paused: tray.paused.lock().is_ok_and(|paused| *paused),
+        app: tray.app.lock().ok().and_then(|app| app.clone()),
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()),
+        accessibility: platform::accessibility_status(),
+        model,
+        languagetool: languagetool_enabled.then_some(languagetool),
+        document: tray.document.lock().map(|document| document.clone()).unwrap_or_default(),
+    }
+}
+
+/// While a server is not reachable, ask it this often whether it is back.
+const PROBE_RETRY: std::time::Duration = std::time::Duration::from_secs(15);
+/// While it answers but nothing was checked for this long, ask whether it
+/// still does, so the dot also turns red when the server goes down idle.
+const PROBE_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Asks a server whether it answers, without generating anything: the
+/// model list of the language model's server, LanguageTool's language list.
+async fn probe(client: &Client, url: String, api_key: String) -> Reach {
+    let mut request = client.get(url).timeout(std::time::Duration::from_secs(5));
+    if !api_key.trim().is_empty() {
+        request = request.bearer_auth(api_key.trim());
+    }
+    match request.send().await {
+        Err(error) => Reach::Unreachable(format!("Server not reachable: {error}")),
+        // A server without the list still answered.
+        Ok(response) if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND => Reach::Ok,
+        Ok(response) => Reach::Failed(format!("Server returned {}", response.status())),
+    }
+}
+
+/// Starts a probe of `server` when it is due.
+fn probe_if_due(app: &AppHandle, server: Server) {
+    let state = app.state::<AppState>();
+    let config = match state.config.lock() {
+        Ok(config) => config.clone(),
+        Err(_) => return,
+    };
+    let (url, api_key) = match server {
+        Server::Model => (models_endpoint(&config.base_url), config.api_key.clone()),
+        Server::LanguageTool if config.languagetool_enabled && !config.languagetool_url.trim().is_empty() => {
+            let check = languagetool_endpoint(&config.languagetool_url);
+            (format!("{}/languages", check.trim_end_matches("/check")), String::new())
+        }
+        Server::LanguageTool => return,
+    };
+    {
+        let Ok(mut health) = state.health.lock() else { return };
+        let entry = health.of(server);
+        let due = match entry.reach {
+            Reach::Unknown => true,
+            Reach::Ok => entry.checked.elapsed() >= PROBE_IDLE,
+            Reach::Unreachable(_) | Reach::Failed(_) => entry.checked.elapsed() >= PROBE_RETRY,
+        };
+        if !due || entry.probing {
+            return;
+        }
+        entry.probing = true;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let reach = probe(&state.client, url, api_key).await;
+        let same_config = state.config.lock().is_ok_and(|current| {
+            current.base_url == config.base_url
+                && current.api_key == config.api_key
+                && current.languagetool_url == config.languagetool_url
+        });
+        let Ok(mut health) = state.health.lock() else { return };
+        let entry = health.of(server);
+        entry.probing = false;
+        if !same_config {
+            return;
+        }
+        entry.checked = std::time::Instant::now();
+        // A probe only shows that the server answers: an error from a real
+        // request (e.g. an unknown model) stays until a request succeeds.
+        if !(reach == Reach::Ok && matches!(entry.reach, Reach::Failed(_))) {
+            entry.reach = reach;
+        }
+    });
+}
+
+/// Keeps the menu-bar status line, tooltip and dot current, and asks the
+/// servers whether they answer when nothing else has for a while.
+fn start_status_watch(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut shown: Option<TrayView> = None;
+        loop {
+            probe_if_due(&app, Server::Model);
+            probe_if_due(&app, Server::LanguageTool);
+            let view = tray_view(&tray_inputs(&app));
+            if shown.as_ref() != Some(&view) {
+                let tray = app.state::<Tray>();
+                let _ = tray.status.set_text(&view.status);
+                let _ = tray.check_document.set_enabled(view.can_check_document);
+                if let Some(icon) = app.tray_by_id("emendo") {
+                    let _ = icon.set_tooltip(Some(&view.tooltip));
+                }
+                let dot = view.dot;
+                let _ = app.run_on_main_thread(move || platform::set_status_dot(dot));
+                if shown.as_ref().map(|shown| shown.dot) != Some(view.dot) {
+                    log!("[emendo] tray status={:?} dot={:?}", view.status, view.dot);
+                }
+                shown = Some(view);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    });
 }
 
 pub fn run() {
@@ -2091,6 +2380,7 @@ pub fn run() {
             detected_model: Mutex::new(None),
             requests: Mutex::new(std::collections::HashMap::new()),
             schema_unsupported: Mutex::new(Vec::new()),
+            health: Mutex::new(Health::default()),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
@@ -2114,7 +2404,7 @@ pub fn run() {
             set_overlay_expanded,
             hide_overlay,
             set_underlines,
-            set_tray_status,
+            set_document_state,
             refresh_field,
         ])
         .setup(|app| {
@@ -2149,6 +2439,7 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             build_tray(app)?;
+            start_status_watch(app.handle().clone());
             // Without Accessibility access nothing works; show the settings,
             // which explain how to grant it.
             if !platform::accessibility_status() {
@@ -2454,47 +2745,21 @@ mod tests {
     }
 
     #[test]
-    fn collapsed_badge_sits_in_bottom_right_corner_of_field() {
+    fn overlay_has_no_window_without_an_open_card() {
         let field = Rect { x: 100.0, y: 200.0, width: 400.0, height: 120.0 };
-        let frame = overlay_frame(&layout(field, false, 0.0), &SCREEN);
-        let badge_right = frame.window.right() - WINDOW_PAD;
-        let badge_bottom = frame.window.bottom() - WINDOW_PAD;
-        assert_eq!(badge_right, field.right() - BADGE_INSET);
-        assert_eq!(badge_bottom, field.bottom() - BADGE_INSET);
-        assert_eq!(frame.window.width, BADGE_SIZE + 2.0 * WINDOW_PAD);
+        assert_eq!(overlay_frame(&layout(field, false, 0.0), &SCREEN), None);
+        // Expanded without a word to anchor to: nothing to show either.
+        assert_eq!(overlay_frame(&layout(field, true, 200.0), &SCREEN), None);
     }
 
     #[test]
-    fn badge_is_vertically_centred_in_single_line_fields() {
-        let field = Rect { x: 100.0, y: 200.0, width: 300.0, height: 22.0 };
-        let badge = badge_rect(&field, &SCREEN);
-        assert_eq!(badge.y + badge.height / 2.0, field.y + field.height / 2.0);
-    }
-
-    #[test]
-    fn expanded_card_opens_down_with_right_edge_at_badge() {
+    fn open_card_sits_at_its_word_and_fits_on_screen() {
         let field = Rect { x: 100.0, y: 200.0, width: 400.0, height: 120.0 };
-        let badge = badge_rect(&field, &SCREEN);
-        let frame = overlay_frame(&layout(field, true, 200.0), &SCREEN);
-        assert_eq!(frame.direction, Direction::Down);
-        assert_eq!(frame.window.right() - WINDOW_PAD, badge.right() + CARD_INSET);
-        assert_eq!(frame.window.y + WINDOW_PAD, badge.y - CARD_INSET);
-    }
-
-    #[test]
-    fn expanded_card_flips_up_near_bottom_of_screen() {
-        let field = Rect { x: 100.0, y: 760.0, width: 400.0, height: 120.0 };
-        let badge = badge_rect(&field, &SCREEN);
-        let frame = overlay_frame(&layout(field, true, 200.0), &SCREEN);
-        assert_eq!(frame.direction, Direction::Up);
-        assert_eq!(frame.window.bottom() - WINDOW_PAD, badge.bottom() + CARD_INSET);
-    }
-
-    #[test]
-    fn expanded_card_stays_on_screen_for_fields_at_the_left_edge() {
-        let field = Rect { x: 0.0, y: 200.0, width: 120.0, height: 30.0 };
-        let frame = overlay_frame(&layout(field, true, 200.0), &SCREEN);
-        assert!(frame.window.x + WINDOW_PAD >= SCREEN.x);
+        let word = Rect { x: 300.0, y: 240.0, width: 60.0, height: 18.0 };
+        let open = OverlayLayout { anchor: Some(word), ..layout(field, true, 5000.0) };
+        let frame = overlay_frame(&open, &SCREEN).expect("an open card has a window");
+        assert_eq!(frame.window.x + WINDOW_PAD, word.x);
+        assert_eq!(frame.window.height, CARD_MAX_HEIGHT + 2.0 * WINDOW_PAD);
     }
 
     #[test]
@@ -2510,11 +2775,69 @@ mod tests {
         assert_eq!(above.window.bottom() - WINDOW_PAD, low_word.y - ANCHOR_GAP);
     }
 
+    fn inputs() -> TrayInputs {
+        TrayInputs {
+            paused: false,
+            app: Some(platform::AppStatus {
+                bundle_id: "com.apple.TextEdit".into(),
+                name: "TextEdit".into(),
+                excluded: false,
+                snoozed_until: None,
+            }),
+            now: 1_000,
+            accessibility: true,
+            model: Reach::Ok,
+            languagetool: None,
+            document: DocumentState::default(),
+        }
+    }
+
     #[test]
-    fn badge_is_clamped_to_screen_for_offscreen_fields() {
-        let field = Rect { x: 1300.0, y: 850.0, width: 400.0, height: 300.0 };
-        let badge = badge_rect(&field, &SCREEN);
-        assert!(badge.right() <= SCREEN.right());
-        assert!(badge.bottom() <= SCREEN.bottom());
+    fn dot_is_green_when_the_app_is_on_and_the_model_answers() {
+        assert_eq!(tray_view(&inputs()).dot, Some(platform::StatusDot::Green));
+    }
+
+    #[test]
+    fn no_dot_where_emendo_is_off() {
+        let mut off = inputs();
+        off.app.as_mut().unwrap().excluded = true;
+        off.model = Reach::Unreachable("down".into());
+        assert_eq!(tray_view(&off).dot, None);
+        assert_eq!(tray_view(&off).status, "Off in TextEdit");
+        let mut snoozed = inputs();
+        snoozed.app.as_mut().unwrap().snoozed_until = Some(2_000);
+        assert_eq!(tray_view(&snoozed).dot, None);
+        // An expired snooze no longer counts.
+        snoozed.app.as_mut().unwrap().snoozed_until = Some(500);
+        assert_eq!(tray_view(&snoozed).dot, Some(platform::StatusDot::Green));
+        let paused = TrayInputs { paused: true, ..inputs() };
+        assert_eq!(tray_view(&paused).dot, None);
+    }
+
+    #[test]
+    fn dot_is_red_for_errors() {
+        let red = Some(platform::StatusDot::Red);
+        assert_eq!(tray_view(&TrayInputs { model: Reach::Unreachable("refused".into()), ..inputs() }).dot, red);
+        assert_eq!(tray_view(&TrayInputs { model: Reach::Failed("500".into()), ..inputs() }).dot, red);
+        assert_eq!(tray_view(&TrayInputs { accessibility: false, ..inputs() }).dot, red);
+        let languagetool_down = TrayInputs { languagetool: Some(Reach::Unreachable("refused".into())), ..inputs() };
+        assert_eq!(tray_view(&languagetool_down).dot, red);
+        assert!(tray_view(&languagetool_down).tooltip.contains("refused"));
+    }
+
+    #[test]
+    fn no_dot_before_the_model_was_heard_from() {
+        assert_eq!(tray_view(&TrayInputs { model: Reach::Unknown, ..inputs() }).dot, None);
+    }
+
+    #[test]
+    fn whole_document_check_is_offered_only_when_it_can_run() {
+        let long = DocumentState { can_check_document: true, progress: None };
+        assert!(tray_view(&TrayInputs { document: long.clone(), ..inputs() }).can_check_document);
+        assert!(!tray_view(&TrayInputs { document: long.clone(), paused: true, ..inputs() }).can_check_document);
+        let running = DocumentState { can_check_document: false, progress: Some((3, 10)) };
+        let view = tray_view(&TrayInputs { document: running, ..inputs() });
+        assert!(!view.can_check_document);
+        assert_eq!(view.status, "Checking document… 3/10");
     }
 }

@@ -25,7 +25,7 @@ use objc2::{
 };
 use tauri::{AppHandle, Emitter};
 
-use super::{AppStatus, FieldSnapshot, Rect, Segment, TextRange};
+use super::{AppStatus, FieldSnapshot, Rect, Segment, StatusDot, TextRange};
 
 type AXUIElementRef = *const c_void;
 type AXValueRef = *const c_void;
@@ -62,6 +62,21 @@ struct CGSize {
 struct CGRect {
     origin: CGPoint,
     size: CGSize,
+}
+
+unsafe impl objc2::encode::Encode for CGPoint {
+    const ENCODING: objc2::encode::Encoding =
+        objc2::encode::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+}
+
+unsafe impl objc2::encode::Encode for CGSize {
+    const ENCODING: objc2::encode::Encoding =
+        objc2::encode::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+}
+
+unsafe impl objc2::encode::Encode for CGRect {
+    const ENCODING: objc2::encode::Encoding =
+        objc2::encode::Encoding::Struct("CGRect", &[CGPoint::ENCODING, CGSize::ENCODING]);
 }
 
 #[repr(C)]
@@ -244,6 +259,116 @@ pub fn overlay_panel_state(ns_window: *mut c_void) -> String {
             "class={class_name} nonactivating={}",
             style_mask & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL != 0
         )
+    }
+}
+
+/// Side of the status dot on the menu-bar icon, in points.
+const STATUS_DOT_SIZE: f64 = 6.0;
+/// Half the side of the menu-bar icon (18 pt, see assets/tray-icon.png).
+const STATUS_ICON_HALF: f64 = 9.0;
+const NS_BOX_CUSTOM: usize = 4;
+const NS_NO_TITLE: usize = 0;
+/// NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin | NSViewMaxYMargin.
+const NS_VIEW_FLEXIBLE_MARGINS: usize = 1 | 4 | 8 | 32;
+
+/// The dot on the menu-bar icon (an NSBox in the status item's button).
+static STATUS_DOT_VIEW: Mutex<usize> = Mutex::new(0);
+
+/// The status item's button. Tauri does not expose the NSStatusItem, but its
+/// button lives in an `NSStatusBarWindow` of this app, and Emendo has just
+/// one status item.
+unsafe fn status_bar_button() -> Option<&'static AnyObject> {
+    unsafe fn find(view: &AnyObject, button_class: &AnyClass) -> Option<&'static AnyObject> {
+        let is_button: bool = msg_send![view, isKindOfClass: button_class];
+        if is_button {
+            return Some(&*(view as *const AnyObject));
+        }
+        let subviews: *mut AnyObject = msg_send![view, subviews];
+        let subviews = subviews.as_ref()?;
+        let count: usize = msg_send![subviews, count];
+        (0..count).find_map(|index| {
+            let child: *mut AnyObject = msg_send![subviews, objectAtIndex: index];
+            child.as_ref().and_then(|child| find(child, button_class))
+        })
+    }
+    let button_class = AnyClass::get(c"NSStatusBarButton")?;
+    let app: *mut AnyObject = msg_send![AnyClass::get(c"NSApplication")?, sharedApplication];
+    let windows: *mut AnyObject = msg_send![app.as_ref()?, windows];
+    let windows = windows.as_ref()?;
+    let count: usize = msg_send![windows, count];
+    (0..count).find_map(|index| {
+        let window: *mut AnyObject = msg_send![windows, objectAtIndex: index];
+        let window = window.as_ref()?;
+        if !window.class().name().to_string_lossy().contains("StatusBarWindow") {
+            return None;
+        }
+        let content: *mut AnyObject = msg_send![window, contentView];
+        find(content.as_ref()?, button_class)
+    })
+}
+
+/// The dot view, created in the top-right corner of the icon on first use.
+unsafe fn status_dot_view() -> Option<&'static AnyObject> {
+    let mut stored = STATUS_DOT_VIEW.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(view) = (*stored as *const AnyObject).as_ref() {
+        return Some(view);
+    }
+    let button = status_bar_button()?;
+    let bounds: CGRect = msg_send![button, bounds];
+    let flipped: bool = msg_send![button, isFlipped];
+    let mid_x = bounds.origin.x + bounds.size.width / 2.0;
+    let mid_y = bounds.origin.y + bounds.size.height / 2.0;
+    // The icon's top edge, minus a hair so the dot does not touch the bar.
+    let top = if flipped {
+        mid_y - STATUS_ICON_HALF + 1.0
+    } else {
+        mid_y + STATUS_ICON_HALF - 1.0 - STATUS_DOT_SIZE
+    };
+    let frame = CGRect {
+        origin: CGPoint {
+            x: mid_x + STATUS_ICON_HALF - STATUS_DOT_SIZE,
+            y: top,
+        },
+        size: CGSize {
+            width: STATUS_DOT_SIZE,
+            height: STATUS_DOT_SIZE,
+        },
+    };
+    let view: *mut AnyObject = msg_send![AnyClass::get(c"NSBox")?, alloc];
+    let view: *mut AnyObject = msg_send![view, initWithFrame: frame];
+    let view = view.as_ref()?;
+    let _: () = msg_send![view, setBoxType: NS_BOX_CUSTOM];
+    let _: () = msg_send![view, setTitlePosition: NS_NO_TITLE];
+    let _: () = msg_send![view, setBorderWidth: 0.0f64];
+    let _: () = msg_send![view, setCornerRadius: STATUS_DOT_SIZE / 2.0];
+    let _: () = msg_send![view, setAutoresizingMask: NS_VIEW_FLEXIBLE_MARGINS];
+    let _: () = msg_send![view, setHidden: true];
+    let _: () = msg_send![button, addSubview: view];
+    // Kept for the app's lifetime (the +1 from alloc is never released).
+    *stored = view as *const AnyObject as usize;
+    Some(view)
+}
+
+/// Shows a green or red dot on the menu-bar icon, or none. The icon itself
+/// stays a template image that macOS tints for light and dark menu bars;
+/// only the dot is coloured. Must run on the main thread.
+pub fn set_status_dot(dot: Option<StatusDot>) {
+    unsafe {
+        let Some(view) = status_dot_view() else {
+            log!("[emendo] status dot: menu-bar button not found");
+            return;
+        };
+        let Some(dot) = dot else {
+            let _: () = msg_send![view, setHidden: true];
+            return;
+        };
+        let Some(colors) = AnyClass::get(c"NSColor") else { return };
+        let color: *mut AnyObject = match dot {
+            StatusDot::Green => msg_send![colors, systemGreenColor],
+            StatusDot::Red => msg_send![colors, systemRedColor],
+        };
+        let _: () = msg_send![view, setFillColor: color];
+        let _: () = msg_send![view, setHidden: false];
     }
 }
 

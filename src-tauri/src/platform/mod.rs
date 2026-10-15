@@ -95,6 +95,14 @@ pub struct AppStatus {
     pub snoozed_until: Option<u64>,
 }
 
+/// The dot on the menu-bar icon: Emendo works in the app in front (green), or
+/// something keeps it from working (red).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusDot {
+    Green,
+    Red,
+}
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
@@ -124,6 +132,7 @@ mod unsupported {
     pub fn snooze_app(_bundle_id: &str, _seconds: u64) {}
     pub fn unsnooze_app(_bundle_id: &str) {}
     pub fn make_overlay_panel(_ns_window: *mut std::ffi::c_void) {}
+    pub fn set_status_dot(_dot: Option<StatusDot>) {}
     pub fn resend_focused_field() {}
     pub fn overlay_panel_state(_ns_window: *mut std::ffi::c_void) -> String {
         String::new()

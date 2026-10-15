@@ -37,8 +37,8 @@ Keep the bundle identifier (`org.emendo.app.dev`) and the signing identity uncha
 
 With Vite running, open the overlay with mock data and no Tauri/Accessibility involved:
 
-- `http://127.0.0.1:1420/?window=overlay` — badge on a fake field; hover to expand
-- `…&dir=up` — card opening upwards, `…&issues=0` — "looks good" state
+- `http://127.0.0.1:1420/?window=overlay` — the card of an underlined word on a fake field (`&anchor=2` for another suggestion)
+- `…&dir=up` — card opening upwards
 - `http://127.0.0.1:1420/?window=main` — settings window
 
 ### Build folder and iCloud
@@ -47,7 +47,7 @@ With Vite running, open the overlay with mock data and no Tauri/Accessibility in
 
 ## Overlay behaviour
 
-The overlay is a Grammarly-style badge in the bottom-right corner of the visible part of the focused field (clipped to its scroll view and window). Hovering or clicking it grows the window into a suggestion card that opens downwards, or upwards when there is no room, and is clamped to the display. The native window is always exactly the visible content, so it never blocks clicks on the app underneath. All geometry lives in `overlay_frame()` in `src-tauri/src/lib.rs` (unit-tested); the CSS variables in `src/styles.css` mirror its constants.
+There is no badge in the text field: suggestions show up only as underlines (see below), and resting the cursor on one for 250 ms opens a suggestion card next to the word, below it or above when there is no room, clamped to the display. The overlay window exists only while a card is open and is exactly the card, so it never blocks clicks on the app underneath. The dwell is timed by the native hover tracker, because the overlay's webview is hidden in between and WebKit throttles timers in hidden pages. All geometry lives in `overlay_frame()` and `anchored_frame()` in `src-tauri/src/lib.rs` (unit-tested); the CSS variables in `src/styles.css` mirror its constants.
 
 The overlay window is converted into a non-activating `NSPanel` at startup (`make_overlay_panel()` in `platform/macos.rs`), so clicking a suggestion neither activates Emendo nor raises the settings window, and keyboard focus stays in the field you are typing in. Applying a suggestion selects the span and replaces only the selection (formatting and ⌘Z keep working) and then restores your caret.
 
@@ -57,13 +57,21 @@ Hover is tracked natively (Rust polls the global cursor position while the overl
 
 ## Menu bar
 
-Emendo is a menu-bar app (no Dock icon, `LSUIElement`). The menu shows the current state (checking, paused, missing Accessibility access, language server not reachable) and offers *Pause/Resume Checking*, *Turn Off Emendo in <app>* (permanently, or *for 1 Hour*) for the app in front, *Settings…* and *Quit Emendo*. Excluded apps are listed in the settings; Emendo never reads text in them. Terminals, code editors and password managers are excluded by default. Closing the settings window only hides it. On a start without Accessibility access the settings open automatically.
+Emendo is a menu-bar app (no Dock icon, `LSUIElement`). A dot on the icon tells at a glance whether it works in the app in front:
+
+- **green** — Emendo checks in this app and the language model's server answers (and LanguageTool's, if turned on);
+- **red** — something keeps it from working: no Accessibility access, the language server (or LanguageTool) is not reachable or answers with an error;
+- **no dot** — Emendo is off in this app (excluded or turned off for an hour), checking is paused, or the server has not been reached yet after a start or a settings change.
+
+The status is worked out natively (`tray_view()` in `lib.rs`, unit-tested) from the outcome of every model and LanguageTool request. When nothing was checked for a minute, or every 15 s while a server is unreachable, Emendo asks the server whether it still answers (`GET /models`, LanguageTool's `/v2/languages`), so the dot turns red when the server goes down while you are not typing and green again when it is back. A probe only clears connection errors; an error from a real request (e.g. an unknown model) stays until a request succeeds. The icon stays a template image that macOS tints for light and dark menu bars; the dot is a small view added to the status item's button. The tooltip names the error.
+
+The menu shows the current state as text (checking, document progress, paused, off in this app, missing Accessibility access, server not reachable) and offers *Check Whole Document* (for long documents of which only the part on screen is checked), *Pause/Resume Checking*, *Turn Off Emendo in <app>* (permanently, or *for 1 Hour*) for the app in front, *Settings…* and *Quit Emendo*. Excluded apps are listed in the settings; Emendo never reads text in them. Terminals, code editors and password managers are excluded by default. Closing the settings window only hides it. On a start without Accessibility access the settings open automatically.
 
 ## Categories and underlines
 
 What the model checks for is configured as **categories** in the settings window: each has a name, a colour, a prompt that is sent to the model, and an on/off switch. The defaults are *Correctness* (red), *Clarity* (blue, may rewrite whole sentences) and *Style & tone* (purple); custom categories can be added. Changing them clears the result cache.
 
-Suggestions are underlined in the category's colour directly in the app you type in. A second click-through, non-activating panel lies over the visible part of the field; the native side asks the app for the screen rectangle of each suggestion (`AXBoundsForRange`, or `AXBoundsForTextMarkerRange` in WebKit), splits multi-line spans into one rectangle per line, and keeps them on their words: one probe rectangle is checked every 50 ms, and as soon as the text moves (scrolling, window drag, app switch) the marks disappear, coming back about 150 ms after the movement stops. Word keeps reporting the old positions until scrolling has ended, so scrolling is also detected from the input itself: a listen-only event tap records the time and position of scroll-wheel and mouse-drag events (nothing else, no keys), and scrolling over the field hides the marks. Resting the cursor on an underline opens the card for just that suggestion next to the word, with *Ignore* to dismiss it. Chromium-based apps (Chrome, Slack, Claude and other Electron apps) answer `AXBoundsForRange` on a rich-text editor with an empty rectangle, so there the range is measured on the editor's text leaves (`AXStaticText`), which do answer it. Electron apps (since Electron 44) build the accessibility tree of their content only when asked: Emendo sets `AXManualAccessibility` once on each app that comes to the front; without it a Claude or Slack window has no focused element at all. When another app becomes active the marks are removed right away from macOS's activation notification, before its windows come to the front. Read-only text that looks like a field (sent messages in Webex, a message shown in Mail) is not checked: its value cannot be set. Verified to match the apps' own word positions in TextEdit, Mail, Word and Chrome; apps that report no usable bounds simply get no underlines and keep the badge.
+Suggestions are underlined in the category's colour directly in the app you type in. A second click-through, non-activating panel lies over the visible part of the field; the native side asks the app for the screen rectangle of each suggestion (`AXBoundsForRange`, or `AXBoundsForTextMarkerRange` in WebKit), splits multi-line spans into one rectangle per line, and keeps them on their words: one probe rectangle is checked every 50 ms, and as soon as the text moves (scrolling, window drag, app switch) the marks disappear, coming back about 150 ms after the movement stops. Word keeps reporting the old positions until scrolling has ended, so scrolling is also detected from the input itself: a listen-only event tap records the time and position of scroll-wheel and mouse-drag events (nothing else, no keys), and scrolling over the field hides the marks. Resting the cursor on an underline opens the card for just that suggestion next to the word, with *Ignore* to dismiss it. Chromium-based apps (Chrome, Slack, Claude and other Electron apps) answer `AXBoundsForRange` on a rich-text editor with an empty rectangle, so there the range is measured on the editor's text leaves (`AXStaticText`), which do answer it. Electron apps (since Electron 44) build the accessibility tree of their content only when asked: Emendo sets `AXManualAccessibility` once on each app that comes to the front; without it a Claude or Slack window has no focused element at all. When another app becomes active the marks are removed right away from macOS's activation notification, before its windows come to the front. Read-only text that looks like a field (sent messages in Webex, a message shown in Mail) is not checked: its value cannot be set. Verified to match the apps' own word positions in TextEdit, Mail, Word and Chrome; apps that report no usable bounds simply get no underlines (and so no suggestions).
 
 ## Speed
 
@@ -83,7 +91,7 @@ Text is checked paragraph by paragraph (`src/checker.js`, in the main window):
 
 - Results are cached by paragraph text, so an edit only re-checks the paragraph that changed; applying a suggestion seeds the cache with the remaining suggestions, so nothing is re-checked.
 - The paragraph at the caret goes first, then the text on screen. Consecutive unchecked paragraphs are batched (up to ~1,500 characters, 4 requests in parallel); a batch that fails is retried paragraph by paragraph.
-- Fields up to 10,000 characters are checked completely. In longer documents the model checks the caret's paragraph and the text on screen (plus ~1,500 characters around it), following the user as they scroll; **Check whole document** in the card reads the full text once and queues every paragraph. LanguageTool, if enabled, checks every paragraph whose text is known (whole fields up to 50,000 characters), since that takes only seconds.
+- Fields up to 10,000 characters are checked completely. In longer documents the model checks the caret's paragraph and the text on screen (plus ~1,500 characters around it), following the user as they scroll; **Check Whole Document** in the menu-bar menu reads the full text once and queues every paragraph. LanguageTool, if enabled, checks every paragraph whose text is known (whole fields up to 50,000 characters), since that takes only seconds.
 - What is on screen comes from `AXRangeForPosition` at the left and right edges of the field's visible part, sampled at five heights (a point in the gap between two Word pages answers the end of the page above). Word answers it across pages in under a millisecond; its `AXVisibleCharacterRange` only gives whole pages. Underlines are limited to the text on screen, since each costs the app a bounds query on every refresh.
 - State is kept per field (app, window, role), so switching apps does not lose a whole-document check.
 
@@ -95,7 +103,7 @@ The native monitor (`platform/macos.rs`) knows three ways apps expose text, all 
 | `Markers` | WebKit (Mail compose) | text markers | select via markers + typed keys |
 | `Ranged` | Word | `AXNumberOfCharacters` + `AXStringForRange` | select range + typed keys |
 
-Fields longer than 50,000 characters only report the paragraph around the caret and the whole paragraphs on screen (read with a 2,000-character margin) on each poll. Word builds the accessibility elements of a document lazily, only after a client asks the document's `AXLayoutArea` for its children; until then the focus sits on a container and no text is exposed (seen after every Word start, e.g. following an update). The monitor therefore asks once per window whose focus is not a text field. Word also truncates `AXValue` to 250 characters, reports the caret only on the text piece of the current page (`AXSharedTextUIElements`), and gives meaningless frames, so the badge anchors to the document's scroll view. A replacement is only written after the paragraph reads exactly as it was checked.
+Fields longer than 50,000 characters only report the paragraph around the caret and the whole paragraphs on screen (read with a 2,000-character margin) on each poll. Word builds the accessibility elements of a document lazily, only after a client asks the document's `AXLayoutArea` for its children; until then the focus sits on a container and no text is exposed (seen after every Word start, e.g. following an update). The monitor therefore asks once per window whose focus is not a text field. Word also truncates `AXValue` to 250 characters, reports the caret only on the text piece of the current page (`AXSharedTextUIElements`), and gives meaningless frames, so the underline layer is clipped to the document's scroll view. A replacement is only written after the paragraph reads exactly as it was checked.
 
 Measured on a 26-page Word document (104,000 characters): an edit sends one request with the edited paragraph; a whole-document check takes 92 requests and about 45 s against Qwen3.8-27B.
 
@@ -145,7 +153,7 @@ docker run -d --name languagetool --restart unless-stopped -p 8010:8010 \
 - macOS Accessibility monitoring via `AXUIElement` polling
 - secure text fields excluded
 - debounced, cached paragraph-level checks; whole-document check on demand
-- always-on-top floating badge + suggestion card
+- underlines in the app + a suggestion card at the hovered word; status dot on the menu-bar icon
 - accept-and-replace via the selection (keeps formatting and undo), falling back to a whole-field update
 - configurable endpoint, model, API key, debounce, and temperature
 - shared Tauri shell ready for the Windows UI Automation adapter
