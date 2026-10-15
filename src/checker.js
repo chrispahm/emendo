@@ -50,6 +50,12 @@ const LT_PARALLEL = 4;
 /** After a failed LanguageTool request, wait this long before the next. */
 const LT_RETRY_MS = 30_000;
 const LT_SOURCE = "languagetool";
+/**
+ * LanguageTool's spell checker does not know most names. Words it flags are
+ * shown only after the model has said which of them are right in context
+ * (one short request per segment, under a second).
+ */
+const VERIFY_PARALLEL = 2;
 
 // Keep in sync with is_paragraph_separator() in src-tauri/src/platform/macos.rs.
 const SEPARATORS = new Set(["\n", "\r", "\u0007", "\u000c", " "]);
@@ -172,10 +178,16 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   // Words the user knows to be right: LanguageTool's spelling findings for
   // them are left out.
   let dictionary = new Set();
-  const ltCached = (text) => {
+  /** LanguageTool's findings, including unknown words the model has yet to judge. */
+  const ltFindings = (text) => {
     const issues = ltFingerprint ? ltCache.get(ltKey(text)) : undefined;
     return issues && issues.filter((issue) => !(issue.spelling && dictionary.has(text.slice(issue.start, issue.end))));
   };
+  /** LanguageTool's findings to show. */
+  const ltCached = (text) => ltFindings(text)?.filter((issue) => !issue.unverified);
+  // Segment texts whose unknown words the model is judging.
+  const verifyPending = new Set();
+  let verifyInflight = 0;
 
   /** Clears the failure marks and tries the failed segments again. */
   function retry() {
@@ -298,7 +310,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   /** LanguageTool's findings in `texts`, which the model need not report again. */
   function knownIssues(texts) {
     return texts.flatMap((text) =>
-      (ltCached(text) || []).map((issue) => ({ original: text.slice(issue.start, issue.end), replacement: issue.replacement ?? "" })),
+      (ltFindings(text) || []).map((issue) => ({ original: text.slice(issue.start, issue.end), replacement: issue.replacement ?? "" })),
     );
   }
 
@@ -339,7 +351,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
         .then((result) => {
           ltError = null;
           if (ltFingerprint !== fingerprintAtStart) return;
-          rememberLt(text, (result.issues || []).map((issue) => ({ ...issue, source: LT_SOURCE })));
+          rememberLt(text, (result.issues || []).map((issue) => ({ ...issue, source: LT_SOURCE, ...(issue.spelling && { unverified: true }) })));
         })
         .catch((error) => {
           console.warn("[emendo] LanguageTool check failed", error);
@@ -355,15 +367,73 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
           // The model may have been waiting for this result (see ltSettled);
           // a pending debounce timer pumps by itself.
           if (timer === null) pump();
-          else pumpLt();
+          else {
+            pumpLt();
+            pumpVerify();
+          }
         });
     }
+  }
+
+  /** Next segment text with unknown words to judge (see checkOrder). */
+  function nextVerifyText() {
+    const segments = ltScope();
+    for (const index of checkOrder(segments)) {
+      const text = segments[index].text;
+      if (!verifyPending.has(text) && ltFindings(text)?.some((issue) => issue.unverified)) return text;
+    }
+    return null;
+  }
+
+  function pumpVerify() {
+    if (!doc || !ltFingerprint) return;
+    while (verifyInflight < VERIFY_PARALLEL) {
+      const text = nextVerifyText();
+      if (text == null) break;
+      const key = ltKey(text);
+      const unknown = ltFindings(text).filter((issue) => issue.unverified);
+      verifyInflight++;
+      verifyPending.add(text);
+      const words = unknown.map((issue) => ({ original: text.slice(issue.start, issue.end), replacement: issue.replacement ?? "" }));
+      invoke("verify_spelling", { text, words })
+        .then((verdicts) => settleSpelling(key, text, unknown, verdicts))
+        .catch((error) => {
+          // Without a verdict, show them as LanguageTool reported them.
+          console.warn("[emendo] spelling verification failed", error);
+          settleSpelling(key, text, unknown, []);
+        })
+        .finally(() => {
+          verifyInflight--;
+          verifyPending.delete(text);
+          onChange();
+          pumpVerify();
+        });
+    }
+  }
+
+  /** Drops the words the model found right; the others are shown, with its correction if it has one. */
+  function settleSpelling(key, text, judged, verdicts) {
+    const issues = ltCache.get(key);
+    if (!issues) return;
+    ltCache.set(
+      key,
+      issues.flatMap((issue) => {
+        const index = judged.indexOf(issue);
+        if (index < 0) return [issue];
+        const verdict = verdicts[index];
+        if (verdict?.ok) return [];
+        const { unverified, ...shown } = issue;
+        const replacement = verdict?.replacement?.trim();
+        return [replacement && replacement !== text.slice(issue.start, issue.end) ? { ...shown, replacement } : shown];
+      }),
+    );
   }
 
   function pump() {
     timer = null;
     if (!doc) return;
     pumpLt();
+    pumpVerify();
     while (inflight < MAX_PARALLEL) {
       const group = nextGroup();
       if (!group) break;
@@ -627,7 +697,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
         cached: cache.size,
         pending: pending.size,
         inflight,
-        languageTool: ltFingerprint ? { cached: ltCache.size, pending: ltPending.size, error: ltError } : null,
+        languageTool: ltFingerprint ? { cached: ltCache.size, pending: ltPending.size, verifying: verifyPending.size, error: ltError } : null,
       };
     },
   };

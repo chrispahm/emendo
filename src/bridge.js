@@ -56,6 +56,7 @@ const mockCommands = {
   get_process_path: () => "(browser mock)",
   check_text: () => ({ issues: SAMPLE_ISSUES }),
   check_languagetool: () => ({ issues: [] }),
+  verify_spelling: ({ words }) => words.map(() => ({ ok: false, replacement: "" })),
   languagetool_fingerprint: () => "",
   read_field_text: () => SAMPLE_TEXT,
   explain_issues: async ({ items }) => {

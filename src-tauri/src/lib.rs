@@ -1574,6 +1574,104 @@ Return compact JSON: {\"explanations\":[\"...\"]} with exactly one entry per cha
     Ok(explanations)
 }
 
+/// A word LanguageTool's spell checker does not know, with its suggestion.
+#[derive(Debug, Deserialize)]
+struct UnknownWord {
+    original: String,
+    replacement: String,
+}
+
+/// The model's verdict on an unknown word.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct SpellingVerdict {
+    /// Right as written (a name, term, abbreviation…).
+    ok: bool,
+    /// For a misspelling, the correction that fits the context.
+    #[serde(default)]
+    replacement: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpellingVerdicts {
+    #[serde(default)]
+    words: Vec<SpellingVerdict>,
+}
+
+const SPELLING_PROMPT: &str = "A spell checker does not know some words of the user's text. For each numbered word, \
+decide from the context whether it is written correctly. Names of people, places, organisations and products, \
+technical terms, abbreviations, code and deliberately used foreign words are correct even if no dictionary has them. \
+A word is wrong only if it misspells an existing word or name, or is the wrong language's spelling (e.g. English \
+\"Author\" in a German sentence). Return compact JSON: {\"words\":[{\"ok\":true,\"replacement\":\"\"}]} \
+with exactly one entry per word, in order. For a wrong word, `replacement` is the corrected word (the spell \
+checker's suggestion only if it fits the context); for a correct word it is empty.";
+
+/// The text, then the numbered unknown words with the spell checker's suggestions.
+fn spelling_message(text: &str, words: &[UnknownWord]) -> String {
+    let mut message = format!("Text:\n{}\n\nWords:\n", text.chars().take(2_000).collect::<String>());
+    for (index, word) in words.iter().enumerate() {
+        message.push_str(&format!(
+            "{}. {} (spell checker suggests {})\n",
+            index + 1,
+            serde_json::to_string(&word.original).unwrap_or_default(),
+            serde_json::to_string(&word.replacement).unwrap_or_default()
+        ));
+    }
+    message
+}
+
+/// Asks the model which of LanguageTool's unknown words are right in context
+/// (names, terms), so they are not flagged. One short answer per segment,
+/// much faster than a check.
+#[tauri::command]
+async fn verify_spelling(
+    text: String,
+    words: Vec<UnknownWord>,
+    state: State<'_, AppState>,
+) -> Result<Vec<SpellingVerdict>, String> {
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    let schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "words": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "replacement": { "type": "string" }
+                    },
+                    "required": ["ok", "replacement"],
+                    "additionalProperties": false
+                },
+                "minItems": words.len(),
+                "maxItems": words.len()
+            }
+        },
+        "required": ["words"],
+        "additionalProperties": false
+    });
+    let started = std::time::Instant::now();
+    let message = spelling_message(&text, &words);
+    let content = chat_json(&state, &config, SPELLING_PROMPT, &message, schema, 40 + 30 * words.len() as u32, None).await?;
+    let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
+    let verdicts = serde_json::from_str::<SpellingVerdicts>(cleaned)
+        .map_err(|e| format!("Invalid spelling verdicts: {e}"))?
+        .words;
+    if verdicts.len() != words.len() {
+        return Err(format!("Expected {} spelling verdicts, got {}", words.len(), verdicts.len()));
+    }
+    log!(
+        "[emendo] verify-spelling words={} ok={} ms={}",
+        words.len(),
+        verdicts.iter().filter(|v| v.ok).count(),
+        started.elapsed().as_millis()
+    );
+    Ok(verdicts)
+}
+
 /// Whether replacing `text[start..end]` only adds what is already right next
 /// to it, e.g. "das" -> "das." where a period follows (the model missed it, and
 /// applying would double it).
@@ -2009,6 +2107,7 @@ pub fn run() {
             load_result_cache,
             save_result_cache,
             explain_issues,
+            verify_spelling,
             apply_fix,
             read_field_text,
             show_overlay,
@@ -2172,6 +2271,18 @@ mod tests {
         assert!(message.starts_with("Already reported"));
         assert!(message.contains("- \"Ergebniss\" -> \"Ergebnis\"\n"));
         assert!(message.ends_with("\nText:\nEin Ergebniss."));
+    }
+
+    #[test]
+    fn spelling_message_numbers_the_unknown_words() {
+        let words = [
+            UnknownWord { original: "Pahmeyer".into(), replacement: "Palmeyer".into() },
+            UnknownWord { original: "Author".into(), replacement: "Autor".into() },
+        ];
+        let message = spelling_message("Der Author ist Pahmeyer.", &words);
+        assert!(message.starts_with("Text:\nDer Author ist Pahmeyer.\n\nWords:\n"));
+        assert!(message.contains("1. \"Pahmeyer\" (spell checker suggests \"Palmeyer\")\n"));
+        assert!(message.ends_with("2. \"Author\" (spell checker suggests \"Autor\")\n"));
     }
 
     #[test]

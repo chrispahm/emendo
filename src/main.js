@@ -682,7 +682,7 @@ async function publishOverlay() {
   }
   const stats = checker.stats();
   const lt = stats.languageTool;
-  const ltStatus = lt ? ` · LanguageTool ${lt.error ? `failed: ${diagnosticError(lt.error)}` : `${lt.pending} checking · ${lt.cached} cached`}` : "";
+  const ltStatus = lt ? ` · LanguageTool ${lt.error ? `failed: ${diagnosticError(lt.error)}` : `${lt.pending} checking · ${lt.verifying} judging words · ${lt.cached} cached`}` : "";
   setDiagnostic("check", view ? `${view.issues.length} issue(s) · ${stats.segments} segments · ${stats.pending} checking · ${stats.cached} cached${view.error ? ` · ${diagnosticError(view.error)}` : ""}${ltStatus}` : "Waiting for a focused field");
   if (!field || !view || !view.hasText) {
     if (state.overlayVisible) await hideOverlay("Hidden (no text)");
