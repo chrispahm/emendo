@@ -5,6 +5,7 @@
 //   http://127.0.0.1:1420/?window=overlay&anchor=2    card of the third one
 //   http://127.0.0.1:1420/?window=overlay&dir=up      card opening upwards
 //   http://127.0.0.1:1420/?window=main                settings window
+//   http://127.0.0.1:1420/?window=main&lang=de        … in German
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, emitTo as tauriEmitTo, listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -45,8 +46,14 @@ function mockOverlayPayload() {
 }
 
 const mockCommands = {
-  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"] }),
+  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "" }),
   add_to_dictionary: () => null,
+  // ?lang=de shows the UI in German.
+  get_language: () => ({ setting: params.get("lang") || "", resolved: params.get("lang") || "en", system: "en" }),
+  set_language: ({ language }) => {
+    mockListeners.get("language-changed")?.({ payload: language || "en" });
+    return null;
+  },
   save_config: ({ config }) => config,
   get_accessibility_status: () => true,
   get_process_path: () => "(browser mock)",

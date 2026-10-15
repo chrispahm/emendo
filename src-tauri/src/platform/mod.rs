@@ -119,6 +119,9 @@ mod unsupported {
     pub fn request_accessibility_prompt() -> bool {
         false
     }
+    pub fn preferred_languages() -> Vec<String> {
+        std::env::var("LANG").into_iter().collect()
+    }
     pub fn open_accessibility_settings() -> Result<(), String> {
         Err("Accessibility monitoring is not implemented for this platform yet".into())
     }

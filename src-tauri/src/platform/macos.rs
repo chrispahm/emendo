@@ -25,6 +25,8 @@ use objc2::{
 };
 use tauri::{AppHandle, Emitter};
 
+use crate::i18n::{t, tf};
+
 use super::{AppStatus, FieldSnapshot, Rect, Segment, StatusDot, TextRange};
 
 type AXUIElementRef = *const c_void;
@@ -125,6 +127,7 @@ extern "C" {
     fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
     fn CFHash(value: CFTypeRef) -> usize;
     fn CFGetTypeID(value: CFTypeRef) -> core_foundation::base::CFTypeID;
+    fn CFLocaleCopyPreferredLanguages() -> CFTypeRef;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -1372,13 +1375,23 @@ pub fn request_accessibility_prompt() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) }
 }
 
+/// The user's preferred languages, most preferred first (e.g. "de-DE").
+pub fn preferred_languages() -> Vec<String> {
+    let languages = unsafe { CFLocaleCopyPreferredLanguages() };
+    if languages.is_null() {
+        return Vec::new();
+    }
+    let languages = unsafe { CFArray::<CFString>::wrap_under_create_rule(languages as _) };
+    languages.iter().map(|language| language.to_string()).collect()
+}
+
 pub fn open_accessibility_settings() -> Result<(), String> {
     let _ = request_accessibility_prompt();
     Command::new("open")
         .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("Could not open macOS Accessibility settings: {e}"))
+        .map_err(|e| tf("error.open_accessibility_settings", &[("error", &e.to_string())]))
 }
 
 fn rounded(rect: &Rect) -> [i64; 4] {
@@ -1548,16 +1561,16 @@ pub fn replace_range(
 ) -> Result<(), String> {
     let segment: Vec<u16> = segment_text.encode_utf16().collect();
     if start > end || end > segment.len() {
-        return Err("The suggested text range is invalid".into());
+        return Err(t("fix.invalid_range"));
     }
     if !accessibility_status() {
-        return Err("Accessibility access is unavailable".into());
+        return Err(t("fix.no_accessibility"));
     }
     let target = target();
-    let element = target.as_ref().ok_or("No focused text field was found")?;
-    let model = text_model(element).ok_or("The text field is no longer available")?;
+    let element = target.as_ref().ok_or_else(|| t("fix.no_field"))?;
+    let model = text_model(element).ok_or_else(|| t("fix.field_gone"))?;
     if read_range(element, model, segment_start, segment.len()).as_deref() != Some(segment_text) {
-        return Err("The text changed before the suggestion was applied".into());
+        return Err(t("fix.changed_before"));
     }
     let replacement_units: Vec<u16> = replacement.encode_utf16().collect();
     let mut next = segment[..start].to_vec();
@@ -1578,7 +1591,7 @@ pub fn replace_range(
 
     // Make sure the user's app is active (normally it never stopped being:
     // the overlay is a non-activating panel).
-    let pid = element.pid().ok_or("The text field's app is gone")?;
+    let pid = element.pid().ok_or_else(|| t("fix.app_gone"))?;
     let app = AxElement(unsafe { AXUIElementCreateApplication(pid) });
     app.set("AXFrontmost", CFBoolean::true_value().as_CFTypeRef());
 
@@ -1627,14 +1640,14 @@ fn replace_via_value(element: &AxElement, edit: &Edit) -> Result<(), String> {
         return Ok(());
     }
     if !edit.segment_reads(element, TextModel::Value, edit.old_segment) {
-        return Err("The text changed while the suggestion was applied".into());
+        return Err(t("fix.changed_during"));
     }
     // Fallback: the app ignored the selection edit; write the whole value.
     // Only safe when AXValue really is the whole content — otherwise writing
     // it back would delete everything that was not read.
-    let current = element.string("AXValue").ok_or("The text field is no longer available")?;
+    let current = element.string("AXValue").ok_or_else(|| t("fix.field_gone"))?;
     if !is_complete_value(element, &current) {
-        return Err("This app does not allow replacing text".into());
+        return Err(t("fix.not_replaceable"));
     }
     let mut units: Vec<u16> = current.encode_utf16().collect();
     let (from, to) = (
@@ -1662,14 +1675,14 @@ fn replace_via_typing(element: &AxElement, model: TextModel, pid: i32, edit: &Ed
         focused_element().is_some_and(|focused| focused.is_same(element))
     });
     if !focused {
-        return Err("Click back into the text field, then apply the suggestion".into());
+        return Err(t("fix.click_back"));
     }
     let caret = selection(element, model);
     let span_end = edit.span.location + edit.span.length;
     if read_range(element, model, edit.span.location as usize, edit.span.length as usize).as_deref()
         != Some(edit.original.as_str())
     {
-        return Err("Could not locate the suggestion in the field".into());
+        return Err(t("fix.not_found"));
     }
     let selected = match model {
         TextModel::Markers => marker_range(element, edit.span.location, span_end).is_some_and(|markers| {
@@ -1678,7 +1691,7 @@ fn replace_via_typing(element: &AxElement, model: TextModel, pid: i32, edit: &Ed
         _ => set_selection(element, edit.span),
     };
     if !selected {
-        return Err("The app did not allow selecting the text".into());
+        return Err(t("fix.no_selection"));
     }
     type_text(pid, edit.replacement);
     // The app handles the typed events asynchronously.
@@ -1700,7 +1713,7 @@ fn replace_via_typing(element: &AxElement, model: TextModel, pid: i32, edit: &Ed
             return Ok(());
         }
     }
-    Err("The app did not accept the replacement".into())
+    Err(t("fix.rejected"))
 }
 
 fn cg_rect_value(value: CFType) -> Option<Rect> {
@@ -2001,9 +2014,9 @@ pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
 /// Reads the whole text of the remembered field (for "check whole document").
 pub fn read_target_text() -> Result<String, String> {
     let target = target();
-    let element = target.as_ref().ok_or("No focused text field was found")?;
-    let model = text_model(element).ok_or("The text field is no longer available")?;
-    read_all(element, model).ok_or_else(|| "Could not read the document text".into())
+    let element = target.as_ref().ok_or_else(|| t("fix.no_field"))?;
+    let model = text_model(element).ok_or_else(|| t("fix.field_gone"))?;
+    read_all(element, model).ok_or_else(|| t("fix.unreadable"))
 }
 
 #[cfg(test)]

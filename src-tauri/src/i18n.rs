@@ -1,0 +1,112 @@
+//! UI strings in several languages. The tables are the JSON files the
+//! frontend uses too (src/locales), so a language is one file for both.
+//! Values are plain strings with `{name}` placeholders; plural forms
+//! (`{"one": …, "other": …}`) are used by the frontend only.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        OnceLock,
+    },
+};
+
+/// Language codes and their strings. The first is the fallback for missing
+/// keys. A new language: add src/locales/<code>.json and a line here.
+const LOCALES: &[(&str, &str)] = &[
+    ("en", include_str!("../../src/locales/en.json")),
+    ("de", include_str!("../../src/locales/de.json")),
+];
+
+/// Index into LOCALES of the language the UI uses.
+static CURRENT: AtomicUsize = AtomicUsize::new(0);
+
+fn tables() -> &'static [HashMap<String, String>] {
+    static TABLES: OnceLock<Vec<HashMap<String, String>>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        LOCALES
+            .iter()
+            .map(|(code, json)| {
+                let values: HashMap<String, serde_json::Value> =
+                    serde_json::from_str(json).unwrap_or_else(|e| panic!("src/locales/{code}.json: {e}"));
+                values
+                    .into_iter()
+                    .filter_map(|(key, value)| Some((key, value.as_str()?.to_string())))
+                    .collect()
+            })
+            .collect()
+    })
+}
+
+/// The supported language for a code such as "de", "de-DE" or "de_AT".
+pub fn supported(code: &str) -> Option<&'static str> {
+    let base = code.split(['-', '_']).next().unwrap_or_default().to_lowercase();
+    LOCALES.iter().map(|(code, _)| *code).find(|code| *code == base)
+}
+
+/// The language to use for a setting: the chosen one, or for "" (the
+/// default) the first of the system's preferred languages Emendo has.
+pub fn resolve(setting: &str) -> &'static str {
+    supported(setting)
+        .or_else(|| crate::platform::preferred_languages().iter().find_map(|code| supported(code)))
+        .unwrap_or(LOCALES[0].0)
+}
+
+pub fn set_language(code: &str) {
+    let index = LOCALES.iter().position(|(other, _)| *other == code).unwrap_or(0);
+    CURRENT.store(index, Ordering::Relaxed);
+}
+
+pub fn language() -> &'static str {
+    LOCALES[CURRENT.load(Ordering::Relaxed)].0
+}
+
+/// The string for `key` in the current language (English if it has none).
+pub fn t(key: &str) -> String {
+    let tables = tables();
+    tables[CURRENT.load(Ordering::Relaxed)]
+        .get(key)
+        .or_else(|| tables[0].get(key))
+        .cloned()
+        .unwrap_or_else(|| key.to_string())
+}
+
+/// `t` with its `{name}` placeholders filled in.
+pub fn tf(key: &str, args: &[(&str, &str)]) -> String {
+    args.iter()
+        .fold(t(key), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_language_has_every_key() {
+        let english: HashMap<String, serde_json::Value> = serde_json::from_str(LOCALES[0].1).unwrap();
+        for (code, json) in &LOCALES[1..] {
+            let other: HashMap<String, serde_json::Value> = serde_json::from_str(json).unwrap();
+            let mut missing: Vec<_> = english.keys().filter(|key| !other.contains_key(*key)).collect();
+            missing.sort();
+            assert!(missing.is_empty(), "{code}.json lacks {missing:?}");
+            let mut extra: Vec<_> = other.keys().filter(|key| !english.contains_key(*key)).collect();
+            extra.sort();
+            assert!(extra.is_empty(), "{code}.json has keys en.json lacks: {extra:?}");
+        }
+    }
+
+    #[test]
+    fn matches_regional_codes() {
+        assert_eq!(supported("de-DE"), Some("de"));
+        assert_eq!(supported("de_AT"), Some("de"));
+        assert_eq!(supported("EN"), Some("en"));
+        assert_eq!(supported("fr-FR"), None);
+        assert_eq!(supported(""), None);
+    }
+
+    #[test]
+    fn fills_in_placeholders() {
+        assert_eq!(tf("tray.status.checking_document", &[("done", "3"), ("total", "10")]), "Checking document… 3/10");
+        assert_eq!(t("no.such.key"), "no.such.key");
+    }
+}

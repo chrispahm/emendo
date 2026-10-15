@@ -1,5 +1,6 @@
 import { emit, emitTo, invoke, listen, mountOverlayMock, windowLabel } from "./bridge.js";
 import { createChecker } from "./checker.js";
+import { getLanguage, languageName, languages, setLanguage, t, translate } from "./i18n.js";
 import "./styles.css";
 import "./devlog.js";
 
@@ -16,12 +17,17 @@ const state = {
   lastUnderlines: "",
   paused: false,
   documentState: "",
+  // The language setting ("" = the system's) and what the system gives.
+  language: { setting: "", system: "en" },
+  // Translation key and parameters of each status, so a language switch
+  // can show them anew.
   diagnostics: {
-    field: "Waiting for a focused text field",
-    check: "Not started",
-    overlay: "Hidden",
-    event: "No field-update event received",
+    field: ["status.field.waiting"],
+    check: ["status.check.not_started"],
+    overlay: ["status.overlay.hidden"],
+    event: ["status.event.none"],
   },
+  saveStatus: ["save.idle"],
 };
 
 function escapeHtml(value) {
@@ -38,35 +44,47 @@ function diagnosticError(error) {
 }
 
 function timestamp() {
-  return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  return new Date().toLocaleTimeString(getLanguage(), { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
-function setDiagnostic(name, value) {
-  state.diagnostics[name] = value;
+/** Sets a status: a translation key, or a function returning the text (for composed ones). */
+function setDiagnostic(name, key, params) {
+  state.diagnostics[name] = [key, params];
   updateDiagnosticsUI();
 }
 
 function updateDiagnosticsUI() {
-  for (const [name, value] of Object.entries(state.diagnostics)) {
+  for (const [name, [key, params]] of Object.entries(state.diagnostics)) {
     const node = document.querySelector(`#diagnostic-${name}`);
-    if (node) node.textContent = value;
+    if (node) node.textContent = typeof key === "function" ? key() : t(key, params);
   }
+}
+
+function setSaveStatus(key, params) {
+  state.saveStatus = [key, params];
+  const node = document.querySelector("#save-status");
+  if (node) node.textContent = t(key, params);
 }
 
 function fieldSummary(field) {
   const bounds = field.bounds || {};
   const number = (value) => Math.round(Number(value) || 0);
-  const mode = field.text != null ? "full text" : `paragraph ${field.paragraph ? field.paragraph.text.length : "?"} chars`;
-  return `${field.role || "unknown role"} · ${field.length} chars · ${mode} · ${number(bounds.x)},${number(bounds.y)} ${number(bounds.width)}×${number(bounds.height)}`;
+  const mode = field.text != null ? t("status.field.full_text") : t("status.field.paragraph", { length: field.paragraph ? field.paragraph.text.length : "?" });
+  return t("status.field.summary", {
+    role: field.role || t("status.field.role_unknown"),
+    length: field.length,
+    mode,
+    bounds: `${number(bounds.x)},${number(bounds.y)} ${number(bounds.width)}×${number(bounds.height)}`,
+  });
 }
 
 function renderSettings() {
   app.innerHTML = `
     <main class="settings-shell">
       <section class="hero">
-        <div class="eyebrow"><span class="live-dot"></span> MACOS MVP</div>
-        <h1>Write with a second pair of eyes.</h1>
-        <p class="hero-copy">Emendo watches the focused text field, checks it after a short pause, and brings suggestions back to you in a small floating card.</p>
+        <div class="eyebrow"><span class="live-dot"></span> <span data-i18n="settings.eyebrow"></span></div>
+        <h1 data-i18n="settings.title"></h1>
+        <p class="hero-copy" data-i18n="settings.intro"></p>
       </section>
 
       <section class="card permission-card">
@@ -74,71 +92,76 @@ function renderSettings() {
         <div class="card-content">
           <div class="card-heading-row">
             <div>
-              <h2>Accessibility access</h2>
-              <p id="permission-copy">Checking macOS permissions…</p>
+              <h2 data-i18n="permission.title"></h2>
+              <p id="permission-copy" data-i18n="permission.checking"></p>
               <p id="process-path" class="process-path"></p>
             </div>
-            <span id="permission-badge" class="badge">Checking</span>
+            <span id="permission-badge" class="badge" data-i18n="permission.badge.checking"></span>
           </div>
-          <button id="permission-button" class="button secondary">Open Accessibility Settings</button>
+          <button id="permission-button" class="button secondary" data-i18n="permission.open_settings"></button>
         </div>
       </section>
 
       <section class="card">
-        <div class="section-label">LANGUAGE BACKEND</div>
+        <div class="section-label" data-i18n="interface.label"></div>
+        <label><span data-i18n="interface.language"></span><select id="language-select"></select></label>
+      </section>
+
+      <section class="card">
+        <div class="section-label" data-i18n="backend.label"></div>
         <form id="config-form" class="config-form">
-          <label>OpenAI-compatible base URL<input name="base_url" type="url" required /></label>
-          <label>Model ID <span class="muted">empty: use the server's first model</span><input name="model" type="text" placeholder="Automatic" /></label>
-          <label>API key <span class="muted">optional for local or trusted endpoints</span><input name="api_key" type="password" autocomplete="off" placeholder="Not stored in logs" /></label>
+          <label><span data-i18n="backend.base_url"></span><input name="base_url" type="url" required /></label>
+          <label><span data-i18n="backend.model"></span> <span class="muted" data-i18n="backend.model.hint"></span><input name="model" type="text" data-i18n-placeholder="backend.model.placeholder" /></label>
+          <label><span data-i18n="backend.api_key"></span> <span class="muted" data-i18n="backend.api_key.hint"></span><input name="api_key" type="password" autocomplete="off" data-i18n-placeholder="backend.api_key.placeholder" /></label>
           <div class="form-row">
-            <label>Debounce (ms)<input name="debounce_ms" type="number" min="200" max="2000" step="50" /></label>
-            <label>Temperature<input name="temperature" type="number" min="0" max="1" step="0.1" /></label>
+            <label><span data-i18n="backend.debounce"></span><input name="debounce_ms" type="number" min="200" max="2000" step="50" /></label>
+            <label><span data-i18n="backend.temperature"></span><input name="temperature" type="number" min="0" max="1" step="0.1" /></label>
           </div>
           <fieldset class="categories">
-            <legend>LanguageTool <span class="muted">optional — fast rule-based spelling and grammar check (German, English) alongside the model</span></legend>
-            <label class="toggle"><input name="languagetool_enabled" type="checkbox" /> Use LanguageTool</label>
-            <label>Server URL <span class="muted">e.g. http://host:8010</span><input name="languagetool_url" type="url" placeholder="http://localhost:8010" /></label>
-            <label>Dictionary <span class="muted">one word per line — names and terms LanguageTool should not flag as misspelled</span><textarea name="dictionary" rows="4" spellcheck="false" placeholder="Thünen"></textarea></label>
+            <legend><span data-i18n="languagetool.legend"></span> <span class="muted" data-i18n="languagetool.hint"></span></legend>
+            <label class="toggle"><input name="languagetool_enabled" type="checkbox" /> <span data-i18n="languagetool.enable"></span></label>
+            <label><span data-i18n="languagetool.url"></span> <span class="muted" data-i18n="languagetool.url.hint"></span><input name="languagetool_url" type="url" placeholder="http://localhost:8010" /></label>
+            <label><span data-i18n="dictionary.label"></span> <span class="muted" data-i18n="dictionary.hint"></span><textarea name="dictionary" rows="4" spellcheck="false" placeholder="Thünen"></textarea></label>
           </fieldset>
           <fieldset class="categories">
-            <legend>Categories <span class="muted">what the model checks for — each prompt is sent to the model</span></legend>
+            <legend><span data-i18n="categories.legend"></span> <span class="muted" data-i18n="categories.hint"></span></legend>
             <div id="category-list" class="category-list"></div>
-            <button id="add-category" class="button secondary" type="button">Add category</button>
+            <button id="add-category" class="button secondary" type="button" data-i18n="categories.add"></button>
           </fieldset>
           <fieldset class="categories">
-            <legend>Excluded apps <span class="muted">Emendo never reads text in these apps</span></legend>
+            <legend><span data-i18n="excluded.legend"></span> <span class="muted" data-i18n="excluded.hint"></span></legend>
             <div id="excluded-list" class="excluded-list"></div>
-            <p class="muted">To turn Emendo off in another app, open that app and choose “Turn Off Emendo in …” from the menu-bar icon.</p>
+            <p class="muted" data-i18n="excluded.help"></p>
           </fieldset>
           <div class="form-footer">
-            <p id="save-status" class="status-copy">Settings are saved locally.</p>
-            <button class="button primary" type="submit">Save settings</button>
+            <p id="save-status" class="status-copy"></p>
+            <button class="button primary" type="submit" data-i18n="save.button"></button>
           </div>
         </form>
       </section>
 
       <section class="card guide-card">
         <div>
-          <div class="section-label">QUICK TEST</div>
-          <h2>Try it in any text field</h2>
-          <p>After granting access, open Notes, TextEdit, or a browser text box and type a sentence with an error. Emendo will appear when the backend responds.</p>
+          <div class="section-label" data-i18n="guide.label"></div>
+          <h2 data-i18n="guide.title"></h2>
+          <p data-i18n="guide.copy"></p>
         </div>
-        <div class="shortcut">⌘ <span>+</span> type</div>
+        <div class="shortcut">⌘ <span>+</span> <span data-i18n="guide.type"></span></div>
       </section>
 
       <section class="card diagnostics-card">
-        <div class="section-label">DEBUG STATUS</div>
-        <h2>Monitor pipeline</h2>
-        <p class="diagnostics-copy">These statuses show where a check stops. Typed text is never displayed here.</p>
+        <div class="section-label" data-i18n="diagnostics.label"></div>
+        <h2 data-i18n="diagnostics.title"></h2>
+        <p class="diagnostics-copy" data-i18n="diagnostics.copy"></p>
         <dl class="diagnostics-grid">
-          <div><dt>Focused field</dt><dd id="diagnostic-field">Waiting</dd></div>
-          <div><dt>Field event</dt><dd id="diagnostic-event">Waiting</dd></div>
-          <div><dt>Language check</dt><dd id="diagnostic-check">Not started</dd></div>
-          <div><dt>Floating card</dt><dd id="diagnostic-overlay">Hidden</dd></div>
+          <div><dt data-i18n="diagnostics.field"></dt><dd id="diagnostic-field"></dd></div>
+          <div><dt data-i18n="diagnostics.event"></dt><dd id="diagnostic-event"></dd></div>
+          <div><dt data-i18n="diagnostics.check"></dt><dd id="diagnostic-check"></dd></div>
+          <div><dt data-i18n="diagnostics.overlay"></dt><dd id="diagnostic-overlay"></dd></div>
         </dl>
         <div class="diagnostics-actions">
-          <button id="test-overlay-button" class="button secondary" type="button">Test floating card</button>
-          <span>Opens a suggestion card at a fake word near the top-left of the screen.</span>
+          <button id="test-overlay-button" class="button secondary" type="button" data-i18n="diagnostics.test"></button>
+          <span data-i18n="diagnostics.test.hint"></span>
         </div>
       </section>
     </main>
@@ -154,35 +177,77 @@ function renderSettings() {
   form.elements.languagetool_url.value = state.config.languagetool_url || "";
   renderDictionary();
   renderCategories(state.config.categories || []);
-  renderExcludedApps();
   form.querySelector("#excluded-list").addEventListener("click", (event) => {
     const button = event.target.closest(".remove-excluded");
     if (!button) return;
     state.config.excluded_apps = (state.config.excluded_apps || []).filter((app) => app.bundle_id !== button.dataset.id);
     renderExcludedApps();
-    document.querySelector("#save-status").textContent = "Save settings to apply.";
+    setSaveStatus("save.pending");
   });
   form.querySelector("#add-category").addEventListener("click", () => {
     const list = document.querySelector("#category-list");
     list.insertAdjacentHTML("beforeend", categoryRow({ id: "", name: "", color: "#2f9e75", prompt: "", enabled: true }));
+    translate(list.lastElementChild);
     list.lastElementChild.querySelector("[name=category-name]").focus();
   });
   form.querySelector("#category-list").addEventListener("click", (event) => {
     if (event.target.closest(".remove-category")) event.target.closest(".category-row").remove();
   });
   form.addEventListener("submit", saveSettings);
+  document.querySelector("#language-select").addEventListener("change", (event) => void changeLanguage(event.target.value));
   document.querySelector("#permission-button").addEventListener("click", () => invoke("open_accessibility_settings"));
   document.querySelector("#test-overlay-button").addEventListener("click", testOverlay);
   void invoke("get_process_path").then((path) => {
-    const processPath = document.querySelector("#process-path");
-    if (processPath) processPath.textContent = `Current process: ${path}`;
+    state.processPath = path;
+    updateProcessPath();
   });
+  translateSettings();
+}
+
+/** Puts the settings window into the current language, keeping what the user typed. */
+function translateSettings() {
+  translate(app);
+  renderLanguageSelect();
+  renderExcludedApps();
+  updateProcessPath();
   updatePermissionUI();
   updateDiagnosticsUI();
+  setSaveStatus(...state.saveStatus);
+}
+
+function renderLanguageSelect() {
+  const select = document.querySelector("#language-select");
+  if (!select) return;
+  const options = [{ code: "", name: t("interface.system", { language: languageName(state.language.system) }) }, ...languages];
+  select.innerHTML = options.map(({ code, name }) => `<option value="${escapeHtml(code)}">${escapeHtml(name)}</option>`).join("");
+  select.value = state.language.setting;
+}
+
+async function changeLanguage(setting) {
+  const previous = state.language.setting;
+  // Before invoking: `language-changed` (to every window) may come first.
+  state.language.setting = setting;
+  try {
+    await invoke("set_language", { language: setting });
+  } catch (error) {
+    state.language.setting = previous;
+    setSaveStatus("save.failed", { error });
+    renderLanguageSelect();
+  }
+}
+
+function onLanguageChanged(code) {
+  setLanguage(code);
+  translateSettings();
+}
+
+function updateProcessPath() {
+  const node = document.querySelector("#process-path");
+  if (node && state.processPath) node.textContent = t("permission.process", { path: state.processPath });
 }
 
 async function testOverlay() {
-  setDiagnostic("overlay", "Sending fixed-position test card");
+  setDiagnostic("overlay", "status.overlay.test_sending");
   try {
     await invoke("show_overlay", {
       payload: {
@@ -192,7 +257,7 @@ async function testOverlay() {
           end: 4,
           segmentStart: 0,
           segmentText: "Test overlay",
-          message: "This is an overlay rendering test.",
+          message: t("diagnostics.test.message"),
           replacement: "Test",
           category: "debug",
         }],
@@ -202,9 +267,9 @@ async function testOverlay() {
     // As if the cursor rested on the (fake) underlined word.
     await emitTo("overlay", "underline-hover", { key: "test", rect: { x: 130, y: 130, width: 40, height: 18 } });
     state.overlayVisible = true;
-    setDiagnostic("overlay", "Fixed test request succeeded");
+    setDiagnostic("overlay", "status.overlay.test_ok");
   } catch (error) {
-    setDiagnostic("overlay", `Test failed: ${diagnosticError(error)}`);
+    setDiagnostic("overlay", "status.overlay.test_failed", { error: diagnosticError(error) });
   }
 }
 
@@ -212,23 +277,21 @@ function updatePermissionUI() {
   const badge = document.querySelector("#permission-badge");
   const copy = document.querySelector("#permission-copy");
   if (!badge || !copy) return;
-  badge.textContent = state.accessibility ? "Connected" : "Needs access";
+  badge.textContent = t(state.accessibility ? "permission.badge.granted" : "permission.badge.missing");
   badge.className = `badge ${state.accessibility ? "success" : "warning"}`;
-  copy.textContent = state.accessibility
-    ? "Emendo can read and update focused text fields."
-    : "macOS requires permission before another app's text can be inspected.";
+  copy.textContent = t(state.accessibility ? "permission.granted" : "permission.missing");
 }
 
 function categoryRow(category) {
   return `
     <div class="category-row" data-id="${escapeHtml(category.id)}">
       <div class="category-head">
-        <input name="category-color" type="color" value="${escapeHtml(category.color)}" aria-label="Colour" />
-        <input name="category-name" type="text" value="${escapeHtml(category.name)}" placeholder="Name, e.g. Inclusive language" aria-label="Name" />
-        <label class="toggle"><input name="category-enabled" type="checkbox" ${category.enabled ? "checked" : ""} /> On</label>
-        <button class="remove-category" type="button" aria-label="Remove category" title="Remove category">×</button>
+        <input name="category-color" type="color" value="${escapeHtml(category.color)}" data-i18n-aria-label="category.color" />
+        <input name="category-name" type="text" value="${escapeHtml(category.name)}" data-i18n-placeholder="category.name.placeholder" data-i18n-aria-label="category.name" />
+        <label class="toggle"><input name="category-enabled" type="checkbox" ${category.enabled ? "checked" : ""} /> <span data-i18n="category.enabled"></span></label>
+        <button class="remove-category" type="button" data-i18n-aria-label="category.remove" data-i18n-title="category.remove">×</button>
       </div>
-      <textarea name="category-prompt" rows="2" placeholder="What should the model flag in this category?" aria-label="Prompt">${escapeHtml(category.prompt)}</textarea>
+      <textarea name="category-prompt" rows="2" data-i18n-placeholder="category.prompt.placeholder" data-i18n-aria-label="category.prompt">${escapeHtml(category.prompt)}</textarea>
     </div>`;
 }
 
@@ -241,9 +304,9 @@ function renderExcludedApps() {
         <div class="excluded-row">
           <span class="excluded-name">${escapeHtml(app.name)}</span>
           <span class="excluded-id">${escapeHtml(app.bundle_id)}</span>
-          <button class="remove-excluded remove-category" type="button" data-id="${escapeHtml(app.bundle_id)}" aria-label="Turn Emendo back on in ${escapeHtml(app.name)}" title="Turn Emendo back on">×</button>
+          <button class="remove-excluded remove-category" type="button" data-id="${escapeHtml(app.bundle_id)}" aria-label="${escapeHtml(t("excluded.remove", { app: app.name }))}" title="${escapeHtml(t("excluded.remove.title"))}">×</button>
         </div>`).join("")
-    : `<p class="muted">No apps excluded.</p>`;
+    : `<p class="muted">${escapeHtml(t("excluded.none"))}</p>`;
 }
 
 function renderDictionary() {
@@ -252,7 +315,9 @@ function renderDictionary() {
 }
 
 function renderCategories(categories) {
-  document.querySelector("#category-list").innerHTML = categories.map(categoryRow).join("");
+  const list = document.querySelector("#category-list");
+  list.innerHTML = categories.map(categoryRow).join("");
+  translate(list);
 }
 
 function slugify(name) {
@@ -297,6 +362,8 @@ async function saveSettings(event) {
     categories: readCategories(form),
     // Managed in the list above and from the menu bar, not by form fields.
     excluded_apps: state.config.excluded_apps || [],
+    // Switched right away by its own menu, not on saving.
+    language: state.language.setting,
   };
   try {
     state.config = await invoke("save_config", { config: next });
@@ -306,9 +373,9 @@ async function saveSettings(event) {
     // Results of the old configuration no longer match the fingerprint.
     await refreshFingerprint();
     checker.clearCache();
-    document.querySelector("#save-status").textContent = "Saved. The monitor will use these settings on the next check.";
+    setSaveStatus("save.done");
   } catch (error) {
-    document.querySelector("#save-status").textContent = `Could not save: ${error}`;
+    setSaveStatus("save.failed", { error });
   }
 }
 
@@ -453,7 +520,7 @@ function categoryLabel(id, categories = [], source) {
   const category = categories.find((c) => c.id === id);
   const color = category?.color || "#8ba69f";
   const via = source === "languagetool" ? `<span class="suggestion-source">LanguageTool</span>` : "";
-  return `<div class="suggestion-meta"><span class="category-dot" style="background:${escapeHtml(color)}"></span>${escapeHtml(category?.name || id || "Writing")}${via}</div>`;
+  return `<div class="suggestion-meta"><span class="category-dot" style="background:${escapeHtml(color)}"></span>${escapeHtml(category?.name || id || t("category.fallback"))}${via}</div>`;
 }
 
 function issuesOf(data) {
@@ -520,7 +587,7 @@ function renderOverlayState() {
   }
   const listed = anchored ? [anchored] : [];
   const explanations = listed.map((issue) => overlay.explanations.get(explanationKey(issue)));
-  const signature = JSON.stringify({ listed, categories: data.categories, explanations });
+  const signature = JSON.stringify({ listed, categories: data.categories, explanations, language: getLanguage() });
   if (signature === overlay.renderedSignature) return;
   overlay.renderedSignature = signature;
   card.innerHTML = `
@@ -532,14 +599,14 @@ function renderOverlayState() {
           <li class="suggestion">
             ${categoryLabel(issue.category, data.categories, issue.source)}
             ${issue.replacement != null ? `
-              <button class="replacement" data-index="${index}" type="button" title="Apply suggestion">
+              <button class="replacement" data-index="${index}" type="button" title="${escapeHtml(t("overlay.apply"))}">
                 ${original.trim() ? `<del>${escapeHtml(original)}</del>` : ""}
-                <ins>${escapeHtml(issue.replacement) || "<em>remove</em>"}</ins>
+                <ins>${escapeHtml(issue.replacement) || `<em>${escapeHtml(t("overlay.remove"))}</em>`}</ins>
               </button>` : ""}
-            ${message === null ? `<p class="explaining" aria-label="Loading explanation"></p>` : message ? `<p>${escapeHtml(message)}</p>` : ""}
+            ${message === null ? `<p class="explaining" aria-label="${escapeHtml(t("overlay.explaining"))}"></p>` : message ? `<p>${escapeHtml(message)}</p>` : ""}
             <div class="suggestion-actions">
-              <button class="ignore" data-index="${index}" type="button">Ignore</button>
-              ${issue.spelling ? `<button class="add-word" data-index="${index}" type="button">Add to dictionary</button>` : ""}
+              <button class="ignore" data-index="${index}" type="button">${escapeHtml(t("overlay.ignore"))}</button>
+              ${issue.spelling ? `<button class="add-word" data-index="${index}" type="button">${escapeHtml(t("overlay.add_word"))}</button>` : ""}
             </div>
           </li>`;
       }).join("")}
@@ -618,10 +685,13 @@ async function publishOverlay() {
   publishDocumentState(field && view?.hasText ? view : null);
   const stats = checker.stats();
   const lt = stats.languageTool;
-  const ltStatus = lt ? ` · LanguageTool ${lt.error ? `failed: ${diagnosticError(lt.error)}` : `${lt.pending} checking · ${lt.verifying} judging words · ${lt.cached} cached`}` : "";
-  setDiagnostic("check", view ? `${view.issues.length} issue(s) · ${stats.segments} segments · ${stats.pending} checking · ${stats.cached} cached${view.error ? ` · ${diagnosticError(view.error)}` : ""}${ltStatus}` : "Waiting for a focused field");
+  setDiagnostic("check", view ? () => [
+    t("status.check.summary", { issues: t("status.check.issues", { count: view.issues.length }), segments: stats.segments, pending: stats.pending, cached: stats.cached }),
+    view.error && diagnosticError(view.error),
+    lt && (lt.error ? t("status.check.languagetool_failed", { error: diagnosticError(lt.error) }) : t("status.check.languagetool", lt)),
+  ].filter(Boolean).join(" · ") : "status.check.waiting");
   if (!field || !view || !view.hasText) {
-    if (state.overlayVisible) await hideOverlay("Hidden (no text)");
+    if (state.overlayVisible) await hideOverlay("status.overlay.hidden_no_text");
     return;
   }
   const categories = state.config?.categories || [];
@@ -635,9 +705,9 @@ async function publishOverlay() {
       await invoke("show_overlay", { payload });
       state.overlayVisible = true;
       state.lastPublished = signature;
-      setDiagnostic("overlay", `Showing ${view.issues.length} issue(s)`);
+      setDiagnostic("overlay", "status.overlay.showing", { count: view.issues.length });
     } catch (error) {
-      setDiagnostic("overlay", `Show failed: ${diagnosticError(error)}`);
+      setDiagnostic("overlay", "status.overlay.show_failed", { error: diagnosticError(error) });
     }
   }
   // After show_overlay: the underlines are laid out over the field it
@@ -649,6 +719,7 @@ async function publishOverlay() {
   }
 }
 
+/** `reason`: translation key of the status to show. */
 async function hideOverlay(reason) {
   state.overlayVisible = false;
   state.lastUnderlines = "";
@@ -656,7 +727,7 @@ async function hideOverlay(reason) {
     await invoke("hide_overlay");
     setDiagnostic("overlay", reason);
   } catch (error) {
-    setDiagnostic("overlay", `Hide failed: ${diagnosticError(error)}`);
+    setDiagnostic("overlay", "status.overlay.hide_failed", { error: diagnosticError(error) });
   }
 }
 
@@ -681,7 +752,7 @@ async function setPaused(paused) {
     publishDocumentState(null);
     checker.reset();
     await invoke("set_underlines", { spans: [] }).catch(() => {});
-    await hideOverlay("Paused");
+    await hideOverlay("status.overlay.paused");
   } else {
     void invoke("refresh_field");
   }
@@ -690,11 +761,11 @@ async function setPaused(paused) {
 function onFieldUpdate(field) {
   state.latestField = field;
   if (state.paused) return;
-  setDiagnostic("event", `Received at ${timestamp()}`);
-  setDiagnostic("field", fieldSummary(field));
+  setDiagnostic("event", "status.event.received", { time: timestamp() });
+  setDiagnostic("field", () => fieldSummary(field));
   if (field.secure || !field.length) {
     checker.reset();
-    void hideOverlay(field.secure ? "Hidden (secure field)" : "Hidden (empty field)");
+    void hideOverlay(field.secure ? "status.overlay.hidden_secure" : "status.overlay.hidden_empty");
     return;
   }
   checker.update(field);
@@ -707,12 +778,12 @@ async function initMain() {
       state.latestField = null;
       checker.reset();
       publishDocumentState(null);
-      setDiagnostic("field", "No eligible focused field");
-      setDiagnostic("event", `Focus cleared at ${timestamp()}`);
-      void hideOverlay("Hidden after focus change");
+      setDiagnostic("field", "status.field.none");
+      setDiagnostic("event", "status.event.focus_cleared", { time: timestamp() });
+      void hideOverlay("status.overlay.hidden_focus");
     }),
     listen("check-document", () => {
-      checker.checkWholeDocument().catch((error) => setDiagnostic("check", `Reading document failed: ${diagnosticError(error)}`));
+      checker.checkWholeDocument().catch((error) => setDiagnostic("check", "status.check.read_failed", { error: diagnosticError(error) }));
     }),
     listen("check-partial", ({ payload }) => checker.partial(payload)),
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
@@ -730,10 +801,12 @@ async function initMain() {
       state.accessibility = Boolean(payload);
       updatePermissionUI();
     }),
-    listen("overlay-ready", () => setDiagnostic("overlay", "Webview ready")),
-    listen("overlay-rendered", ({ payload }) => setDiagnostic("overlay", `Rendered ${payload.issueCount || 0} issue(s)`)),
+    listen("overlay-ready", () => setDiagnostic("overlay", "status.overlay.ready")),
+    listen("overlay-rendered", ({ payload }) => setDiagnostic("overlay", "status.overlay.rendered", { count: payload.issueCount || 0 })),
+    listen("language-changed", ({ payload }) => onLanguageChanged(payload)),
   ];
   await Promise.all(listeners);
+  await loadLanguage();
   state.config = await invoke("get_config");
   checker.setDictionary(state.config.dictionary || []);
   state.accessibility = await invoke("get_accessibility_status");
@@ -750,8 +823,19 @@ async function initMain() {
   void invoke("refresh_field");
 }
 
+async function loadLanguage() {
+  const { setting, resolved, system } = await invoke("get_language");
+  state.language = { setting, system };
+  setLanguage(resolved);
+}
+
 async function initOverlay() {
   await Promise.all([
+    listen("language-changed", ({ payload }) => {
+      setLanguage(payload);
+      renderOverlayState();
+      void fitExpandedCard();
+    }),
     listen("overlay-state", ({ payload }) => {
       state.overlay = payload;
       renderOverlayState();
@@ -775,6 +859,8 @@ async function initOverlay() {
       app.dataset.direction = payload;
     }),
   ]);
+  await loadLanguage();
+  renderOverlayState();
   void emit("overlay-ready");
 }
 

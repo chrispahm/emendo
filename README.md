@@ -40,6 +40,7 @@ With Vite running, open the overlay with mock data and no Tauri/Accessibility in
 - `http://127.0.0.1:1420/?window=overlay` — the card of an underlined word on a fake field (`&anchor=2` for another suggestion)
 - `…&dir=up` — card opening upwards
 - `http://127.0.0.1:1420/?window=main` — settings window
+- `…&lang=de` — either window in German
 
 ### Build folder and iCloud
 
@@ -66,6 +67,14 @@ Emendo is a menu-bar app (no Dock icon, `LSUIElement`). A dot on the icon tells 
 The status is worked out natively (`tray_view()` in `lib.rs`, unit-tested) from the outcome of every model and LanguageTool request. When nothing was checked for a minute, or every 15 s while a server is unreachable, Emendo asks the server whether it still answers (`GET /models`, LanguageTool's `/v2/languages`), so the dot turns red when the server goes down while you are not typing and green again when it is back. A probe only clears connection errors; an error from a real request (e.g. an unknown model) stays until a request succeeds. The icon stays a template image that macOS tints for light and dark menu bars; the dot is a small view added to the status item's button. The tooltip names the error.
 
 The menu shows the current state as text (checking, document progress, paused, off in this app, missing Accessibility access, server not reachable) and offers *Check Whole Document* (for long documents of which only the part on screen is checked), *Pause/Resume Checking*, *Turn Off Emendo in <app>* (permanently, or *for 1 Hour*) for the app in front, *Settings…* and *Quit Emendo*. Excluded apps are listed in the settings; Emendo never reads text in them. Terminals, code editors and password managers are excluded by default. Closing the settings window only hides it. On a start without Accessibility access the settings open automatically.
+
+## Languages
+
+The UI (settings, suggestion card, menu bar) is in English and German. By default it follows the system's preferred languages (first one Emendo has, else English); the settings window has a language menu that switches all windows and the menu bar at once. All strings live in one JSON file per language in `src/locales/`, which both the frontend (`src/i18n.js`) and the native side (`src-tauri/src/i18n.rs`, menu bar and error messages) read; missing keys fall back to English. A value is a string with `{name}` placeholders, or plural forms by `Intl.PluralRules` category (`{"one": …, "other": …}`, frontend only).
+
+To add a language: copy `src/locales/en.json` to `src/locales/<code>.json`, translate it, and add the file to `LOCALES` in `src-tauri/src/i18n.rs` (the frontend picks it up by itself). A unit test checks that every language has exactly the keys of `en.json`.
+
+New configurations get the default categories named and described in the UI language; existing categories are the user's and stay as they are.
 
 ## Categories and underlines
 

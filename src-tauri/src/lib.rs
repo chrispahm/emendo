@@ -16,7 +16,9 @@ macro_rules! log {
     };
 }
 
+mod i18n;
 mod platform;
+use i18n::{t, tf};
 use platform::Rect;
 
 /// Local time as `2026-10-13 09:29:01.123`.
@@ -86,6 +88,9 @@ pub struct AppConfig {
     /// (names, terms): its spelling findings for them are not shown.
     #[serde(default)]
     pub dictionary: Vec<String>,
+    /// UI language ("en", "de", …); empty follows the system's languages.
+    #[serde(default)]
+    pub language: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -135,33 +140,20 @@ fn default_true() -> bool {
     true
 }
 
+/// The categories a new configuration starts with, named and described in
+/// the UI language (they are the user's to edit from then on).
 fn default_categories() -> Vec<Category> {
-    let category = |id: &str, name: &str, color: &str, prompt: &str| Category {
+    let category = |id: &str, color: &str| Category {
         id: id.into(),
-        name: name.into(),
+        name: t(&format!("category.{id}.name")),
         color: color.into(),
-        prompt: prompt.into(),
+        prompt: t(&format!("category.{id}.prompt")),
         enabled: true,
     };
     vec![
-        category(
-            "correctness",
-            "Correctness",
-            "#e5484d",
-            "Objective errors: spelling, grammar, punctuation, wrong or missing words, agreement.",
-        ),
-        category(
-            "clarity",
-            "Clarity",
-            "#3e7bfa",
-            "Text that is harder to understand than necessary: long or nested sentences, filler words, nominal style, bureaucratic jargon, passive constructions that hide who acts. Suggest a clearer wording; you may rewrite a whole sentence.",
-        ),
-        category(
-            "style",
-            "Style & tone",
-            "#8e4ec6",
-            "Tone and consistency: inappropriate formality for the context, inconsistent terms or forms of address, needless repetition.",
-        ),
+        category("correctness", "#e5484d"),
+        category("clarity", "#3e7bfa"),
+        category("style", "#8e4ec6"),
     ]
 }
 
@@ -222,6 +214,7 @@ impl Default for AppConfig {
             languagetool_enabled: false,
             languagetool_url: String::new(),
             dictionary: Vec::new(),
+            language: String::new(),
         }
     }
 }
@@ -870,29 +863,35 @@ fn save_config(
     mut config: AppConfig,
 ) -> Result<AppConfig, String> {
     if config.base_url.trim().is_empty() {
-        return Err("The base URL is required".into());
+        return Err(t("error.base_url_required"));
     }
     let mut ids = std::collections::HashSet::new();
     for category in &config.categories {
         let valid_id = !category.id.is_empty()
             && category.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
         if !valid_id || !ids.insert(category.id.as_str()) {
-            return Err(format!("Category ids must be unique, lowercase and without spaces: {:?}", category.id));
+            return Err(tf("error.category_id", &[("id", &format!("{:?}", category.id))]));
         }
         if category.name.trim().is_empty() || category.prompt.trim().is_empty() {
-            return Err(format!("Category {:?} needs a name and a prompt", category.id));
+            return Err(tf("error.category_incomplete", &[("id", &format!("{:?}", category.id))]));
         }
     }
     if !config.categories.iter().any(|c| c.enabled) {
-        return Err("Enable at least one category".into());
+        return Err(t("error.no_category"));
     }
     if config.languagetool_enabled && config.languagetool_url.trim().is_empty() {
-        return Err("Enter the LanguageTool server URL or turn LanguageTool off".into());
+        return Err(t("error.languagetool_url"));
+    }
+    if !config.language.is_empty() && i18n::supported(&config.language).is_none() {
+        return Err(tf("error.unknown_language", &[("language", &config.language)]));
     }
     config.dictionary = normalize_dictionary(std::mem::take(&mut config.dictionary));
     write_config(&app, &config)?;
-    *state.config.lock().map_err(|_| "config mutex poisoned")? = config.clone();
+    let previous = std::mem::replace(&mut *state.config.lock().map_err(|_| "config mutex poisoned")?, config.clone());
     apply_excluded_apps(&config);
+    if previous.language != config.language {
+        apply_language(&app, &config.language);
+    }
     // Other servers, perhaps: the menu-bar status asks them anew.
     if let Ok(mut health) = state.health.lock() {
         *health = Health::default();
@@ -925,6 +924,58 @@ fn add_to_dictionary(word: String, app: AppHandle, state: State<'_, AppState>) -
     write_config(&app, &config)?;
     let _ = app.emit_to("main", "config-changed", &config);
     Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct LanguageInfo {
+    /// The setting: a language code, or empty to follow the system.
+    setting: String,
+    /// The language the UI uses.
+    resolved: &'static str,
+    /// The language the system's preferences give.
+    system: &'static str,
+}
+
+#[tauri::command]
+fn get_language(state: State<'_, AppState>) -> Result<LanguageInfo, String> {
+    let setting = state.config.lock().map_err(|_| "config mutex poisoned")?.language.clone();
+    Ok(LanguageInfo {
+        setting,
+        resolved: i18n::language(),
+        system: i18n::resolve(""),
+    })
+}
+
+/// Switches the UI language right away (empty: follow the system).
+#[tauri::command]
+fn set_language(language: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if !language.is_empty() && i18n::supported(&language).is_none() {
+        return Err(tf("error.unknown_language", &[("language", &language)]));
+    }
+    let config = {
+        let mut config = state.config.lock().map_err(|_| "config mutex poisoned")?;
+        config.language = language.clone();
+        config.clone()
+    };
+    write_config(&app, &config)?;
+    apply_language(&app, &language);
+    Ok(())
+}
+
+/// Puts the menu bar into the language for `setting` and tells the windows,
+/// which translate themselves (`language-changed`).
+fn apply_language(app: &AppHandle, setting: &str) {
+    i18n::set_language(i18n::resolve(setting));
+    if let Some(tray) = app.try_state::<Tray>() {
+        let paused = tray.paused.lock().is_ok_and(|paused| *paused);
+        let _ = tray.check_document.set_text(t("tray.check_document"));
+        let _ = tray.pause.set_text(t(if paused { "tray.resume" } else { "tray.pause" }));
+        let _ = tray.settings.set_text(t("tray.settings"));
+        let _ = tray.quit.set_text(t("tray.quit"));
+        let status = tray.app.lock().ok().and_then(|current| current.clone());
+        update_app_items(app, status);
+    }
+    let _ = app.emit("language-changed", i18n::language());
 }
 
 #[tauri::command]
@@ -1973,6 +2024,8 @@ struct Tray {
     /// "Turn Off Emendo in <app> for 1 Hour".
     app_snooze: MenuItem<Wry>,
     app: Mutex<Option<platform::AppStatus>>,
+    settings: MenuItem<Wry>,
+    quit: MenuItem<Wry>,
 }
 
 const SNOOZE_SECONDS: u64 = 60 * 60;
@@ -1991,15 +2044,28 @@ fn local_time(seconds: u64) -> String {
 fn update_app_items(app: &AppHandle, status: Option<platform::AppStatus>) {
     let tray = app.state::<Tray>();
     let (toggle, toggle_enabled, snooze, snooze_enabled) = match &status {
-        None => ("Turn Off Emendo in This App".to_string(), false, "Turn Off Emendo for 1 Hour".to_string(), false),
-        Some(s) if s.excluded => (format!("Turn On Emendo in {}", s.name), true, format!("Turn Off Emendo in {} for 1 Hour", s.name), false),
-        Some(s) if s.snoozed_until.is_some() => (
-            format!("Turn On Emendo in {}", s.name),
+        None => (t("tray.off_in_this_app"), false, t("tray.off_for_hour"), false),
+        Some(s) if s.excluded => (
+            tf("tray.on_in_app", &[("app", &s.name)]),
             true,
-            format!("Off in {} until {}", s.name, local_time(s.snoozed_until.unwrap_or_default())),
+            tf("tray.off_in_app_for_hour", &[("app", &s.name)]),
             false,
         ),
-        Some(s) => (format!("Turn Off Emendo in {}", s.name), true, format!("Turn Off Emendo in {} for 1 Hour", s.name), true),
+        Some(s) if s.snoozed_until.is_some() => (
+            tf("tray.on_in_app", &[("app", &s.name)]),
+            true,
+            tf(
+                "tray.status.off_in_app_until",
+                &[("app", &s.name), ("time", &local_time(s.snoozed_until.unwrap_or_default()))],
+            ),
+            false,
+        ),
+        Some(s) => (
+            tf("tray.off_in_app", &[("app", &s.name)]),
+            true,
+            tf("tray.off_in_app_for_hour", &[("app", &s.name)]),
+            true,
+        ),
     };
     let _ = tray.app_toggle.set_text(toggle);
     let _ = tray.app_toggle.set_enabled(toggle_enabled);
@@ -2089,13 +2155,13 @@ fn show_settings(app: &AppHandle) {
 }
 
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
-    let status = MenuItem::with_id(app, "status", "Starting…", false, None::<&str>)?;
-    let check_document = MenuItem::with_id(app, "check_document", "Check Whole Document", false, None::<&str>)?;
-    let pause = MenuItem::with_id(app, "pause", "Pause Checking", true, None::<&str>)?;
-    let app_toggle = MenuItem::with_id(app, "app_toggle", "Turn Off Emendo in This App", false, None::<&str>)?;
-    let app_snooze = MenuItem::with_id(app, "app_snooze", "Turn Off Emendo for 1 Hour", false, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Emendo", true, Some("CmdOrCtrl+Q"))?;
+    let status = MenuItem::with_id(app, "status", t("tray.starting"), false, None::<&str>)?;
+    let check_document = MenuItem::with_id(app, "check_document", t("tray.check_document"), false, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", t("tray.pause"), true, None::<&str>)?;
+    let app_toggle = MenuItem::with_id(app, "app_toggle", t("tray.off_in_this_app"), false, None::<&str>)?;
+    let app_snooze = MenuItem::with_id(app, "app_snooze", t("tray.off_for_hour"), false, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", t("tray.settings"), true, Some("CmdOrCtrl+,"))?;
+    let quit = MenuItem::with_id(app, "quit", t("tray.quit"), true, Some("CmdOrCtrl+Q"))?;
     let menu = Menu::with_items(
         app,
         &[
@@ -2127,7 +2193,7 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
                 };
                 let _ = tray
                     .pause
-                    .set_text(if paused { "Resume Checking" } else { "Pause Checking" });
+                    .set_text(t(if paused { "tray.resume" } else { "tray.pause" }));
                 let _ = app.emit_to("main", "pause-changed", paused);
             }
             "check_document" => {
@@ -2148,6 +2214,8 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         app_toggle,
         app_snooze,
         app: Mutex::new(None),
+        settings,
+        quit,
     });
     Ok(())
 }
@@ -2197,33 +2265,37 @@ fn tray_view(inputs: &TrayInputs) -> TrayView {
     use platform::StatusDot::{Green, Red};
     let off_in_app = inputs.app.as_ref().and_then(|app| {
         if app.excluded {
-            Some(format!("Off in {}", app.name))
+            Some(tf("tray.status.off_in_app", &[("app", &app.name)]))
         } else {
             app.snoozed_until
                 .filter(|until| *until > inputs.now)
-                .map(|until| format!("Off in {} until {}", app.name, local_time(until)))
+                .map(|until| tf("tray.status.off_in_app_until", &[("app", &app.name), ("time", &local_time(until))]))
         }
     });
     let (status, detail, dot) = if inputs.paused {
-        ("Checking paused".to_string(), None, None)
+        (t("tray.status.paused"), None, None)
     } else if let Some(off) = off_in_app {
         (off, None, None)
     } else if !inputs.accessibility {
-        ("Needs Accessibility access".to_string(), None, Some(Red))
+        (t("tray.status.needs_access"), None, Some(Red))
     } else if let Reach::Unreachable(error) = &inputs.model {
-        ("Language server not reachable".to_string(), Some(error.clone()), Some(Red))
+        (t("tray.status.model_unreachable"), Some(error.clone()), Some(Red))
     } else if let Reach::Failed(error) = &inputs.model {
-        ("Language server error".to_string(), Some(error.clone()), Some(Red))
+        (t("tray.status.model_error"), Some(error.clone()), Some(Red))
     } else if let Some(Reach::Unreachable(error)) = &inputs.languagetool {
-        ("LanguageTool not reachable".to_string(), Some(error.clone()), Some(Red))
+        (t("tray.status.languagetool_unreachable"), Some(error.clone()), Some(Red))
     } else if let Some(Reach::Failed(error)) = &inputs.languagetool {
-        ("LanguageTool error".to_string(), Some(error.clone()), Some(Red))
+        (t("tray.status.languagetool_error"), Some(error.clone()), Some(Red))
     } else if inputs.model == Reach::Unknown {
-        ("Connecting to the language server…".to_string(), None, None)
+        (t("tray.status.connecting"), None, None)
     } else if let Some((done, total)) = inputs.document.progress.filter(|(done, total)| done < total) {
-        (format!("Checking document… {done}/{total}"), None, Some(Green))
+        (
+            tf("tray.status.checking_document", &[("done", &done.to_string()), ("total", &total.to_string())]),
+            None,
+            Some(Green),
+        )
     } else {
-        ("Checking as you type".to_string(), None, Some(Green))
+        (t("tray.status.checking"), None, Some(Green))
     };
     let tooltip = match detail {
         Some(detail) => format!("Emendo: {status}\n{}", detail.chars().take(200).collect::<String>()),
@@ -2276,10 +2348,10 @@ async fn probe(client: &Client, url: String, api_key: String) -> Reach {
         request = request.bearer_auth(api_key.trim());
     }
     match request.send().await {
-        Err(error) => Reach::Unreachable(format!("Server not reachable: {error}")),
+        Err(error) => Reach::Unreachable(tf("tray.probe.unreachable", &[("error", &error.to_string())])),
         // A server without the list still answered.
         Ok(response) if response.status().is_success() || response.status() == reqwest::StatusCode::NOT_FOUND => Reach::Ok,
-        Ok(response) => Reach::Failed(format!("Server returned {}", response.status())),
+        Ok(response) => Reach::Failed(tf("tray.probe.status", &[("status", &response.status().to_string())])),
     }
 }
 
@@ -2385,6 +2457,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            get_language,
+            set_language,
             add_to_dictionary,
             get_accessibility_status,
             get_process_path,
@@ -2408,7 +2482,10 @@ pub fn run() {
             refresh_field,
         ])
         .setup(|app| {
+            // Before loading: a new configuration's categories are named in it.
+            i18n::set_language(i18n::resolve(""));
             let config = load_config(&app.handle());
+            i18n::set_language(i18n::resolve(&config.language));
             apply_excluded_apps(&config);
             *app.state::<AppState>()
                 .config
