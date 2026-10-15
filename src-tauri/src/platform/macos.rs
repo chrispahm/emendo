@@ -478,6 +478,9 @@ fn app_blocked(pid: i32) -> bool {
 /// Windows (pid, window hash) already searched for lazily built documents.
 static WOKEN: Mutex<Vec<(i32, usize)>> = Mutex::new(Vec::new());
 
+/// Apps already asked to expose their web content to accessibility clients.
+static EXPOSED: Mutex<Vec<i32>> = Mutex::new(Vec::new());
+
 pub fn resend_focused_field() {
     RESEND.store(true, Ordering::Relaxed);
 }
@@ -1103,6 +1106,33 @@ fn wake_lazy_documents(focused: &AxElement) {
     }
 }
 
+/// Electron apps build the accessibility tree of their web content only for a
+/// client that sets `AXManualAccessibility` on the app (since Electron 44 /
+/// Chromium 152 a plain query no longer turns it on). Without it the window
+/// holds a dozen bare containers and nothing has focus. Asked once per process;
+/// apps that do not know the attribute just refuse it.
+fn expose_web_content(pid: i32) {
+    {
+        let Ok(mut exposed) = EXPOSED.lock() else { return };
+        if exposed.contains(&pid) {
+            return;
+        }
+        exposed.push(pid);
+        if exposed.len() > 64 {
+            exposed.remove(0);
+        }
+    }
+    let app = unsafe { AXUIElementCreateApplication(pid) };
+    if app.is_null() {
+        return;
+    }
+    let app = AxElement(app);
+    if app.has("AXManualAccessibility") {
+        let result = app.set("AXManualAccessibility", CFBoolean::true_value().as_CFTypeRef());
+        log!("[emendo] exposed web content pid={pid} result={result}");
+    }
+}
+
 /// Whether a field label, placeholder or id names a user name, e-mail address,
 /// password or one-time code.
 fn login_label(label: &str) -> bool {
@@ -1271,6 +1301,9 @@ pub fn start_monitor(
                 last_text = None;
             }
             // In apps the user turned Emendo off in, not even the text is read.
+            if let Some(pid) = frontmost_pid().filter(|pid| !app_blocked(*pid)) {
+                expose_web_content(pid);
+            }
             let focused = focused_element().filter(|element| !element.pid().is_some_and(app_blocked));
             let current = focused.as_ref().and_then(snapshot);
             if current.is_none() {
