@@ -691,6 +691,20 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       };
     },
 
+    /**
+     * Whether the suggestions for the field's `start..end` are all in, for
+     * the rewrite card's "Improve": "done", "checking", or "failed" (part of
+     * it could not be checked).
+     */
+    coverage(start, end) {
+      if (!doc) return "failed";
+      const inside = doc.segments.filter((s) => isCheckable(s.text) && s.start < end && start < s.start + s.text.length);
+      if (inside.some((s) => !cached(s.text) && failed.has(s.text))) return "failed";
+      const ltOpen = (text) => ltFingerprint && Date.now() >= ltPausedUntil && !ltCache.has(ltKey(text));
+      if (inside.some((s) => !cached(s.text) || ltOpen(s.text) || verifyPending.has(s.text))) return "checking";
+      return "done";
+    },
+
     stats() {
       return {
         segments: doc?.segments.length ?? 0,

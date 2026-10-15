@@ -76,6 +76,10 @@ pub struct FieldSnapshot {
     pub text: Option<String>,
     /// Caret position (UTF-16), when known.
     pub caret: Option<usize>,
+    /// The selected range, when text is selected (not just a caret).
+    pub selection: Option<TextRange>,
+    /// The selected text, for selections up to `SELECTION_LIMIT` units.
+    pub selected_text: Option<String>,
     /// The paragraph containing the caret.
     pub paragraph: Option<Segment>,
     /// The text shown on screen, when the app can tell. Checks follow it, so
@@ -84,6 +88,9 @@ pub struct FieldSnapshot {
     /// Large fields (no `text`): the whole paragraphs around `visible`.
     pub visible_text: Option<Segment>,
 }
+
+/// Longest selection (UTF-16 units) whose text is read for the rewrite card.
+pub const SELECTION_LIMIT: usize = 20_000;
 
 /// The app in front, for the menu-bar entries "Turn off Emendo in …".
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -135,6 +142,10 @@ mod unsupported {
     pub fn snooze_app(_bundle_id: &str, _seconds: u64) {}
     pub fn unsnooze_app(_bundle_id: &str) {}
     pub fn make_overlay_panel(_ns_window: *mut std::ffi::c_void) {}
+    pub fn set_overlay_keyable(_ns_window: *mut std::ffi::c_void, _keyable: bool) {}
+    pub fn copy_text(_text: &str) -> Result<(), String> {
+        Err("Copying is not implemented for this platform yet".into())
+    }
     pub fn set_status_dot(_dot: Option<StatusDot>) {}
     pub fn resend_focused_field() {}
     pub fn overlay_panel_state(_ns_window: *mut std::ffi::c_void) -> String {
@@ -164,6 +175,10 @@ mod unsupported {
         Vec::new()
     }
     pub fn start_scroll_watch() {}
+    pub fn set_click_target(_rect: Option<Rect>) {}
+    pub fn take_handle_click() -> bool {
+        false
+    }
     pub fn raise_panel_level(_ns_window: *mut std::ffi::c_void) {}
     pub fn watch_app_activation(_on_activate: impl Fn(i32) + Send + Sync + 'static) {}
     pub fn target_pid() -> Option<i32> {

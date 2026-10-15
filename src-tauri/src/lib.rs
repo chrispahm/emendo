@@ -91,6 +91,48 @@ pub struct AppConfig {
     /// UI language ("en", "de", …); empty follows the system's languages.
     #[serde(default)]
     pub language: String,
+    /// What the rewrite card at a selection offers next to *Improve*.
+    #[serde(default = "default_rewrite_modes")]
+    pub rewrite_modes: Vec<RewriteMode>,
+    /// The tab the rewrite card opens with: "improve" or a mode id.
+    #[serde(default = "default_action")]
+    pub default_action: String,
+    /// Target language last chosen for modes with `{language}` (e.g.
+    /// "en-US"); empty picks one from the selected text.
+    #[serde(default)]
+    pub translate_language: String,
+}
+
+/// A way to rewrite the selected text, e.g. "shorten". `prompt` tells the
+/// model what to do; `{language}` in it is replaced by the target language
+/// the user picks in the card.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RewriteMode {
+    pub id: String,
+    pub name: String,
+    pub prompt: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// The built-in tab that applies the existing suggestions (no model call).
+const IMPROVE: &str = "improve";
+
+fn default_action() -> String {
+    IMPROVE.into()
+}
+
+/// The modes a new configuration starts with, in the UI language.
+fn default_rewrite_modes() -> Vec<RewriteMode> {
+    ["rephrase", "translate", "shorten", "friendly", "formal"]
+        .into_iter()
+        .map(|id| RewriteMode {
+            id: id.into(),
+            name: t(&format!("rewrite.{id}.name")),
+            prompt: t(&format!("rewrite.{id}.prompt")),
+            enabled: true,
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -215,6 +257,9 @@ impl Default for AppConfig {
             languagetool_url: String::new(),
             dictionary: Vec::new(),
             language: String::new(),
+            rewrite_modes: default_rewrite_modes(),
+            default_action: default_action(),
+            translate_language: String::new(),
         }
     }
 }
@@ -304,8 +349,11 @@ struct OverlayLayout {
     card_height: f64,
     /// Current native window frame, used for hover hit-testing.
     window: Rect,
-    /// The underlined word whose card is open; the card opens next to it.
+    /// The underlined word (or the selection) whose card is open; the card
+    /// opens next to it.
     anchor: Option<Rect>,
+    /// Width of the open card; 0 means the word card's `CARD_WIDTH`.
+    card_width: f64,
 }
 
 /// A suggestion to underline: UTF-16 span in the focused field.
@@ -319,11 +367,26 @@ struct UnderlineSpan {
     color: String,
 }
 
-/// One underline (one line of a span), relative to the underline window.
+/// The user's selection, which gets a handle that opens the rewrite card.
+#[derive(Debug, Clone, Deserialize)]
+struct SelectionSpan {
+    start: usize,
+    end: usize,
+    /// The selected text; the handle is only drawn where it still is.
+    text: String,
+}
+
+/// Key of the selection handle among the hover targets.
+const SELECTION_KEY: &str = "selection";
+
+/// One underline (one line of a span), or the selection handle, relative to
+/// the underline window.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 struct UnderlineMark {
     key: String,
     color: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    handle: bool,
     x: f64,
     y: f64,
     width: f64,
@@ -340,12 +403,35 @@ struct Underlines {
     probe: Option<(usize, usize)>,
     /// Screen rectangles of the current marks, for hover hit-testing.
     hits: Vec<(String, Rect)>,
+    selection: Option<SelectionSpan>,
+    /// Screen rectangles of the drawn selection handle and of the selection.
+    handle: Option<(Rect, Rect)>,
     window: Option<Rect>,
     sent: Vec<UnderlineMark>,
 }
 
 /// Room around the field so underlines below the last line stay visible.
 const UNDERLINE_MARGIN: f64 = 4.0;
+/// The selection handle: a pill left of the selection that spans all its
+/// lines on screen, overlapping the text a little (as Grammarly's does).
+/// Room for it is kept left of the field.
+const HANDLE_WIDTH: f64 = 14.0;
+const HANDLE_OVERLAP: f64 = 4.0;
+const HANDLE_MIN_HEIGHT: f64 = 22.0;
+
+/// The handle for a selection whose lines are `lines` (screen rectangles,
+/// clipped to what is visible): from the top of the first to the bottom of
+/// the last, at the left edge of the line that starts furthest left.
+fn handle_rect(lines: &[Rect]) -> Option<Rect> {
+    let span = lines.iter().copied().reduce(|a, b| a.union(&b))?;
+    let height = span.height.max(HANDLE_MIN_HEIGHT);
+    Some(Rect {
+        x: span.x - HANDLE_WIDTH + HANDLE_OVERLAP,
+        y: span.y + (span.height - height) / 2.0,
+        width: HANDLE_WIDTH,
+        height,
+    })
+}
 
 // Overlay geometry in logical points. Keep in sync with the CSS variables in
 // src/styles.css (--pad, --card-width, --card-max-height).
@@ -378,16 +464,18 @@ fn clamp(value: f64, min: f64, max: f64) -> f64 {
 fn overlay_frame(layout: &OverlayLayout, screen: &Rect) -> Option<OverlayFrame> {
     let anchor = layout.anchor.filter(|_| layout.expanded)?;
     let card_height = clamp(layout.card_height, 0.0, CARD_MAX_HEIGHT).min(screen.height - 2.0 * SCREEN_MARGIN);
-    Some(anchored_frame(&anchor, card_height, screen))
+    let card_width = if layout.card_width > 0.0 { layout.card_width } else { CARD_WIDTH };
+    let card_width = card_width.min(screen.width - 2.0 * SCREEN_MARGIN);
+    Some(anchored_frame(&anchor, card_width, card_height, screen))
 }
 
 /// Gap between an underlined word and its card.
 const ANCHOR_GAP: f64 = 6.0;
 
-/// Card for one underlined word: left-aligned with the word, below it, or
-/// above when there is no room below.
-fn anchored_frame(anchor: &Rect, card_height: f64, screen: &Rect) -> OverlayFrame {
-    let width = CARD_WIDTH + 2.0 * WINDOW_PAD;
+/// Card for one underlined word (or the selection): left-aligned with it,
+/// below it, or above when there is no room below.
+fn anchored_frame(anchor: &Rect, card_width: f64, card_height: f64, screen: &Rect) -> OverlayFrame {
+    let width = card_width + 2.0 * WINDOW_PAD;
     let height = card_height + 2.0 * WINDOW_PAD;
     let x = clamp(
         anchor.x - WINDOW_PAD,
@@ -423,6 +511,7 @@ fn apply_overlay_layout(app: &AppHandle, layout: &mut OverlayLayout) -> Result<D
         .flatten();
     let Some(frame) = frame else {
         layout.window = Rect::default();
+        set_overlay_keyable(app, false);
         window.hide().map_err(|e| e.to_string())?;
         return Ok(Direction::Down);
     };
@@ -475,22 +564,32 @@ fn start_hover_tracker(app: AppHandle) {
                     layout.anchor,
                 )
             };
-            let hits = state
+            let (hits, handle) = state
                 .underlines
                 .lock()
-                .map(|underlines| underlines.hits.clone())
+                .map(|underlines| (underlines.hits.clone(), underlines.handle))
                 .unwrap_or_default();
             let cursor = platform::cursor_position();
             let over_card = matches!((window, cursor), (Some(w), Some((x, y))) if contains(&w, x, y, WINDOW_PAD));
-            // An anchored card stays open while the cursor is on its word.
+            // An anchored card stays open while the cursor is on its word,
+            // or on the selection handle that opened it (left of its anchor).
             let over_anchor = matches!((anchor, cursor), (Some(a), Some((x, y))) if contains(&a, x, y, -3.0));
-            let now_inside = over_card || over_anchor;
+            let over_handle = matches!((handle, cursor), (Some((h, _)), Some((x, y))) if contains(&h, x, y, -3.0));
+            let now_inside = over_card || over_anchor || (anchor.is_some() && over_handle);
             if now_inside != inside {
                 inside = now_inside;
                 let _ = app.emit_to("overlay", "overlay-pointer", inside);
             }
             // Underlines are hit-tested a little generously: they are thin.
             let now_hovered = match (over_card, cursor) {
+                // The selection handle opens the rewrite card, anchored to
+                // the whole selection.
+                (false, Some((x, y))) if handle.is_some_and(|(rect, _)| contains(&rect, x, y, -3.0)) => {
+                    handle.map(|(_, selection)| UnderlineHover {
+                        key: SELECTION_KEY.into(),
+                        rect: selection,
+                    })
+                }
                 // Overlapping suggestions (a word inside a rewritten sentence):
                 // the smallest mark under the cursor is the most specific.
                 (false, Some((x, y))) => hits
@@ -518,10 +617,12 @@ fn start_hover_tracker(app: AppHandle) {
                     let _ = app.emit_to("overlay", "underline-hover", None::<UnderlineHover>);
                 }
             }
+            // A click on the selection handle opens its card at once.
+            let clicked = platform::take_handle_click() && hovered.as_ref().is_some_and(|h| h.key == SELECTION_KEY);
             // The card opens once the cursor rests on the word. Timed here,
             // not in the overlay: its window is hidden until the card opens,
             // and WebKit throttles timers in hidden pages.
-            if hovered.is_some() && hovered != reported && hovered_since.elapsed() >= HOVER_DWELL {
+            if hovered.is_some() && hovered != reported && (clicked || hovered_since.elapsed() >= HOVER_DWELL) {
                 reported = hovered.clone();
                 let _ = app.emit_to("overlay", "underline-hover", &reported);
             }
@@ -541,6 +642,8 @@ fn clear_underlines(app: &AppHandle) {
     let state = app.state::<AppState>();
     let was_shown = state.underlines.lock().is_ok_and(|mut underlines| {
         underlines.hits.clear();
+        underlines.handle = None;
+        platform::set_click_target(None);
         underlines.sent.clear();
         underlines.window.take().is_some()
     });
@@ -571,29 +674,38 @@ fn refresh_underlines(app: &AppHandle) {
         .lock()
         .ok()
         .and_then(|layout| layout.visible.then_some(layout.field));
-    let spans = state
+    let (spans, selection) = state
         .underlines
         .lock()
         .ok()
         .filter(|underlines| underlines.spans_pid == platform::target_pid())
-        .map(|underlines| underlines.spans.clone())
+        .map(|underlines| (underlines.spans.clone(), underlines.selection.clone()))
         .unwrap_or_default();
-    let (Some(field), false, true) = (field, spans.is_empty(), field_app_in_front()) else {
+    let nothing = spans.is_empty() && selection.is_none();
+    let (Some(field), false, true) = (field, nothing, field_app_in_front()) else {
         clear_underlines(app);
         return;
     };
     let Some(window) = app.get_webview_window("underlines") else {
         return;
     };
-    let ranges: Vec<(usize, usize, &str)> = spans
+    let mut ranges: Vec<(usize, usize, &str)> = spans
         .iter()
         .map(|span| (span.start, span.end, span.text.as_str()))
         .collect();
-    let rects = platform::span_rects(&ranges, &field);
+    if let Some(selection) = &selection {
+        ranges.push((selection.start, selection.end, selection.text.as_str()));
+    }
+    let mut rects = platform::span_rects(&ranges, &field);
+    let selection_lines = match selection {
+        Some(_) => rects.pop().unwrap_or_default(),
+        None => Vec::new(),
+    };
+    // Room for the selection handle left of the field.
     let frame = Rect {
-        x: field.x - UNDERLINE_MARGIN,
+        x: field.x - UNDERLINE_MARGIN - HANDLE_WIDTH,
         y: field.y - UNDERLINE_MARGIN,
-        width: field.width + 2.0 * UNDERLINE_MARGIN,
+        width: field.width + 2.0 * UNDERLINE_MARGIN + HANDLE_WIDTH,
         height: field.height + 2.0 * UNDERLINE_MARGIN,
     };
     let mut hits = Vec::new();
@@ -608,12 +720,26 @@ fn refresh_underlines(app: &AppHandle) {
             marks.push(UnderlineMark {
                 key: span.key.clone(),
                 color: span.color.clone(),
+                handle: false,
                 x: (rect.x - frame.x).round(),
                 y: (rect.y - frame.y).round(),
                 width: rect.width.round(),
                 height: rect.height.round(),
             });
         }
+    }
+    let handle = handle_rect(&selection_lines).zip(selection_lines.iter().copied().reduce(|a, b| a.union(&b)));
+    if let (Some((rect, _)), Some(selection)) = (handle, &selection) {
+        probe = probe.or(Some((selection.start, selection.end)));
+        marks.push(UnderlineMark {
+            key: SELECTION_KEY.into(),
+            color: String::new(),
+            handle: true,
+            x: (rect.x - frame.x).round(),
+            y: (rect.y - frame.y).round(),
+            width: rect.width.round(),
+            height: rect.height.round(),
+        });
     }
     // Update the shared state first and do window work without holding the
     // lock: window calls hop to the main thread, which may itself be waiting
@@ -623,6 +749,8 @@ fn refresh_underlines(app: &AppHandle) {
             return;
         };
         underlines.hits = hits;
+        underlines.handle = handle;
+        platform::set_click_target(handle.map(|(rect, _)| rect));
         underlines.probe = probe;
         let move_to = (underlines.window != Some(frame)).then_some(frame);
         let show = underlines.window.is_none();
@@ -704,6 +832,8 @@ fn start_underline_tracker(app: AppHandle) {
             if moved && has_marks {
                 if !hidden {
                     hidden = true;
+                    // The handle is not where it was drawn any more.
+                    platform::set_click_target(None);
                     if let Some(window) = app.get_webview_window("underlines") {
                         let _ = window.emit("underline-visibility", false);
                     }
@@ -745,6 +875,44 @@ fn set_underlines(app: AppHandle, state: State<'_, AppState>, spans: Vec<Underli
     }
     refresh_underlines(&app);
     Ok(())
+}
+
+/// The user's selection (None when nothing is selected): it gets a handle
+/// that opens the rewrite card.
+#[tauri::command]
+fn set_selection_handle(app: AppHandle, state: State<'_, AppState>, selection: Option<SelectionSpan>) -> Result<(), String> {
+    log!("[emendo] set-selection {:?}", selection.as_ref().map(|s| (s.start, s.end)));
+    {
+        let mut underlines = state.underlines.lock().map_err(|_| "underline mutex poisoned")?;
+        underlines.selection = selection;
+        underlines.spans_pid = platform::target_pid();
+    }
+    refresh_underlines(&app);
+    Ok(())
+}
+
+/// Lets the overlay take keyboard input (the rewrite card's instruction
+/// field) or gives it back to the user's app.
+fn set_overlay_keyable(app: &AppHandle, keyable: bool) {
+    let Some(window) = app.get_webview_window("overlay") else {
+        return;
+    };
+    let Ok(ns_window) = window.ns_window() else {
+        return;
+    };
+    // Raw pointers are not Send; the window outlives the app's main loop.
+    let ns_window = ns_window as usize;
+    let _ = app.run_on_main_thread(move || platform::set_overlay_keyable(ns_window as *mut std::ffi::c_void, keyable));
+}
+
+#[tauri::command]
+fn set_overlay_focus(app: AppHandle, focus: bool) {
+    set_overlay_keyable(&app, focus);
+}
+
+#[tauri::command]
+fn copy_text(text: String) -> Result<(), String> {
+    platform::copy_text(&text)
 }
 
 /// Called from the field monitor when the focused field moved or resized
@@ -885,6 +1053,18 @@ fn save_config(
     if !config.language.is_empty() && i18n::supported(&config.language).is_none() {
         return Err(tf("error.unknown_language", &[("language", &config.language)]));
     }
+    let mut mode_ids = std::collections::HashSet::from([IMPROVE]);
+    for mode in &config.rewrite_modes {
+        let valid_id = !mode.id.is_empty()
+            && mode.id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        if !valid_id || !mode_ids.insert(mode.id.as_str()) {
+            return Err(tf("error.rewrite_id", &[("id", &format!("{:?}", mode.id))]));
+        }
+        if mode.name.trim().is_empty() || mode.prompt.trim().is_empty() {
+            return Err(tf("error.rewrite_incomplete", &[("id", &format!("{:?}", mode.id))]));
+        }
+    }
+    config.default_action = valid_default_action(&config.default_action, &config.rewrite_modes);
     config.dictionary = normalize_dictionary(std::mem::take(&mut config.dictionary));
     write_config(&app, &config)?;
     let previous = std::mem::replace(&mut *state.config.lock().map_err(|_| "config mutex poisoned")?, config.clone());
@@ -897,6 +1077,40 @@ fn save_config(
         *health = Health::default();
     }
     Ok(config)
+}
+
+/// The default action if it still names Improve or an enabled mode, else Improve.
+fn valid_default_action(action: &str, modes: &[RewriteMode]) -> String {
+    if modes.iter().any(|mode| mode.enabled && mode.id == action) {
+        action.into()
+    } else {
+        IMPROVE.into()
+    }
+}
+
+/// Remembers a choice made in the rewrite card: its default tab, or the
+/// target language of a translation. The main window hears of it through
+/// `config-changed`.
+#[tauri::command]
+fn update_rewrite_settings(
+    default_action: Option<String>,
+    translate_language: Option<String>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let config = {
+        let mut config = state.config.lock().map_err(|_| "config mutex poisoned")?;
+        if let Some(action) = default_action {
+            config.default_action = valid_default_action(&action, &config.rewrite_modes);
+        }
+        if let Some(language) = translate_language {
+            config.translate_language = language;
+        }
+        config.clone()
+    };
+    write_config(&app, &config)?;
+    let _ = app.emit_to("main", "config-changed", &config);
+    Ok(())
 }
 
 /// Dictionary words as entered, one each: trimmed, without blanks and
@@ -1179,7 +1393,9 @@ async fn chat_json_once(
 ) -> Result<String, String> {
     let endpoint = chat_completions_endpoint(&config.base_url);
     let model = resolve_model(state, config).await?;
-    let use_schema = !state
+    // A null schema asks for plain text (rewrites), not JSON.
+    let use_schema = !schema.is_null()
+        && !state
         .schema_unsupported
         .lock()
         .map_err(|_| "schema mutex poisoned")?
@@ -1421,6 +1637,89 @@ async fn check_text(
     }
     log!("[emendo] analysis-complete issues={}", analysis.issues.len());
     Ok(analysis)
+}
+
+/// System prompt of a rewrite; the mode's instruction comes with the text.
+const REWRITE_SYSTEM: &str = "You are a careful editor. Rewrite the user's text as the instruction says. \
+Answer with the rewritten text only: no quotation marks around it, no preamble, no explanation, no markdown. \
+Keep the paragraph breaks, names, numbers, links and the meaning. \
+Keep the language of the text unless the instruction asks for another one.";
+
+fn rewrite_message(text: &str, instruction: &str) -> String {
+    format!("Instruction: {}\n\nText:\n{}", instruction.trim(), text)
+}
+
+/// The rewrite without what models add despite being told not to: a code
+/// fence around it, or quotation marks around the whole answer that the
+/// input did not have.
+fn clean_rewrite(answer: &str, input: &str) -> String {
+    let mut text = answer.trim();
+    if let Some(inner) = text.strip_prefix("```") {
+        // Drop the fence line (with its language tag) and the closing fence.
+        let inner = inner.split_once('\n').map_or("", |(_, rest)| rest);
+        text = inner.trim_end().strip_suffix("```").unwrap_or(inner).trim();
+    }
+    let input = input.trim();
+    for (open, close) in [('"', '"'), ('„', '“'), ('“', '”'), ('«', '»'), ('»', '«')] {
+        let quoted = text.len() > 1 && text.starts_with(open) && text.ends_with(close);
+        if quoted && !(input.starts_with(open) && input.ends_with(close)) {
+            text = text[open.len_utf8()..text.len() - close.len_utf8()].trim();
+            break;
+        }
+    }
+    text.to_string()
+}
+
+/// A rewrite that is still being generated, for the overlay.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PartialRewrite {
+    request_id: u64,
+    text: String,
+}
+
+/// Rewrites the selected `text` as `instruction` says (a mode's prompt, or
+/// what the user typed). The answer is streamed to the overlay as
+/// `rewrite-partial`; `cancel_check` with the request id stops it. `fresh`
+/// (the card's "try again") samples more freely, so the answer differs.
+#[tauri::command]
+async fn rewrite_text(
+    text: String,
+    instruction: String,
+    request_id: u64,
+    fresh: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if text.trim().is_empty() {
+        return Ok(text);
+    }
+    let mut config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    if fresh.unwrap_or(false) {
+        config.temperature = config.temperature.max(0.7);
+    }
+    log!("[emendo] rewrite chars={} request={request_id}", text.chars().count());
+    let (abort, registration) = futures_util::future::AbortHandle::new_pair();
+    state.requests.lock().map_err(|_| "request mutex poisoned")?.insert(request_id, abort);
+    let on_partial = |content: &str| {
+        let partial = PartialRewrite { request_id, text: clean_rewrite(content, &text) };
+        let _ = app.emit_to("overlay", "rewrite-partial", partial);
+    };
+    let message = rewrite_message(&text, &instruction);
+    // A translation can be longer than the text; tokens are fewer than chars.
+    let max_tokens = (256 + 2 * text.chars().count() as u32).min(8192);
+    let request = chat_json(&state, &config, REWRITE_SYSTEM, &message, serde_json::Value::Null, max_tokens, Some(&on_partial));
+    let result = futures_util::future::Abortable::new(request, registration).await;
+    if let Ok(mut requests) = state.requests.lock() {
+        requests.remove(&request_id);
+    }
+    match result {
+        Ok(content) => Ok(clean_rewrite(&content?, &text)),
+        Err(_) => {
+            log!("[emendo] rewrite-cancelled request={request_id}");
+            Err("cancelled".into())
+        }
+    }
 }
 
 /// LanguageTool's check endpoint for a configured server URL, which may be
@@ -1970,6 +2269,7 @@ fn set_overlay_expanded(
     state: State<'_, AppState>,
     expanded: bool,
     card_height: f64,
+    card_width: Option<f64>,
     anchor: Option<Rect>,
 ) -> Result<Direction, String> {
     let mut layout = state.overlay.lock().map_err(|_| "overlay mutex poisoned")?;
@@ -1978,6 +2278,7 @@ fn set_overlay_expanded(
     }
     layout.expanded = expanded && anchor.is_some();
     layout.card_height = card_height;
+    layout.card_width = card_width.unwrap_or(0.0);
     layout.anchor = if expanded { anchor } else { None };
     let direction = apply_overlay_layout(&app, &mut layout)?;
     if let (true, Some(window)) = (layout.expanded, app.get_webview_window("overlay")) {
@@ -2478,6 +2779,11 @@ pub fn run() {
             set_overlay_expanded,
             hide_overlay,
             set_underlines,
+            set_selection_handle,
+            set_overlay_focus,
+            copy_text,
+            rewrite_text,
+            update_rewrite_settings,
             set_document_state,
             refresh_field,
         ])
@@ -2818,6 +3124,7 @@ mod tests {
             card_height,
             window: Rect::default(),
             anchor: None,
+            card_width: 0.0,
         }
     }
 
@@ -2842,14 +3149,74 @@ mod tests {
     #[test]
     fn anchored_card_opens_below_the_word_or_above_near_the_bottom() {
         let word = Rect { x: 300.0, y: 400.0, width: 60.0, height: 18.0 };
-        let below = anchored_frame(&word, 150.0, &SCREEN);
+        let below = anchored_frame(&word, CARD_WIDTH, 150.0, &SCREEN);
         assert_eq!(below.direction, Direction::Down);
         assert_eq!(below.window.y + WINDOW_PAD, word.bottom() + ANCHOR_GAP);
         assert_eq!(below.window.x + WINDOW_PAD, word.x);
         let low_word = Rect { y: 850.0, ..word };
-        let above = anchored_frame(&low_word, 150.0, &SCREEN);
+        let above = anchored_frame(&low_word, CARD_WIDTH, 150.0, &SCREEN);
         assert_eq!(above.direction, Direction::Up);
         assert_eq!(above.window.bottom() - WINDOW_PAD, low_word.y - ANCHOR_GAP);
+    }
+
+    #[test]
+    fn wide_card_shifts_left_to_stay_on_screen() {
+        let field = Rect { x: 100.0, y: 200.0, width: 400.0, height: 120.0 };
+        let selection = Rect { x: 1600.0, y: 240.0, width: 300.0, height: 40.0 };
+        let open = OverlayLayout { anchor: Some(selection), card_width: 520.0, ..layout(field, true, 200.0) };
+        let frame = overlay_frame(&open, &SCREEN).expect("an open card has a window");
+        assert_eq!(frame.window.width, 520.0 + 2.0 * WINDOW_PAD);
+        assert_eq!(frame.window.right() - WINDOW_PAD, SCREEN.right() - SCREEN_MARGIN);
+    }
+
+    #[test]
+    fn handle_spans_all_lines_left_of_the_text_and_is_never_tiny() {
+        let lines = [
+            Rect { x: 200.0, y: 100.0, width: 300.0, height: 16.0 },
+            Rect { x: 120.0, y: 118.0, width: 380.0, height: 16.0 },
+            Rect { x: 120.0, y: 136.0, width: 90.0, height: 16.0 },
+        ];
+        let handle = handle_rect(&lines).expect("a selection with lines has a handle");
+        assert_eq!(handle.right(), 120.0 + HANDLE_OVERLAP);
+        assert_eq!((handle.y, handle.bottom()), (100.0, 152.0));
+        // One short line: the handle stays big enough to hit.
+        let one = handle_rect(&lines[..1]).unwrap();
+        assert_eq!(one.height, HANDLE_MIN_HEIGHT);
+        assert_eq!(one.y + one.height / 2.0, 108.0);
+        assert_eq!(handle_rect(&[]), None);
+    }
+
+    #[test]
+    fn rewrites_lose_fences_and_added_quotes_only() {
+        assert_eq!(clean_rewrite("```text\nKurz und gut.\n```", "Lang."), "Kurz und gut.");
+        assert_eq!(clean_rewrite("  \"Kurz und gut.\" ", "Lang."), "Kurz und gut.");
+        assert_eq!(clean_rewrite("„Kurz.“", "Lang."), "Kurz.");
+        // Quotes the input had are the user's.
+        assert_eq!(clean_rewrite("\"Kurz.\"", "\"Lang.\""), "\"Kurz.\"");
+        assert_eq!(clean_rewrite("Er sagte \"ja\".", "x"), "Er sagte \"ja\".");
+    }
+
+    #[test]
+    fn rewrite_message_puts_the_instruction_before_the_text() {
+        assert_eq!(rewrite_message("Hallo", " Shorten it. "), "Instruction: Shorten it.\n\nText:\nHallo");
+    }
+
+    #[test]
+    fn old_settings_files_get_the_default_rewrite_modes() {
+        let config: AppConfig = serde_json::from_str(r#"{"base_url":"http://x/v1/","model":""}"#).unwrap();
+        let ids: Vec<_> = config.rewrite_modes.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["rephrase", "translate", "shorten", "friendly", "formal"]);
+        assert_eq!(config.default_action, IMPROVE);
+        assert!(config.rewrite_modes.iter().find(|m| m.id == "translate").unwrap().prompt.contains("{language}"));
+    }
+
+    #[test]
+    fn default_action_falls_back_to_improve() {
+        let modes = default_rewrite_modes();
+        assert_eq!(valid_default_action("shorten", &modes), "shorten");
+        assert_eq!(valid_default_action("gone", &modes), IMPROVE);
+        let off: Vec<_> = modes.into_iter().map(|m| RewriteMode { enabled: false, ..m }).collect();
+        assert_eq!(valid_default_action("shorten", &off), IMPROVE);
     }
 
     fn inputs() -> TrayInputs {

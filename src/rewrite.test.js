@@ -1,0 +1,73 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, isRewritable, wordDiff } from "./rewrite.js";
+
+const TEXT = "Ich habe das gestern gemacht weil ich zeit hatte. Das Ergebniss war gut.";
+const issue = (start, end, replacement, extra = {}) => ({ segmentStart: 100, segmentText: TEXT, start, end, replacement, ...extra });
+
+test("improve applies the suggestions inside the selection only", () => {
+  const issues = [issue(21, 33, "gemacht, weil"), issue(38, 42, "Zeit"), issue(54, 63, "Ergebnis")];
+  // The first sentence, at field offset 100.
+  const selection = { start: 100, end: 149, text: TEXT.slice(0, 49) };
+  const { edits, text } = improveSelection(selection, issues);
+  assert.deepEqual(edits.map((e) => e.replacement), ["gemacht, weil", "Zeit"]);
+  assert.equal(text, "Ich habe das gestern gemacht, weil ich Zeit hatte.");
+});
+
+test("improve prefers the smaller of overlapping suggestions and skips stale ones", () => {
+  const issues = [
+    issue(50, 72, "Das Ergebnis ist gut."),
+    issue(54, 63, "Ergebnis"),
+    // Its text is no longer what the selection reads.
+    { ...issue(0, 3, "Wir"), segmentText: "Wir habe" },
+    issue(13, 20, null),
+  ];
+  const selection = { start: 100, end: 100 + TEXT.length, text: TEXT };
+  const { edits, text } = improveSelection(selection, issues);
+  assert.deepEqual(edits.map((e) => e.replacement), ["Ergebnis"]);
+  assert.equal(text, TEXT.replace("Ergebniss", "Ergebnis"));
+});
+
+test("edits apply in text order whatever order they come in", () => {
+  assert.equal(applyEdits("a b c", [{ start: 4, end: 5, replacement: "C" }, { start: 0, end: 1, replacement: "A" }]), "A b C");
+});
+
+test("fix plan goes back to front with the segment as it reads by then", () => {
+  const second = { segmentStart: 200, segmentText: "Zwei Fehlr.", start: 5, end: 10, replacement: "Fehler", key: "k" };
+  const fixes = [issue(21, 33, "gemacht, weil"), issue(38, 42, "Zeit"), second];
+  const untouched = issue(54, 63, "Ergebnis");
+  const { steps, segments } = fixPlan(fixes, [...fixes, untouched]);
+  assert.deepEqual(steps.map((s) => [s.segmentStart, s.start, s.replacement]), [[200, 5, "Fehler"], [100, 38, "Zeit"], [100, 21, "gemacht, weil"]]);
+  assert.equal(steps[1].segmentText, TEXT);
+  assert.equal(steps[2].segmentText, TEXT.replace("zeit", "Zeit"));
+  const first = segments.find((s) => s.segmentStart === 100);
+  assert.equal(first.newText, "Ich habe das gestern gemacht, weil ich Zeit hatte. Das Ergebniss war gut.");
+  // The untouched suggestion moved by the comma.
+  assert.deepEqual(first.remaining.map((r) => [r.start, r.end]), [[55, 64]]);
+  assert.equal(first.newText.slice(55, 64), "Ergebniss");
+  assert.equal("segmentText" in first.remaining[0], false);
+});
+
+test("word diff marks changed words and keeps the rest", () => {
+  assert.deepEqual(wordDiff("Der Author ist da.", "Der Autor ist da."), [
+    { type: "same", text: "Der " },
+    { type: "del", text: "Author" },
+    { type: "ins", text: "Autor" },
+    { type: "same", text: " ist da." },
+  ]);
+  const runs = wordDiff("eins zwei drei", "eins vier fünf drei");
+  assert.equal(runs.filter((r) => r.type !== "ins").map((r) => r.text).join(""), "eins zwei drei");
+  assert.equal(runs.filter((r) => r.type !== "del").map((r) => r.text).join(""), "eins vier fünf drei");
+});
+
+test("selections need a word to get a handle", () => {
+  assert.equal(isRewritable("  "), false);
+  assert.equal(isRewritable("."), false);
+  assert.equal(isRewritable("Zeit"), true);
+});
+
+test("translations go to English from German, else to German", () => {
+  assert.equal(defaultTarget("Ich wollte testen, ob die Aufnahme transkribiert wird."), "en-US");
+  assert.equal(defaultTarget("I wanted to test whether it works."), "de");
+  assert.equal(fillLanguage("Translate into {language}.", "en-US"), "Translate into American English.");
+});

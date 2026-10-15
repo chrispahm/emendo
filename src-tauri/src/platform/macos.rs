@@ -27,7 +27,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::i18n::{t, tf};
 
-use super::{AppStatus, FieldSnapshot, Rect, Segment, StatusDot, TextRange};
+use super::{AppStatus, FieldSnapshot, Rect, Segment, StatusDot, TextRange, SELECTION_LIMIT};
 
 type AXUIElementRef = *const c_void;
 type AXValueRef = *const c_void;
@@ -169,18 +169,26 @@ const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
 const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
 const NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY: usize = 1 << 8;
 
-/// NSPanel subclass for the overlay that never becomes key or main window.
+/// Whether the overlay panel may become key window: only while the rewrite
+/// card's instruction field is being typed into.
+static OVERLAY_KEYABLE: AtomicBool = AtomicBool::new(false);
+
+/// NSPanel subclass for the overlay that never becomes main window, and key
+/// window only while `OVERLAY_KEYABLE` is set.
 fn overlay_panel_class() -> &'static AnyClass {
     static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
     CLASS.get_or_init(|| {
         extern "C-unwind" fn no(_this: &AnyObject, _sel: Sel) -> Bool {
             Bool::NO
         }
+        extern "C-unwind" fn keyable(_this: &AnyObject, _sel: Sel) -> Bool {
+            Bool::new(OVERLAY_KEYABLE.load(Ordering::Relaxed))
+        }
         let superclass = AnyClass::get(c"NSPanel").expect("NSPanel is part of AppKit");
         let mut builder = ClassBuilder::new(c"EmendoOverlayPanel", superclass)
             .expect("overlay panel class is registered once");
         unsafe {
-            builder.add_method(sel!(canBecomeKeyWindow), no as extern "C-unwind" fn(_, _) -> _);
+            builder.add_method(sel!(canBecomeKeyWindow), keyable as extern "C-unwind" fn(_, _) -> _);
             builder.add_method(sel!(canBecomeMainWindow), no as extern "C-unwind" fn(_, _) -> _);
         }
         builder.register()
@@ -231,6 +239,47 @@ pub fn make_overlay_panel(ns_window: *mut c_void) {
         ];
     }
     log!("[emendo] overlay converted to non-activating panel");
+}
+
+/// Lets the overlay panel take keyboard input (and makes it key) or gives it
+/// up again. Being non-activating, the panel takes the keyboard without
+/// activating Emendo: the user's app stays in front and keeps its selection.
+/// Must run on the main thread.
+pub fn set_overlay_keyable(ns_window: *mut c_void, keyable: bool) {
+    let window = ns_window.cast::<AnyObject>();
+    if window.is_null() {
+        return;
+    }
+    OVERLAY_KEYABLE.store(keyable, Ordering::Relaxed);
+    unsafe {
+        let window = &*window;
+        if keyable {
+            let _: () = msg_send![window, makeKeyWindow];
+        } else {
+            let is_key: bool = msg_send![window, isKeyWindow];
+            if is_key {
+                let _: () = msg_send![window, resignKeyWindow];
+            }
+        }
+    }
+    log!("[emendo] overlay-keyable {keyable}");
+}
+
+/// Puts `text` on the general pasteboard.
+pub fn copy_text(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    let mut child = Command::new("/usr/bin/pbcopy")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    child
+        .stdin
+        .take()
+        .ok_or("pbcopy has no input")?
+        .write_all(text.as_bytes())
+        .map_err(|e| e.to_string())?;
+    child.wait().map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 /// Puts a panel one level above the other `alwaysOnTop` windows, so the
@@ -1317,9 +1366,20 @@ fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
     let bounds = visible_rect(element, rect);
     let model = text_model(element);
     let length = model.and_then(|model| field_length(element, model)).unwrap_or(0);
-    let caret = model
-        .and_then(|model| selection(element, model))
-        .map(|range| range.location as usize);
+    let selected = model.and_then(|model| selection(element, model));
+    let caret = selected.map(|range| range.location as usize);
+    let selection = selected
+        .filter(|range| range.length > 0)
+        .map(|range| TextRange {
+            start: range.location as usize,
+            end: (range.location + range.length) as usize,
+        });
+    let selected_text = match (model, selection) {
+        (Some(model), Some(range)) if range.end - range.start <= SELECTION_LIMIT => {
+            read_range(element, model, range.start, range.end - range.start)
+        }
+        _ => None,
+    };
     let (text, paragraph) = match model {
         Some(model) if length <= FULL_TEXT_LIMIT => {
             let text = read_all(element, model);
@@ -1358,6 +1418,8 @@ fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
         length,
         text,
         caret,
+        selection,
+        selected_text,
         paragraph,
         visible,
         visible_text,
@@ -1414,7 +1476,9 @@ pub fn start_monitor(
         // fields, the caret paragraph) and the length. Caret moves inside the
         // same paragraph are not reported.
         // The visible range counts too: what scrolls into view gets checked.
-        let mut last_text: Option<(i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>)> = None;
+        // So does the selection, for the rewrite card (the checker ignores it).
+        type TextKey = (i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>, Option<TextRange>);
+        let mut last_text: Option<TextKey> = None;
         let mut last_geometry: Option<[i64; 4]> = None;
         let mut last_trusted: Option<bool> = None;
         let mut had_field = false;
@@ -1465,6 +1529,7 @@ pub fn start_monitor(
                         snapshot.text.clone(),
                         snapshot.paragraph.clone(),
                         snapshot.visible,
+                        snapshot.selection,
                     );
                     let geometry = rounded(&snapshot.bounds);
                     if last_text.as_ref() != Some(&text_key) {
@@ -1569,7 +1634,17 @@ pub fn replace_range(
     let target = target();
     let element = target.as_ref().ok_or_else(|| t("fix.no_field"))?;
     let model = text_model(element).ok_or_else(|| t("fix.field_gone"))?;
-    if read_range(element, model, segment_start, segment.len()).as_deref() != Some(segment_text) {
+    // Right after an edit (the previous suggestion of a rewrite card's
+    // Improve), Chromium editors briefly report an intermediate text: read
+    // again for a moment before giving up.
+    let reads_as_checked = || read_range(element, model, segment_start, segment.len()).as_deref() == Some(segment_text);
+    let settled = (0..12).any(|attempt| {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(25));
+        }
+        reads_as_checked()
+    });
+    if !settled {
         return Err(t("fix.changed_before"));
     }
     let replacement_units: Vec<u16> = replacement.encode_utf16().collect();
@@ -1942,6 +2017,25 @@ pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>>
         .collect()
 }
 
+/// The selection handle on screen: a click there opens the rewrite card
+/// instead of reaching the app below (which would drop the selection).
+static CLICK_TARGET: Mutex<Option<Rect>> = Mutex::new(None);
+/// The handle was clicked; taken by the hover tracker.
+static HANDLE_CLICKED: AtomicBool = AtomicBool::new(false);
+/// The mouse-up that belongs to a swallowed mouse-down is swallowed too.
+static SWALLOW_UP: AtomicBool = AtomicBool::new(false);
+
+pub fn set_click_target(rect: Option<Rect>) {
+    if let Ok(mut target) = CLICK_TARGET.lock() {
+        *target = rect;
+    }
+}
+
+/// Whether the handle was clicked since the last call.
+pub fn take_handle_click() -> bool {
+    HANDLE_CLICKED.swap(false, Ordering::Relaxed)
+}
+
 /// Time (ms since the epoch) and position of the last scroll-wheel or
 /// mouse-drag event anywhere on screen.
 static LAST_SCROLL: Mutex<(u64, f64, f64)> = Mutex::new((0, 0.0, 0.0));
@@ -1964,24 +2058,51 @@ extern "C" fn scroll_tap_callback(_proxy: *const c_void, kind: u32, event: CFTyp
         }
         return event;
     }
+    const LEFT_MOUSE_DOWN: u32 = 1;
+    const LEFT_MOUSE_UP: u32 = 2;
     let location = unsafe { CGEventGetLocation(event) };
-    if let Ok(mut last) = LAST_SCROLL.lock() {
-        *last = (now_millis(), location.x, location.y);
+    match kind {
+        LEFT_MOUSE_DOWN => {
+            let on_handle = CLICK_TARGET.lock().ok().and_then(|target| *target).is_some_and(|rect| {
+                location.x >= rect.x && location.x <= rect.right() && location.y >= rect.y && location.y <= rect.bottom()
+            });
+            if on_handle {
+                HANDLE_CLICKED.store(true, Ordering::Relaxed);
+                SWALLOW_UP.store(true, Ordering::Relaxed);
+                return ptr::null();
+            }
+        }
+        LEFT_MOUSE_UP if SWALLOW_UP.swap(false, Ordering::Relaxed) => return ptr::null(),
+        LEFT_MOUSE_UP => {}
+        _ => {
+            if let Ok(mut last) = LAST_SCROLL.lock() {
+                *last = (now_millis(), location.x, location.y);
+            }
+        }
     }
     event
 }
 
-/// Watches scroll-wheel and mouse-drag events (listen-only: nothing is
-/// changed or delayed). Word does not update the positions it reports for
+/// Watches scroll-wheel and mouse-drag events (nothing is changed or
+/// delayed), and mouse clicks, of which only a click on the selection handle
+/// is taken away from the app below. Word does not update the positions it reports for
 /// its text until scrolling has ended, so motion has to be detected from the
 /// input itself to hide underlines while the text moves.
 pub fn start_scroll_watch() {
     thread::spawn(|| unsafe {
         const SESSION_TAP: u32 = 1;
         const HEAD_INSERT: u32 = 0;
+        const DEFAULT: u32 = 0;
         const LISTEN_ONLY: u32 = 1;
-        const MASK: u64 = (1 << 22) | (1 << 6); // scrollWheel, leftMouseDragged
-        let tap = CGEventTapCreate(SESSION_TAP, HEAD_INSERT, LISTEN_ONLY, MASK, scroll_tap_callback, ptr::null_mut());
+        // scrollWheel, leftMouseDragged; leftMouseDown/Up only to catch
+        // clicks on the selection handle, which needs a tap that may drop
+        // events. Without one, the handle still opens on hover.
+        const MASK: u64 = (1 << 22) | (1 << 6) | (1 << 1) | (1 << 2);
+        let mut tap = CGEventTapCreate(SESSION_TAP, HEAD_INSERT, DEFAULT, MASK, scroll_tap_callback, ptr::null_mut());
+        if tap.is_null() {
+            log!("[emendo] click-watch unavailable, watching scrolling only");
+            tap = CGEventTapCreate(SESSION_TAP, HEAD_INSERT, LISTEN_ONLY, MASK, scroll_tap_callback, ptr::null_mut());
+        }
         if tap.is_null() {
             log!("[emendo] scroll-watch unavailable (event tap refused)");
             return;

@@ -10,6 +10,7 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "test": "node --test src/*.test.js",
     "tauri": "tauri",
     "dev:app": "scripts/dev-app.sh",
     "dev:app:stop": "scripts/dev-app.sh --stop",

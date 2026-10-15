@@ -1,6 +1,7 @@
 import { emit, emitTo, invoke, listen, mountOverlayMock, windowLabel } from "./bridge.js";
 import { createChecker } from "./checker.js";
 import { getLanguage, languageName, languages, setLanguage, t, translate } from "./i18n.js";
+import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, defaultTarget, fillLanguage, fixPlan, improveSelection, isRewritable, needsLanguage, wordDiff } from "./rewrite.js";
 import "./styles.css";
 import "./devlog.js";
 
@@ -15,6 +16,7 @@ const state = {
   publishTimer: null,
   lastPublished: "",
   lastUnderlines: "",
+  lastHandle: "",
   paused: false,
   documentState: "",
   // The language setting ("" = the system's) and what the system gives.
@@ -129,6 +131,13 @@ function renderSettings() {
             <button id="add-category" class="button secondary" type="button" data-i18n="categories.add"></button>
           </fieldset>
           <fieldset class="categories">
+            <legend><span data-i18n="rewrite.legend"></span> <span class="muted" data-i18n="rewrite.hint"></span></legend>
+            <p class="muted" data-i18n="rewrite.help"></p>
+            <label><span data-i18n="rewrite.default_action"></span><select id="default-action"></select></label>
+            <div id="mode-list" class="category-list"></div>
+            <button id="add-mode" class="button secondary" type="button" data-i18n="rewrite.add"></button>
+          </fieldset>
+          <fieldset class="categories">
             <legend><span data-i18n="excluded.legend"></span> <span class="muted" data-i18n="excluded.hint"></span></legend>
             <div id="excluded-list" class="excluded-list"></div>
             <p class="muted" data-i18n="excluded.help"></p>
@@ -177,6 +186,21 @@ function renderSettings() {
   form.elements.languagetool_url.value = state.config.languagetool_url || "";
   renderDictionary();
   renderCategories(state.config.categories || []);
+  renderModes(state.config.rewrite_modes || []);
+  form.querySelector("#add-mode").addEventListener("click", () => {
+    const list = document.querySelector("#mode-list");
+    list.insertAdjacentHTML("beforeend", modeRow({ id: "", name: "", prompt: "", enabled: true }));
+    translate(list.lastElementChild);
+    list.lastElementChild.querySelector("[name=mode-name]").focus();
+    renderDefaultAction();
+  });
+  form.querySelector("#mode-list").addEventListener("click", (event) => {
+    if (!event.target.closest(".remove-mode")) return;
+    event.target.closest(".category-row").remove();
+    renderDefaultAction();
+  });
+  // The default action lists the modes as named and switched on right now.
+  form.querySelector("#mode-list").addEventListener("input", () => renderDefaultAction());
   form.querySelector("#excluded-list").addEventListener("click", (event) => {
     const button = event.target.closest(".remove-excluded");
     if (!button) return;
@@ -208,11 +232,23 @@ function renderSettings() {
 function translateSettings() {
   translate(app);
   renderLanguageSelect();
+  renderDefaultAction();
   renderExcludedApps();
   updateProcessPath();
   updatePermissionUI();
   updateDiagnosticsUI();
   setSaveStatus(...state.saveStatus);
+}
+
+/** Options of the default-action menu: Improve and the modes switched on in the form. */
+function renderDefaultAction() {
+  const select = document.querySelector("#default-action");
+  if (!select) return;
+  const chosen = select.value || state.config.default_action || IMPROVE;
+  const rows = [...document.querySelectorAll("#mode-list .category-row")].filter((row) => row.querySelector("[name=mode-enabled]").checked);
+  const options = [{ id: IMPROVE, name: t("rewrite.improve") }, ...rows.filter((row) => row.dataset.id).map((row) => ({ id: row.dataset.id, name: row.querySelector("[name=mode-name]").value.trim() || row.dataset.id }))];
+  select.innerHTML = options.map(({ id, name }) => `<option value="${escapeHtml(id)}">${escapeHtml(name)}</option>`).join("");
+  select.value = options.some((option) => option.id === chosen) ? chosen : IMPROVE;
 }
 
 function renderLanguageSelect() {
@@ -295,6 +331,42 @@ function categoryRow(category) {
     </div>`;
 }
 
+function modeRow(mode) {
+  return `
+    <div class="category-row" data-id="${escapeHtml(mode.id)}">
+      <div class="category-head">
+        <input name="mode-name" type="text" value="${escapeHtml(mode.name)}" data-i18n-placeholder="mode.name.placeholder" data-i18n-aria-label="mode.name" />
+        <label class="toggle"><input name="mode-enabled" type="checkbox" ${mode.enabled ? "checked" : ""} /> <span data-i18n="mode.enabled"></span></label>
+        <button class="remove-mode remove-category" type="button" data-i18n-aria-label="mode.remove" data-i18n-title="mode.remove">×</button>
+      </div>
+      <textarea name="mode-prompt" rows="2" data-i18n-placeholder="mode.prompt.placeholder" data-i18n-aria-label="mode.prompt">${escapeHtml(mode.prompt)}</textarea>
+    </div>`;
+}
+
+function renderModes(modes) {
+  const list = document.querySelector("#mode-list");
+  list.innerHTML = modes.map(modeRow).join("");
+  translate(list);
+  renderDefaultAction();
+}
+
+/** Rewrite modes from the form. New ones get an id derived from their name. */
+function readModes(form) {
+  const rows = [...form.querySelectorAll("#mode-list .category-row")];
+  const taken = new Set([IMPROVE, ...rows.map((row) => row.dataset.id).filter(Boolean)]);
+  return rows.map((row) => {
+    const name = row.querySelector("[name=mode-name]").value.trim();
+    let id = row.dataset.id;
+    if (!id) {
+      const base = slugify(name);
+      id = base;
+      for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
+      taken.add(id);
+    }
+    return { id, name, prompt: row.querySelector("[name=mode-prompt]").value.trim(), enabled: row.querySelector("[name=mode-enabled]").checked };
+  });
+}
+
 function renderExcludedApps() {
   const list = document.querySelector("#excluded-list");
   if (!list) return;
@@ -326,7 +398,7 @@ function slugify(name) {
 
 /** Categories from the form. New ones get an id derived from their name. */
 function readCategories(form) {
-  const rows = [...form.querySelectorAll(".category-row")];
+  const rows = [...form.querySelectorAll("#category-list .category-row")];
   const taken = new Set(rows.map((row) => row.dataset.id).filter(Boolean));
   return rows.map((row) => {
     const name = row.querySelector("[name=category-name]").value.trim();
@@ -360,6 +432,10 @@ async function saveSettings(event) {
     languagetool_url: form.elements.languagetool_url.value.trim(),
     dictionary: form.elements.dictionary.value.split("\n"),
     categories: readCategories(form),
+    rewrite_modes: readModes(form),
+    default_action: document.querySelector("#default-action").value || IMPROVE,
+    // Chosen in the rewrite card.
+    translate_language: state.config.translate_language || "",
     // Managed in the list above and from the menu bar, not by form fields.
     excluded_apps: state.config.excluded_apps || [],
     // Switched right away by its own menu, not on saving.
@@ -368,6 +444,7 @@ async function saveSettings(event) {
   try {
     state.config = await invoke("save_config", { config: next });
     renderCategories(state.config.categories);
+    renderModes(state.config.rewrite_modes || []);
     renderDictionary();
     checker.setDictionary(state.config.dictionary || []);
     // Results of the old configuration no longer match the fingerprint.
@@ -396,6 +473,10 @@ const overlay = {
   // Explanations fetched on demand: issue identity -> text ("" = none,
   // null = loading). Checks no longer include them; that made them ~3x faster.
   explanations: new Map(),
+  // "issue": the card of one underlined word; "selection": the rewrite card
+  // at the selection, whose state is `rw` (see openSelectionCard).
+  kind: "issue",
+  rw: null,
 };
 
 /**
@@ -408,10 +489,30 @@ function renderOverlay() {
   app.className = "overlay-root";
   app.dataset.mode = "collapsed";
   app.dataset.direction = "down";
+  app.dataset.kind = "issue";
   app.innerHTML = `<section id="overlay-card" class="overlay-card" aria-live="polite"></section>`;
-  document.querySelector("#overlay-card").addEventListener("click", (event) => {
+  const card = document.querySelector("#overlay-card");
+  card.addEventListener("change", (event) => {
+    if (overlay.kind === "selection") onRewriteChange(event);
+  });
+  card.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (overlay.kind === "selection") submitRevision();
+  });
+  card.addEventListener("focusin", (event) => {
+    // A click into the instruction field: let the panel take the keyboard.
+    if (event.target.name === "instruction") void invoke("set_overlay_focus", { focus: true });
+  });
+  card.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && overlay.kind === "selection") closeRevision();
+  });
+  card.addEventListener("click", (event) => {
     const button = event.target.closest("button");
     if (!button || button.disabled) return;
+    if (overlay.kind === "selection") {
+      onRewriteClick(button);
+      return;
+    }
     if (button.classList.contains("replacement")) {
       void applyIssue(overlay.listed[Number(button.dataset.index)], button);
     } else if (button.classList.contains("ignore")) {
@@ -435,7 +536,12 @@ function setOverlayPointer(inside, source) {
   if (inside) {
     overlay.holdOpen = false;
   } else {
-    overlay.collapseTimer = setTimeout(() => void setOverlayExpanded(false), overlay.holdOpen ? 4000 : 350);
+    // The rewrite card is bigger and further from its handle: give the
+    // cursor more time, and keep it while an instruction is being typed.
+    const delay = overlay.holdOpen ? 4000 : overlay.kind === "selection" ? 1200 : 350;
+    overlay.collapseTimer = setTimeout(() => {
+      if (!overlay.rw?.revising) void setOverlayExpanded(false);
+    }, delay);
   }
 }
 
@@ -463,11 +569,16 @@ async function fitExpandedCard({ force = false } = {}) {
   if (!force && overlay.pointerInside && natural <= overlay.cardHeight) return;
   overlay.cardHeight = natural;
   try {
-    app.dataset.direction = await invoke("set_overlay_expanded", { expanded: true, cardHeight: natural, anchor: overlay.anchor?.rect ?? null });
+    app.dataset.direction = await invoke("set_overlay_expanded", { expanded: true, cardHeight: natural, cardWidth: cardWidth(), anchor: overlay.anchor?.rect ?? null });
     if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
   } catch (error) {
     console.warn("[emendo] overlay resize failed", error);
   }
+}
+
+/** Width of the open card: the rewrite card is wider than a word's. */
+function cardWidth() {
+  return overlay.kind === "selection" ? parseFloat(getComputedStyle(app).getPropertyValue("--card-width")) : null;
 }
 
 async function setOverlayExpanded(expanded) {
@@ -481,7 +592,7 @@ async function setOverlayExpanded(expanded) {
   // flashes at the old window position.
   app.dataset.mode = "resizing";
   try {
-    const direction = await invoke("set_overlay_expanded", { expanded, cardHeight, anchor: expanded ? overlay.anchor?.rect ?? null : null });
+    const direction = await invoke("set_overlay_expanded", { expanded, cardHeight, cardWidth: cardWidth(), anchor: expanded ? overlay.anchor?.rect ?? null : null });
     app.dataset.direction = direction;
     console.info("[emendo] overlay", expanded ? "expanded" : "collapsed", { direction, cardHeight });
     if (expanded) requestExplanations(overlay.listed);
@@ -492,6 +603,7 @@ async function setOverlayExpanded(expanded) {
   } finally {
     app.dataset.mode = overlay.expanded ? "expanded" : "collapsed";
     overlay.busy = false;
+    if (!overlay.expanded && overlay.kind === "selection") endRewrite();
     if (!overlay.expanded && overlay.anchor) {
       overlay.anchor = null;
       renderOverlayState();
@@ -505,11 +617,15 @@ async function setOverlayExpanded(expanded) {
  */
 function onUnderlineHover(hover) {
   if (!hover || overlay.anchor?.key === hover.key) return;
-  openAnchoredCard(hover).catch((error) => console.error("[emendo] anchored card failed", String(error)));
+  const open = hover.key === SELECTION_KEY ? openSelectionCard : openAnchoredCard;
+  open(hover).catch((error) => console.error("[emendo] anchored card failed", String(error)));
 }
 
 async function openAnchoredCard(hover) {
   if (overlay.busy || !state.overlay?.issues?.some((issue) => issue.key === hover.key)) return;
+  // While typing an instruction, the rewrite card stays.
+  if (overlay.rw?.revising) return;
+  if (overlay.kind === "selection") endRewrite();
   overlay.anchor = hover;
   renderOverlayState();
   if (overlay.expanded) await fitExpandedCard({ force: true });
@@ -577,6 +693,10 @@ function renderOverlayState() {
   const card = document.querySelector("#overlay-card");
   const data = state.overlay;
   if (!card || !data) return;
+  if (overlay.kind === "selection") {
+    renderRewriteCard(card);
+    return;
+  }
   // Rebuilding the card between mouse-down and mouse-up swallows the click,
   // so only touch the DOM when something visible changed.
   const anchored = overlay.anchor && issuesOf(data).find((issue) => issue.key === overlay.anchor.key);
@@ -651,6 +771,436 @@ async function applyIssue(issue, button) {
   void emitTo("main", "fix-applied", { segmentStart: issue.segmentStart, oldText: issue.segmentText, newText, remaining });
 }
 
+/* ---------- Rewrite card at the selection ----------
+   Hovering the handle left of a selection opens it. "Improve" shows the
+   suggestions already found inside the selection and applies them without
+   a request; the other tabs are the configured modes, answered by the model
+   (streamed, cached per selection and mode). */
+
+/** Hover key of the selection handle (SELECTION_KEY in lib.rs). */
+const SELECTION_KEY = "selection";
+/** Results key of a "Revise with AI" answer. */
+const REVISION = "\u0000revision";
+// Request ids of rewrites, apart from the checker's (both share cancel_check).
+let nextRewriteId = 1_000_000_000;
+
+const ICONS = {
+  sparkle: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 1.5l1.2 3.3L10.5 6 7.2 7.2 6 10.5 4.8 7.2 1.5 6l3.3-1.2zM12 9l.7 1.8 1.8.7-1.8.7L12 14l-.7-1.8-1.8-.7 1.8-.7z" fill="currentColor"/></svg>`,
+  copy: `<svg viewBox="0 0 16 16" aria-hidden="true"><rect x="5" y="5" width="8.5" height="8.5" rx="2" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M3 10.5H2.8A1.3 1.3 0 0 1 1.5 9.2V2.8A1.3 1.3 0 0 1 2.8 1.5h6.4a1.3 1.3 0 0 1 1.3 1.3V3" fill="none" stroke="currentColor" stroke-width="1.4"/></svg>`,
+  check: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 8.5l3 3 7-7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  again: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 6.5A5.2 5.2 0 0 0 3.6 4.4M3 9.5a5.2 5.2 0 0 0 9.4 2.1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M3.2 1.8v2.9h2.9M12.8 14.2v-2.9H9.9" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  options: `<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.3" fill="currentColor"/><circle cx="8" cy="8" r="1.3" fill="currentColor"/><circle cx="12.5" cy="8" r="1.3" fill="currentColor"/></svg>`,
+  back: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8H3.5M7.5 3.5L3 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  send: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3.5M3.5 8L8 3.5 12.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+};
+
+const rewriteModes = () => state.overlay?.rewrite?.modes || [];
+const sameSelection = (a, b) => a && b && a.start === b.start && a.end === b.end && a.text === b.text;
+
+async function openSelectionCard(hover) {
+  const selection = state.overlay?.selection;
+  if (overlay.busy || !selection) return;
+  const rewrite = state.overlay.rewrite || {};
+  const defaultTab = rewrite.defaultAction || IMPROVE;
+  overlay.kind = "selection";
+  app.dataset.kind = "selection";
+  overlay.renderedSignature = "";
+  overlay.anchor = hover;
+  overlay.rw = {
+    selection: { start: selection.start, end: selection.end, text: selection.text },
+    tab: rewriteModes().some((mode) => mode.id === defaultTab) ? defaultTab : IMPROVE,
+    // Answers of the model: results key -> { status, text, error, requestId }.
+    results: new Map(),
+    running: null,
+    language: rewrite.translateLanguage || defaultTarget(selection.text),
+    revising: false,
+    revision: null,
+    applying: false,
+    error: null,
+    copied: false,
+  };
+  renderOverlayState();
+  if (overlay.expanded) await fitExpandedCard({ force: true });
+  else await setOverlayExpanded(true);
+  requestModeResult();
+}
+
+/** The card closed (or turned into a word's card): stop what it started. */
+function endRewrite() {
+  const rw = overlay.rw;
+  if (!rw) return;
+  cancelRewrite();
+  if (rw.revising) void invoke("set_overlay_focus", { focus: false });
+  overlay.rw = null;
+  overlay.kind = "issue";
+  app.dataset.kind = "issue";
+  overlay.renderedSignature = "";
+}
+
+function closeSelectionCard() {
+  if (overlay.rw) overlay.rw.revising = false;
+  void setOverlayExpanded(false);
+}
+
+const currentMode = (rw) => rewriteModes().find((mode) => mode.id === rw.tab);
+const resultKey = (rw, mode) => `${mode.id}\u0000${needsLanguage(mode.prompt) ? rw.language : ""}\u0000${mode.prompt}`;
+
+function cancelRewrite() {
+  const rw = overlay.rw;
+  if (!rw?.running) return;
+  invoke("cancel_check", { requestId: rw.running }).catch(() => {});
+  rw.running = null;
+}
+
+/** Asks the model for the current tab's rewrite, unless it has it. */
+function requestModeResult({ fresh = false } = {}) {
+  const rw = overlay.rw;
+  const mode = rw && rw.tab !== IMPROVE && !rw.revision && currentMode(rw);
+  if (!mode) return;
+  const key = resultKey(rw, mode);
+  const known = rw.results.get(key);
+  if (known && known.status !== "error" && !fresh) return;
+  if (rw.selection.text.length > REWRITE_LIMIT) {
+    rw.results.set(key, { status: "error", error: t("rewrite.too_long", { max: REWRITE_LIMIT.toLocaleString(getLanguage()) }), final: true });
+    refreshRewriteCard();
+    return;
+  }
+  const instruction = needsLanguage(mode.prompt) ? fillLanguage(mode.prompt, rw.language) : mode.prompt;
+  requestRewrite(key, rw.selection.text, instruction, fresh);
+}
+
+function requestRewrite(key, text, instruction, fresh) {
+  const rw = overlay.rw;
+  cancelRewrite();
+  const requestId = nextRewriteId++;
+  const entry = { status: "loading", text: "", requestId, base: text, instruction };
+  rw.results.set(key, entry);
+  rw.running = requestId;
+  rw.error = null;
+  refreshRewriteCard();
+  invoke("rewrite_text", { text, instruction, requestId, fresh })
+    .then((answer) => Object.assign(entry, { status: "done", text: answer }))
+    .catch((error) => {
+      // Cancelled (another tab, the card closed): asked again when needed.
+      if (String(error) === "cancelled") {
+        if (rw.results.get(key) === entry) rw.results.delete(key);
+      } else {
+        Object.assign(entry, { status: "error", error: diagnosticError(error) });
+      }
+    })
+    .finally(() => {
+      if (rw.running === requestId) rw.running = null;
+      if (overlay.rw === rw) refreshRewriteCard();
+    });
+}
+
+function onRewritePartial({ requestId, text }) {
+  const rw = overlay.rw;
+  if (!rw || rw.running !== requestId) return;
+  const entry = [...rw.results.values()].find((other) => other.requestId === requestId);
+  if (!entry || entry.status !== "loading") return;
+  entry.text = text;
+  refreshRewriteCard();
+}
+
+function refreshRewriteCard() {
+  renderOverlayState();
+  void fitExpandedCard();
+}
+
+/**
+ * What the card shows: `kind` is "loading", "clean" (Improve found
+ * nothing), "improve", "model" (a mode's or a revision's answer), "error"
+ * or "unchanged"; `text` is the text Accept would write.
+ */
+function rewriteView(rw) {
+  const original = rw.selection.text;
+  const entry = rw.revision ? rw.results.get(REVISION) : rw.tab !== IMPROVE && currentMode(rw) ? rw.results.get(resultKey(rw, currentMode(rw))) : null;
+  if (rw.revision || rw.tab !== IMPROVE) {
+    const mode = currentMode(rw);
+    const plain = !rw.revision && mode && needsLanguage(mode.prompt);
+    const base = { title: rw.revision ? t("rewrite.revised", { instruction: rw.revision.instruction }) : "", plain, before: entry?.base ?? original };
+    if (!entry || (entry.status === "loading" && !entry.text)) return { ...base, kind: "loading" };
+    if (entry.status === "error") return { ...base, kind: "error", error: entry.error, final: entry.final };
+    if (entry.status === "done" && entry.text.trim() === original.trim()) return { ...base, kind: "unchanged" };
+    return { ...base, kind: "model", text: entry.text, streaming: entry.status === "loading" };
+  }
+  const coverage = state.overlay?.selection?.coverage;
+  const { edits, text } = improveSelection(rw.selection, state.overlay?.issues || []);
+  if (!edits.length) {
+    if (coverage === "checking") return { kind: "loading", note: t("rewrite.checking") };
+    return { kind: "clean", note: coverage === "failed" ? t("rewrite.unchecked") : t("rewrite.clean.hint") };
+  }
+  return { kind: "improve", title: t("rewrite.improve.title", { count: edits.length }), edits, text, note: coverage === "checking" ? t("rewrite.checking") : "" };
+}
+
+const diffHtml = (runs) => runs.map((run) => (run.type === "same" ? escapeHtml(run.text) : `<${run.type}>${escapeHtml(run.text)}</${run.type}>`)).join("");
+
+/** The selection with each suggestion marked; only the words it changes are struck. */
+function improveHtml(text, edits) {
+  let html = "";
+  let at = 0;
+  for (const edit of edits) {
+    html += escapeHtml(text.slice(at, edit.start)) + diffHtml(wordDiff(text.slice(edit.start, edit.end), edit.replacement));
+    at = edit.end;
+  }
+  return html + escapeHtml(text.slice(at));
+}
+
+/**
+ * A rewrite as a diff against `before`, or as plain text when most of it is
+ * new (a diff of a rephrased sentence is mostly strike-through and hard to read).
+ */
+function rewriteHtml(before, after) {
+  const runs = wordDiff(before, after);
+  const kept = runs.filter((run) => run.type === "same").reduce((sum, run) => sum + run.text.trim().length, 0);
+  return kept >= 0.5 * Math.max(before.trim().length, after.trim().length) ? diffHtml(runs) : escapeHtml(after);
+}
+
+const skeleton = `<div class="rw-skeleton" aria-hidden="true"><span></span><span></span><span></span></div>`;
+
+function rewriteBodyHtml(rw, view) {
+  switch (view.kind) {
+    case "loading":
+      return `${view.title ? `<div class="rw-title">${escapeHtml(view.title)}</div>` : ""}${skeleton}${view.note ? `<p class="rw-note">${escapeHtml(view.note)}</p>` : ""}`;
+    case "clean":
+      return `<div class="rw-clean">${ICONS.check}<div><div class="rw-title">${escapeHtml(t("rewrite.clean.title"))}</div><p class="rw-note">${escapeHtml(view.note)}</p></div></div>`;
+    case "error":
+      return `<p class="rw-error-text">${escapeHtml(t("rewrite.failed", { error: view.error }))}</p>${view.final ? "" : `<button class="rw-link" data-action="retry" type="button">${escapeHtml(t("rewrite.retry"))}</button>`}`;
+    case "unchanged":
+      return `${view.title ? `<div class="rw-title">${escapeHtml(view.title)}</div>` : ""}<p class="rw-note">${escapeHtml(t("rewrite.unchanged"))}</p>`;
+    case "improve":
+      return `<div class="rw-title">${escapeHtml(view.title)}</div><div class="rw-text">${improveHtml(rw.selection.text, view.edits)}</div>${view.note ? `<p class="rw-note">${escapeHtml(view.note)}</p>` : ""}`;
+    default: {
+      const text = view.plain ? escapeHtml(view.text) : rewriteHtml(view.before, view.text);
+      return `${view.title ? `<div class="rw-title">${escapeHtml(view.title)}</div>` : ""}<div class="rw-text${view.streaming ? " streaming" : ""}">${text}</div>`;
+    }
+  }
+}
+
+function languageOptions(selected) {
+  const names = new Intl.DisplayNames([getLanguage()], { type: "language", languageDisplay: "dialect" });
+  return TARGET_LANGUAGES.map((code) => `<option value="${code}"${code === selected ? " selected" : ""}>${escapeHtml(names.of(code) || code)}</option>`).join("");
+}
+
+function renderRewriteCard(card) {
+  const rw = overlay.rw;
+  if (!rw) return;
+  // The selection changed (or is gone): the card no longer fits it. While
+  // fixes are applied it changes on purpose; the card closes after that, or
+  // stays to show why applying failed.
+  if (!rw.applying && !rw.error && !sameSelection(state.overlay?.selection, rw.selection)) {
+    if (overlay.expanded) closeSelectionCard();
+    return;
+  }
+  if (!card.querySelector(".rw")) {
+    card.innerHTML = `
+      <div class="rw">
+        <div class="rw-main"></div>
+        <form class="rw-revise" hidden>
+          <button class="rw-icon" data-action="back" type="button">${ICONS.back}</button>
+          <input name="instruction" type="text" autocomplete="off" spellcheck="false" />
+          <button class="rw-send" type="submit">${ICONS.send}</button>
+        </form>
+      </div>`;
+  }
+  const view = rewriteView(rw);
+  const modes = rewriteModes();
+  const mode = currentMode(rw);
+  const defaultAction = state.overlay?.rewrite?.defaultAction || IMPROVE;
+  const signature = JSON.stringify({ view, tab: rw.tab, modes, language: rw.language, revising: rw.revising, applying: rw.applying, error: rw.error, stale: rw.stale, copied: rw.copied, defaultAction, ui: getLanguage() });
+  const form = card.querySelector(".rw-revise");
+  form.hidden = !rw.revising;
+  form.elements.instruction.placeholder = t("rewrite.revise.placeholder");
+  form.querySelector("[data-action=back]").title = t("rewrite.revise.back");
+  form.querySelector(".rw-send").title = t("rewrite.revise.send");
+  if (signature === overlay.renderedSignature) return;
+  overlay.renderedSignature = signature;
+  const ready = view.kind === "improve" || (view.kind === "model" && !view.streaming);
+  const insert = !rw.revision && mode && needsLanguage(mode.prompt);
+  const tabs = [{ id: IMPROVE, name: t("rewrite.improve") }, ...modes];
+  card.querySelector(".rw-main").innerHTML = `
+    <nav class="rw-tabs" role="tablist">
+      ${tabs.map((tab) => `<button class="rw-tab" role="tab" type="button" data-action="tab" data-tab="${escapeHtml(tab.id)}" aria-selected="${tab.id === rw.tab}">${escapeHtml(tab.name)}</button>`).join("")}
+      <label class="rw-more" hidden><span>${escapeHtml(t("rewrite.more"))}</span><select data-action="more" aria-label="${escapeHtml(t("rewrite.more"))}"></select></label>
+    </nav>
+    <div class="rw-body">
+      <div class="rw-result" data-kind="${view.kind}">${rewriteBodyHtml(rw, view)}</div>
+      ${rw.error ? `<p class="rw-error-text">${escapeHtml(rw.error)}</p>` : ""}
+      <div class="rw-actions">
+        ${view.kind === "clean" || view.kind === "error" ? "" : `<button class="rw-button primary" data-action="accept" type="button" ${ready && !rw.applying && !rw.stale ? "" : "disabled"}>${escapeHtml(t(insert ? "rewrite.insert" : "rewrite.accept"))}</button>`}
+        ${rw.revising || view.kind === "clean" ? "" : `<button class="rw-button" data-action="revise" type="button" ${ready ? "" : "disabled"}>${ICONS.sparkle}${escapeHtml(t("rewrite.revise"))}</button>`}
+        ${insert ? `<label class="rw-language"><select data-action="language" aria-label="${escapeHtml(t("rewrite.language"))}">${languageOptions(rw.language)}</select></label>` : ""}
+        <span class="rw-spacer"></span>
+        ${ready ? `<button class="rw-icon" data-action="copy" type="button" title="${escapeHtml(t(rw.copied ? "rewrite.copied" : "rewrite.copy"))}">${rw.copied ? ICONS.check : ICONS.copy}</button>` : ""}
+        ${rw.revision || rw.tab !== IMPROVE ? `<button class="rw-icon" data-action="again" type="button" title="${escapeHtml(t("rewrite.again"))}" ${rw.running ? "disabled" : ""}>${ICONS.again}</button>` : ""}
+        <label class="rw-icon rw-gear" title="${escapeHtml(t("rewrite.default_action"))}">${ICONS.options}<select data-action="default" aria-label="${escapeHtml(t("rewrite.default_action"))}"><optgroup label="${escapeHtml(t("rewrite.default_action"))}">
+          ${tabs.map((tab) => `<option value="${escapeHtml(tab.id)}"${tab.id === defaultAction ? " selected" : ""}>${escapeHtml(tab.name)}</option>`).join("")}
+        </optgroup></select></label>
+      </div>
+    </div>`;
+  fitTabs(card, rw);
+  if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
+}
+
+/** Tabs that do not fit move into the "More" menu (never Improve or the open one). */
+function fitTabs(card, rw) {
+  const nav = card.querySelector(".rw-tabs");
+  const more = nav.querySelector(".rw-more");
+  const tabs = [...nav.querySelectorAll(".rw-tab")];
+  const hidden = [];
+  const overflows = () => nav.scrollWidth > nav.clientWidth + 1;
+  if (!overflows()) return;
+  more.hidden = false;
+  for (const tab of tabs.slice(1).reverse()) {
+    if (!overflows()) break;
+    if (tab.dataset.tab === rw.tab) continue;
+    tab.hidden = true;
+    hidden.unshift(tab);
+  }
+  more.querySelector("select").innerHTML = `<option value="" selected disabled>${escapeHtml(t("rewrite.more"))}</option>` + hidden.map((tab) => `<option value="${escapeHtml(tab.dataset.tab)}">${escapeHtml(tab.textContent)}</option>`).join("");
+}
+
+function switchTab(tab) {
+  const rw = overlay.rw;
+  if (!rw || (rw.tab === tab && !rw.revision)) return;
+  cancelRewrite();
+  rw.tab = tab;
+  rw.revision = null;
+  rw.error = null;
+  refreshRewriteCard();
+  requestModeResult();
+}
+
+function onRewriteClick(button) {
+  const rw = overlay.rw;
+  if (!rw) return;
+  switch (button.dataset.action) {
+    case "tab":
+      switchTab(button.dataset.tab);
+      break;
+    case "accept":
+      void acceptRewrite();
+      break;
+    case "revise":
+      openRevision();
+      break;
+    case "back":
+      closeRevision();
+      break;
+    case "copy": {
+      const view = rewriteView(rw);
+      invoke("copy_text", { text: view.text }).then(() => {
+        rw.copied = true;
+        refreshRewriteCard();
+        setTimeout(() => {
+          rw.copied = false;
+          if (overlay.rw === rw) refreshRewriteCard();
+        }, 1500);
+      }).catch((error) => console.warn("[emendo] copy failed", error));
+      break;
+    }
+    case "again":
+    case "retry":
+      if (rw.revision) requestRewrite(REVISION, rw.results.get(REVISION)?.base ?? rw.selection.text, rw.revision.instruction, button.dataset.action === "again");
+      else requestModeResult({ fresh: button.dataset.action === "again" });
+      break;
+  }
+}
+
+function onRewriteChange(event) {
+  const rw = overlay.rw;
+  const select = event.target;
+  if (!rw || select.tagName !== "SELECT") return;
+  if (select.dataset.action === "more" && select.value) switchTab(select.value);
+  if (select.dataset.action === "language") {
+    rw.language = select.value;
+    void invoke("update_rewrite_settings", { translateLanguage: select.value }).catch((error) => console.warn("[emendo] saving the language failed", error));
+    if (state.overlay.rewrite) state.overlay.rewrite.translateLanguage = select.value;
+    refreshRewriteCard();
+    requestModeResult();
+  }
+  if (select.dataset.action === "default") {
+    void invoke("update_rewrite_settings", { defaultAction: select.value }).catch((error) => console.warn("[emendo] saving the default action failed", error));
+    if (state.overlay.rewrite) state.overlay.rewrite.defaultAction = select.value;
+    refreshRewriteCard();
+  }
+}
+
+function openRevision() {
+  const rw = overlay.rw;
+  rw.revising = true;
+  refreshRewriteCard();
+  // The panel has to become key window before the field can take keys.
+  void invoke("set_overlay_focus", { focus: true }).then(() => document.querySelector(".rw-revise input")?.focus());
+}
+
+/** Leaves "Revise with AI": back to the tab's own result, keyboard back to the app. */
+function closeRevision() {
+  const rw = overlay.rw;
+  if (!rw) return;
+  if (rw.revision) cancelRewrite();
+  rw.revising = false;
+  rw.revision = null;
+  rw.results.delete(REVISION);
+  document.querySelector(".rw-revise input")?.blur();
+  void invoke("set_overlay_focus", { focus: false });
+  refreshRewriteCard();
+}
+
+/** Revises what the card shows (or the selection) as the user typed. */
+function submitRevision() {
+  const rw = overlay.rw;
+  const input = document.querySelector(".rw-revise input");
+  const instruction = input?.value.trim();
+  if (!rw || !instruction) return;
+  const view = rewriteView(rw);
+  const base = view.kind === "improve" || view.kind === "model" ? view.text : rw.selection.text;
+  if (base.length > REWRITE_LIMIT) return;
+  input.value = "";
+  rw.revision = { instruction };
+  requestRewrite(REVISION, base, instruction, false);
+}
+
+/**
+ * Writes the card's text into the app. Improve applies each suggestion on
+ * its own (back to front), so the formatting of the words around stays and
+ * the checker learns the new text without a re-check; a model's rewrite
+ * replaces the whole selection.
+ */
+async function acceptRewrite() {
+  const rw = overlay.rw;
+  const view = rewriteView(rw);
+  if (!(view.kind === "improve" || (view.kind === "model" && !view.streaming))) return;
+  rw.applying = true;
+  rw.error = null;
+  refreshRewriteCard();
+  try {
+    // Typed replacements go where the keyboard is: give it back to the app.
+    if (rw.revising) {
+      rw.revising = false;
+      await invoke("set_overlay_focus", { focus: false });
+    }
+    if (view.kind === "improve") {
+      const { steps, segments } = fixPlan(view.edits.map((edit) => edit.issue), state.overlay.issues || []);
+      for (const step of steps) await invoke("apply_fix", step);
+      for (const segment of segments) void emitTo("main", "fix-applied", segment);
+    } else {
+      const { start, text } = rw.selection;
+      await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text });
+    }
+  } catch (error) {
+    console.warn("[emendo] applying the rewrite failed", error);
+    rw.applying = false;
+    rw.error = t("rewrite.apply_failed", { error: diagnosticError(error) });
+    // What the card shows no longer matches the text: nothing to accept again.
+    rw.stale = !sameSelection(state.overlay?.selection, rw.selection);
+    refreshRewriteCard();
+    return;
+  }
+  closeSelectionCard();
+}
+
 const checker = createChecker({
   debounceMs: () => state.config?.debounce_ms || 450,
   onChange: schedulePublish,
@@ -698,7 +1248,19 @@ async function publishOverlay() {
   const colorOf = (id) => categories.find((c) => c.id === id)?.color || "#8ba69f";
   const { underlines, ...overlayView } = view;
   const spans = underlines.map((span) => ({ key: span.key, start: span.start, end: span.end, text: span.text, color: colorOf(span.category) }));
-  const payload = { ...overlayView, categories, fieldBounds: field.bounds };
+  const selection = selectionOf(field);
+  const rewrite = {
+    modes: (state.config?.rewrite_modes || []).filter((mode) => mode.enabled),
+    defaultAction: state.config?.default_action || IMPROVE,
+    translateLanguage: state.config?.translate_language || "",
+  };
+  const payload = {
+    ...overlayView,
+    categories,
+    fieldBounds: field.bounds,
+    selection: selection && { ...selection, coverage: checker.coverage(selection.start, selection.end) },
+    rewrite,
+  };
   const signature = JSON.stringify(payload);
   if (!state.overlayVisible || signature !== state.lastPublished) {
     try {
@@ -717,12 +1279,26 @@ async function publishOverlay() {
     state.lastUnderlines = spanSignature;
     invoke("set_underlines", { spans }).catch((error) => console.warn("[emendo] set_underlines failed", error));
   }
+  const handleSignature = JSON.stringify(selection);
+  if (handleSignature !== state.lastHandle) {
+    state.lastHandle = handleSignature;
+    invoke("set_selection_handle", { selection }).catch((error) => console.warn("[emendo] set_selection_handle failed", error));
+  }
+}
+
+/** The selected text of `field`, when it is worth rewriting (at least a word). */
+function selectionOf(field) {
+  const range = field?.selection;
+  const text = field?.selectedText;
+  if (!range || text == null || !isRewritable(text)) return null;
+  return { start: range.start, end: range.end, text };
 }
 
 /** `reason`: translation key of the status to show. */
 async function hideOverlay(reason) {
   state.overlayVisible = false;
   state.lastUnderlines = "";
+  state.lastHandle = "";
   try {
     await invoke("hide_overlay");
     setDiagnostic("overlay", reason);
@@ -752,6 +1328,7 @@ async function setPaused(paused) {
     publishDocumentState(null);
     checker.reset();
     await invoke("set_underlines", { spans: [] }).catch(() => {});
+    await invoke("set_selection_handle", { selection: null }).catch(() => {});
     await hideOverlay("status.overlay.paused");
   } else {
     void invoke("refresh_field");
@@ -769,6 +1346,8 @@ function onFieldUpdate(field) {
     return;
   }
   checker.update(field);
+  // A new selection alone changes nothing for the checker.
+  schedulePublish();
 }
 
 async function initMain() {
@@ -790,11 +1369,16 @@ async function initMain() {
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
     // Excluded apps changed from the menu bar, or a word was added to the
     // dictionary from a suggestion card.
+    // The rewrite card's default action or target language changed there.
     listen("config-changed", ({ payload }) => {
-      state.config = { ...state.config, excluded_apps: payload.excluded_apps, dictionary: payload.dictionary };
+      const { excluded_apps, dictionary, default_action, translate_language } = payload;
+      state.config = { ...state.config, excluded_apps, dictionary, default_action, translate_language };
       renderExcludedApps();
       renderDictionary();
-      checker.setDictionary(payload.dictionary || []);
+      const select = document.querySelector("#default-action");
+      if (select) select.value = default_action;
+      checker.setDictionary(dictionary || []);
+      schedulePublish();
     }),
     listen("pause-changed", ({ payload }) => void setPaused(Boolean(payload))),
     listen("accessibility-status", ({ payload }) => {
@@ -853,8 +1437,10 @@ async function initOverlay() {
       overlay.expanded = false;
       overlay.holdOpen = false;
       overlay.anchor = null;
+      endRewrite();
       app.dataset.mode = "collapsed";
     }),
+    listen("rewrite-partial", ({ payload }) => onRewritePartial(payload)),
     listen("overlay-direction", ({ payload }) => {
       app.dataset.direction = payload;
     }),
@@ -872,7 +1458,7 @@ function renderUnderlines() {
   let hovered = null;
   const draw = () => {
     app.innerHTML = marks
-      .map((mark) => `<div class="mark${mark.key === hovered ? " hovered" : ""}" style="left:${mark.x}px;top:${mark.y}px;width:${mark.width}px;height:${mark.height}px;--mark:${escapeHtml(mark.color)}"></div>`)
+      .map((mark) => `<div class="${mark.handle ? "handle" : "mark"}${mark.key === hovered ? " hovered" : ""}" style="left:${mark.x}px;top:${mark.y}px;width:${mark.width}px;height:${mark.height}px;--mark:${escapeHtml(mark.color)}"></div>`)
       .join("");
   };
   void listen("underline-marks", ({ payload }) => {

@@ -4,6 +4,8 @@
 //   http://127.0.0.1:1420/?window=overlay            card of the first underlined word
 //   http://127.0.0.1:1420/?window=overlay&anchor=2    card of the third one
 //   http://127.0.0.1:1420/?window=overlay&dir=up      card opening upwards
+//   http://127.0.0.1:1420/?window=overlay&selection=1 rewrite card at a selection
+//     (&tab=shorten opens another tab first, &checking=1 while the check runs)
 //   http://127.0.0.1:1420/?window=main                settings window
 //   http://127.0.0.1:1420/?window=main&lang=de        … in German
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
@@ -23,6 +25,20 @@ const MOCK_CATEGORIES = [
   { id: "clarity", name: "Clarity", color: "#3e7bfa", prompt: "Hard-to-read text.", enabled: true },
   { id: "style", name: "Style & tone", color: "#8e4ec6", prompt: "Tone and consistency.", enabled: true },
 ];
+const MOCK_MODES = [
+  { id: "rephrase", name: "Rephrase", prompt: "Rephrase the text.", enabled: true },
+  { id: "translate", name: "Translate", prompt: "Translate the text into {language}.", enabled: true },
+  { id: "shorten", name: "Shorten", prompt: "Shorten the text.", enabled: true },
+  { id: "friendly", name: "Friendly", prompt: "Make it friendlier.", enabled: true },
+  { id: "formal", name: "Formal", prompt: "Make it more formal.", enabled: true },
+];
+const MOCK_REWRITES = {
+  rephrase: "Ich habe es gestern erledigt, da ich Zeit hatte. Das Resultat war gut.",
+  translate: "I did it yesterday because I had time. The result was good.",
+  shorten: "Gestern erledigt, da ich Zeit hatte – mit gutem Ergebnis.",
+  friendly: "Ich hab das gestern gemacht, weil ich gerade Zeit hatte – und das Ergebnis war richtig gut!",
+  formal: "Ich habe dies gestern erledigt, da ich hierfür Zeit hatte. Das Ergebnis war zufriedenstellend.",
+};
 // Checks no longer return messages; the overlay fetches them on demand.
 const SAMPLE_ISSUES = [
   { start: 28, end: 33, replacement: ", weil", category: "correctness" },
@@ -42,11 +58,13 @@ function mockOverlayPayload() {
     failedCount: 0,
     hasText: true,
     fieldBounds: { x: 0, y: 0, width: 0, height: 0 },
+    selection: { start: 0, end: SAMPLE_TEXT.length, text: SAMPLE_TEXT, coverage: params.get("checking") ? "checking" : "done" },
+    rewrite: { modes: MOCK_MODES, defaultAction: params.get("tab") || "improve", translateLanguage: "" },
   };
 }
 
 const mockCommands = {
-  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "" }),
+  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "" }),
   add_to_dictionary: () => null,
   // ?lang=de shows the UI in German.
   get_language: () => ({ setting: params.get("lang") || "", resolved: params.get("lang") || "en", system: "en" }),
@@ -61,28 +79,48 @@ const mockCommands = {
   check_languagetool: () => ({ issues: [] }),
   verify_spelling: ({ words }) => words.map(() => ({ ok: false, replacement: "" })),
   languagetool_fingerprint: () => "",
+  prompt_fingerprint: () => "",
   read_field_text: () => SAMPLE_TEXT,
   explain_issues: async ({ items }) => {
     await new Promise((resolve) => setTimeout(resolve, 600));
     return items.map((item) => `Mock explanation for “${item.original}”.`);
   },
   set_underlines: () => null,
+  set_selection_handle: () => null,
+  set_overlay_focus: () => null,
+  copy_text: () => null,
+  update_rewrite_settings: () => null,
+  cancel_check: () => null,
+  // Streams the canned answer word by word, like the model would.
+  rewrite_text: async ({ instruction, requestId }) => {
+    const id = Object.keys(MOCK_REWRITES).find((key) => MOCK_MODES.find((mode) => mode.id === key && instruction.startsWith(mode.prompt.split("{")[0])));
+    const answer = MOCK_REWRITES[id] || `${SAMPLE_TEXT.replace("Ergebniss", "Ergebnis")} (${instruction})`;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const words = answer.split(/(?<= )/);
+    for (let i = 1; i <= words.length; i++) {
+      mockListeners.get("rewrite-partial")?.({ payload: { requestId, text: words.slice(0, i).join("") } });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    return answer;
+  },
   set_document_state: () => null,
   apply_fix: () => null,
   show_overlay: () => null,
   hide_overlay: () => null,
   refresh_field: () => null,
   open_accessibility_settings: () => null,
-  set_overlay_expanded: ({ expanded, cardHeight, anchor }) => {
+  set_overlay_expanded: ({ expanded, cardHeight, cardWidth: width, anchor }) => {
     // Same geometry as anchored_frame() in lib.rs (gap 6), for the mock word.
     const style = getComputedStyle(document.documentElement);
     const css = (name) => parseFloat(style.getPropertyValue(name));
-    const [pad, cardWidth] = [css("--pad"), css("--card-width")];
+    const [pad, cardWidth] = [css("--pad"), width || css("--card-width")];
     const direction = params.get("dir") || "down";
     const height = Math.min(cardHeight, css("--card-max-height"));
     const mockWindow = document.querySelector("#mock-window");
-    mockWindow.hidden = !(expanded && anchor);
-    if (mockWindow.hidden) return "down";
+    // Hidden, not removed from layout: like the native window, whose
+    // content can still be measured while it is hidden.
+    mockWindow.style.visibility = expanded && anchor ? "visible" : "hidden";
+    if (!(expanded && anchor)) return "down";
     const frame = {
       left: anchor.x - pad,
       top: direction === "down" ? anchor.y + anchor.height + 6 - pad : anchor.y - 6 - height - pad,
@@ -138,5 +176,10 @@ export function mountOverlayMock() {
   const issue = SAMPLE_ISSUES[Number(params.get("anchor") || 0)];
   const field = desktop.querySelector(".mock-field").getBoundingClientRect();
   const y = params.get("dir") === "up" ? field.bottom - 30 : field.top + 14;
+  if (params.get("selection")) {
+    // As if the cursor rested on the handle of the selected sample text.
+    mockListeners.get("underline-hover")?.({ payload: { key: "selection", rect: { x: field.left + 14, y: field.top + 12, width: 430, height: 42 } } });
+    return;
+  }
   mockListeners.get("underline-hover")?.({ payload: { key: `0:${issue.start}:${issue.end}`, rect: { x: field.left + 40, y, width: 50, height: 18 } } });
 }

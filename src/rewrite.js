@@ -1,0 +1,183 @@
+// The rewrite card at a selection: what "Improve" applies (the suggestions
+// already found, no request), the word diff shown for the model's rewrites,
+// and the target languages of a translation. Pure functions, tested with
+// `npm test`.
+
+/** Longest selection (characters) the model is asked to rewrite. */
+export const REWRITE_LIMIT = 5_000;
+
+/** The built-in tab that applies the existing suggestions. */
+export const IMPROVE = "improve";
+
+/** Whether a selection deserves the handle: at least one word. */
+export function isRewritable(text) {
+  return /\p{L}{2,}/u.test(text || "");
+}
+
+/**
+ * The suggestions "Improve" applies to `selection` ({ start, end, text } in
+ * field offsets): those with a replacement that lie wholly inside it and
+ * still match its text. Of overlapping ones (a word fix inside a rewritten
+ * sentence) the smaller, more specific one wins. Returns the edits relative
+ * to the selection, in text order, and the improved text.
+ */
+export function improveSelection(selection, issues) {
+  const candidates = [];
+  for (const issue of issues) {
+    if (issue.replacement == null) continue;
+    const start = issue.segmentStart + issue.start - selection.start;
+    const end = issue.segmentStart + issue.end - selection.start;
+    if (start < 0 || end > selection.text.length) continue;
+    if (selection.text.slice(start, end) !== issue.segmentText.slice(issue.start, issue.end)) continue;
+    candidates.push({ issue, start, end, replacement: issue.replacement });
+  }
+  candidates.sort((a, b) => a.end - a.start - (b.end - b.start) || a.start - b.start);
+  const edits = [];
+  for (const edit of candidates) {
+    if (!edits.some((other) => edit.start < other.end && other.start < edit.end)) edits.push(edit);
+  }
+  edits.sort((a, b) => a.start - b.start);
+  return { edits, text: applyEdits(selection.text, edits) };
+}
+
+/** `text` with non-overlapping `edits` ({ start, end, replacement }) applied. */
+export function applyEdits(text, edits) {
+  let result = "";
+  let at = 0;
+  for (const edit of [...edits].sort((a, b) => a.start - b.start)) {
+    result += text.slice(at, edit.start) + edit.replacement;
+    at = edit.end;
+  }
+  return result + text.slice(at);
+}
+
+/**
+ * How to apply the chosen suggestions one by one, so each replaces only its
+ * own words (the formatting of the rest stays): back to front, so earlier
+ * offsets stay valid, each with the text its segment has by then (the app
+ * only replaces a segment that reads exactly so). `all` are the suggestions
+ * shown, for what the checker keeps of each changed segment.
+ *
+ * Returns `steps` (arguments of `apply_fix`, in order) and `segments` (one
+ * `fix-applied` message per changed segment).
+ */
+export function fixPlan(chosen, all) {
+  const bySegment = new Map();
+  for (const issue of chosen) {
+    const id = `${issue.segmentStart}\u0000${issue.segmentText}`;
+    if (!bySegment.has(id)) bySegment.set(id, []);
+    bySegment.get(id).push(issue);
+  }
+  const steps = [];
+  const segments = [];
+  // Later segments first: replacing in them does not move earlier ones.
+  const ordered = [...bySegment.values()].sort((a, b) => b[0].segmentStart - a[0].segmentStart);
+  for (const fixes of ordered) {
+    const { segmentStart, segmentText } = fixes[0];
+    let text = segmentText;
+    for (const fix of [...fixes].sort((a, b) => b.start - a.start)) {
+      steps.push({ segmentStart, segmentText: text, start: fix.start, end: fix.end, replacement: fix.replacement });
+      text = text.slice(0, fix.start) + fix.replacement + text.slice(fix.end);
+    }
+    const shift = (offset) => offset + fixes.filter((fix) => fix.end <= offset).reduce((sum, fix) => sum + fix.replacement.length - (fix.end - fix.start), 0);
+    const remaining = all
+      .filter((other) => other.segmentStart === segmentStart && other.segmentText === segmentText && !fixes.includes(other))
+      .filter((other) => fixes.every((fix) => other.end <= fix.start || other.start >= fix.end))
+      .map(({ segmentStart: _start, segmentText: _text, key: _key, ...other }) => ({ ...other, start: shift(other.start), end: shift(other.end) }));
+    segments.push({ segmentStart, oldText: segmentText, newText: text, remaining });
+  }
+  return { steps, segments };
+}
+
+/** Words, the spaces between them and punctuation, as diff tokens. */
+function tokens(text) {
+  return text.match(/\s+|[\p{L}\p{N}\p{M}_'’-]+|./gsu) || [];
+}
+
+/**
+ * Word diff from `before` to `after`: runs of { type: "same" | "del" | "ins",
+ * text }. Long texts fall back to one replacement, as the table would be big.
+ */
+export function wordDiff(before, after) {
+  const a = tokens(before);
+  const b = tokens(after);
+  if (a.length * b.length > 4_000_000) {
+    return [before && { type: "del", text: before }, after && { type: "ins", text: after }].filter(Boolean);
+  }
+  // Longest common subsequence, filled from the end.
+  const width = b.length + 1;
+  const lcs = new Uint32Array((a.length + 1) * width);
+  for (let i = a.length - 1; i >= 0; i--) {
+    for (let j = b.length - 1; j >= 0; j--) {
+      lcs[i * width + j] = a[i] === b[j] ? lcs[(i + 1) * width + j + 1] + 1 : Math.max(lcs[(i + 1) * width + j], lcs[i * width + j + 1]);
+    }
+  }
+  const runs = [];
+  const push = (type, text) => {
+    const last = runs[runs.length - 1];
+    if (last?.type === type) last.text += text;
+    else runs.push({ type, text });
+  };
+  let i = 0;
+  let j = 0;
+  while (i < a.length && j < b.length) {
+    if (a[i] === b[j]) {
+      push("same", a[i]);
+      i++;
+      j++;
+    } else if (lcs[(i + 1) * width + j] >= lcs[i * width + j + 1]) push("del", a[i++]);
+    else push("ins", b[j++]);
+  }
+  while (i < a.length) push("del", a[i++]);
+  while (j < b.length) push("ins", b[j++]);
+  // A space alone between two changes reads better as part of them.
+  for (let k = 1; k < runs.length - 1; k++) {
+    if (runs[k].type === "same" && /^\s+$/.test(runs[k].text) && runs[k - 1].type !== "same" && runs[k + 1].type !== "same") {
+      runs.splice(k, 1, { type: "del", text: runs[k].text }, { type: "ins", text: runs[k].text });
+    }
+  }
+  return mergeRuns(runs);
+}
+
+/** Groups each stretch of changes as all deletions, then all insertions. */
+function mergeRuns(runs) {
+  const merged = [];
+  let del = "";
+  let ins = "";
+  const flush = () => {
+    if (del) merged.push({ type: "del", text: del });
+    if (ins) merged.push({ type: "ins", text: ins });
+    del = ins = "";
+  };
+  for (const run of runs) {
+    if (run.type === "del") del += run.text;
+    else if (run.type === "ins") ins += run.text;
+    else {
+      flush();
+      merged.push(run);
+    }
+  }
+  flush();
+  return merged;
+}
+
+/** Target languages of a translation, as BCP 47 codes. */
+export const TARGET_LANGUAGES = ["de", "en-US", "en-GB", "fr", "es", "it", "nl", "pl", "pt", "cs", "da", "sv", "uk"];
+
+/** A modes prompt asks for a target language when it says `{language}`. */
+export const needsLanguage = (prompt) => prompt.includes("{language}");
+
+/** The prompt with `{language}` replaced by the language's English name (for the model). */
+export function fillLanguage(prompt, code) {
+  const name = new Intl.DisplayNames(["en"], { type: "language" }).of(code) || code;
+  return prompt.replaceAll("{language}", name);
+}
+
+const GERMAN = /\b(und|der|die|das|ist|nicht|ich|wir|sie|mit|auf|für|ein|eine|dass|wird|werden|auch|oder|zu|im|den|dem|des)\b|[äöüß]/giu;
+
+/** Where a translation goes when none was chosen yet: German text to English, everything else to German. */
+export function defaultTarget(text) {
+  const words = (text.match(/\p{L}+/gu) || []).length;
+  const german = (text.match(GERMAN) || []).length;
+  return words && german / words > 0.08 ? "en-US" : "de";
+}
