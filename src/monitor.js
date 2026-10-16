@@ -2,7 +2,7 @@ import { invoke, listen } from "./bridge.js";
 import { createChecker } from "./checker.js";
 import { t } from "./i18n.js";
 import { IMPROVE, isRewritable } from "./rewrite.js";
-import { fieldSummary, onLanguageChanged, renderDictionary, renderExcludedApps, renderSettings, setDiagnostic, updatePermissionUI } from "./settings.js";
+import { fieldSummary, isEditing, noteDictionary, onLanguageChanged, renderExcludedApps, renderSettings, setDiagnostic, updatePermissionUI } from "./settings.js";
 import { loadLanguage, state } from "./state.js";
 import { diagnosticError, timestamp } from "./ui.js";
 
@@ -179,11 +179,12 @@ export async function initMain() {
     // The rewrite card's default action or target language changed there.
     listen("config-changed", ({ payload }) => {
       const { excluded_apps, dictionary, default_action, translate_language } = payload;
+      const added = (dictionary || []).filter((word) => !(state.config.dictionary || []).includes(word));
       state.config = { ...state.config, excluded_apps, dictionary, default_action, translate_language };
       renderExcludedApps();
-      renderDictionary();
+      noteDictionary(added);
       const select = document.querySelector("#default-action");
-      if (select && document.activeElement !== select) select.value = default_action;
+      if (select && !isEditing(select)) select.value = default_action;
       checker.setDictionary(dictionary || []);
       schedulePublish();
     }),

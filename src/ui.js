@@ -1,5 +1,5 @@
 import { getLanguage } from "./i18n.js";
-import { textOnAccent } from "./settings-model.js";
+import { readableOn, textOnAccent } from "./settings-model.js";
 
 export function escapeHtml(value) {
   return String(value)
@@ -51,9 +51,11 @@ export function applyAppearance({ accent, nativeMaterial } = {}) {
   if (typeof accent === "string" && HEX_COLOR.test(accent)) {
     root.style.setProperty("--accent", accent);
     root.style.setProperty("--text-on-accent", textOnAccent(accent));
+    // The accent as text (links, "Add …"), readable on light and dark surfaces.
+    root.style.setProperty("--accent-text-light", readableOn(accent, "#ffffff"));
+    root.style.setProperty("--accent-text-dark", readableOn(accent, "#2a2a2c"));
   } else {
-    root.style.removeProperty("--accent");
-    root.style.removeProperty("--text-on-accent");
+    for (const name of ["--accent", "--text-on-accent", "--accent-text-light", "--accent-text-dark"]) root.style.removeProperty(name);
   }
   root.dataset.material = nativeMaterial ? "native" : "opaque";
 }

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createSaveQueue, detectOs, needsCacheReset, textOnAccent, validateField } from "./settings-model.js";
+import { createSaveQueue, detectOs, listForSave, mergeWords, needsCacheReset, readableOn, textOnAccent, validateField } from "./settings-model.js";
 
 test("detectOs reads the user agent and honours the override", () => {
   assert.equal(detectOs("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"), "macos");
@@ -68,4 +68,58 @@ test("cache is reset only when a fingerprint changed", () => {
   assert.equal(needsCacheReset(f, { ...f }), false);
   assert.equal(needsCacheReset(f, { ...f, prompt: "p2" }), true);
   assert.equal(needsCacheReset(f, { ...f, languagetool: "l2" }), true);
+});
+
+test("mergeWords keeps the typed lines and adds words that arrived meanwhile", () => {
+  assert.deepEqual(mergeWords(["Thünen", "Pahm"], ["Plankl"]), ["Thünen", "Pahm", "Plankl"]);
+  assert.deepEqual(mergeWords(["Thünen", "Plankl"], ["Plankl"]), ["Thünen", "Plankl"]);
+  assert.deepEqual(mergeWords(["Thünen"], []), ["Thünen"]);
+});
+
+const saved = [
+  { id: "correctness", name: "Correctness", color: "#e5484d", prompt: "Errors.", enabled: true },
+  { id: "clarity", name: "Clarity", color: "#3e7bfa", prompt: "Hard text.", enabled: true },
+];
+
+test("listForSave keeps the saved version of an existing row that is being emptied", () => {
+  const rows = [{ ...saved[0], prompt: "" }, saved[1]];
+  const { items, incomplete } = listForSave(rows, saved);
+  assert.deepEqual(items, saved);
+  assert.deepEqual(incomplete, ["correctness"]);
+});
+
+test("listForSave leaves out new rows until complete and gives them a free id", () => {
+  const half = { id: "", name: "Clarity", color: "#000000", prompt: "", enabled: true };
+  assert.deepEqual(listForSave([...saved, half], saved).items.map((c) => c.id), ["correctness", "clarity"]);
+  const full = { ...half, prompt: "Another." };
+  // "clarity" is taken even while that row is being edited.
+  const rows = [saved[0], { ...saved[1], prompt: "" }, full];
+  assert.deepEqual(listForSave(rows, saved).items.map((c) => c.id), ["correctness", "clarity", "clarity-2"]);
+  assert.deepEqual(listForSave([full], [], { reserved: ["clarity"] }).items.map((c) => c.id), ["clarity-2"]);
+});
+
+test("listForSave keeps one category switched on", () => {
+  const rows = saved.map((c) => ({ ...c, enabled: false }));
+  const { items, noneEnabled } = listForSave(rows, saved, { requireEnabled: true });
+  assert.equal(noneEnabled, true);
+  assert.deepEqual(items.map((c) => c.enabled), [true, true]);
+  assert.equal(listForSave(rows, saved).noneEnabled, false);
+});
+
+test("readableOn darkens or lightens an accent until text in it is readable", () => {
+  const contrast = (a, b) => {
+    const l = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4)).reduce((sum, c, i) => sum + c * [0.2126, 0.7152, 0.0722][i], 0);
+    const [x, y] = [l(a), l(b)].sort((m, n) => n - m);
+    return (x + 0.05) / (y + 0.05);
+  };
+  for (const accent of ["#ffc600", "#8c8c8c", "#007aff", "#2f9e75"]) {
+    assert.ok(contrast(readableOn(accent, "#ffffff"), "#ffffff") >= 4.5, accent);
+    assert.ok(contrast(readableOn(accent, "#2a2a2c"), "#2a2a2c") >= 4.5, accent);
+  }
+  assert.equal(readableOn("#1a7f45", "#ffffff"), "#1a7f45"); // already readable: unchanged
+});
+
+test("listForSave reports which new row got which id", () => {
+  const rows = [saved[0], { id: "", name: "Ton", color: "#000000", prompt: "Ton.", enabled: true }];
+  assert.deepEqual(listForSave(rows, saved).assigned, [[1, "ton"]]);
 });

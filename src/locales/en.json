@@ -69,6 +69,7 @@
 
   "save.saved": "Saved",
   "validation.url": "Enter an http or https address.",
+  "validation.incomplete": "Enter a name and a prompt; until then the saved version stays.",
   "validation.range": "Enter a value from {min} to {max}.",
   "save.failed": "Could not save: {error}",
 

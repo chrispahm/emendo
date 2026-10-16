@@ -69,6 +69,7 @@
 
   "save.saved": "Gesichert",
   "validation.url": "Gib eine http- oder https-Adresse ein.",
+  "validation.incomplete": "Gib einen Namen und einen Prompt ein; bis dahin bleibt die gespeicherte Fassung.",
   "validation.range": "Gib einen Wert von {min} bis {max} ein.",
   "save.failed": "Sichern fehlgeschlagen: {error}",
 

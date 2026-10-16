@@ -3,7 +3,7 @@ import { languageName, languages, setLanguage, t, translate } from "./i18n.js";
 import { IMPROVE } from "./rewrite.js";
 import { checker, refreshFingerprint } from "./monitor.js";
 import { app, state } from "./state.js";
-import { createSaveQueue, needsCacheReset, validateField } from "./settings-model.js";
+import { createSaveQueue, listForSave, mergeWords, needsCacheReset, validateField } from "./settings-model.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 
 /** Sets a status: a translation key, or a function returning the text (for composed ones). */
@@ -112,6 +112,7 @@ export function renderSettings() {
           <h1 class="page-title" data-i18n="nav.categories"></h1>
           <p class="group-caption" data-i18n="categories.hint"></p>
           <div id="category-list" class="group list"></div>
+          <p class="field-error list-error" data-for="category-list" hidden></p>
           <button id="add-category" class="button add" type="button" data-i18n="categories.add"></button>
         </section>
 
@@ -206,6 +207,9 @@ export function renderSettings() {
   };
   window.addEventListener("blur", flush);
   window.addEventListener("beforeunload", flush);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) flush();
+  });
   const nav = document.querySelector(".sidebar");
   nav.addEventListener("click", (event) => {
     const item = event.target.closest(".nav-item");
@@ -349,7 +353,7 @@ export function updatePermissionUI() {
 /**
  * One category or rewrite mode in its list: a summary line (colour dot,
  * name, prompt preview, switch) that opens an editor below it. Ids, names
- * and classes stay as readCategories/readModes expect them.
+ * and classes stay as readList expects them.
  */
 function listRow(kind, item, { expanded = false } = {}) {
   const prefix = kind === "category" ? "category" : "mode";
@@ -371,6 +375,7 @@ function listRow(kind, item, { expanded = false } = {}) {
         <label class="editor-field"><span data-i18n="${prefix}.name"></span><input name="${prefix}-name" type="text" value="${escapeHtml(item.name)}" data-i18n-placeholder="${prefix}.name.placeholder" /></label>
         ${color}
         <label class="editor-field"><span data-i18n="${prefix}.prompt"></span><textarea name="${prefix}-prompt" rows="3" data-i18n-placeholder="${prefix}.prompt.placeholder">${escapeHtml(item.prompt)}</textarea></label>
+        <p class="field-error" hidden></p>
         <button class="remove remove-${prefix}${kind === "mode" ? " remove-category" : ""}" type="button" data-i18n="${prefix}.remove"></button>
       </div>
     </div>`;
@@ -433,24 +438,6 @@ function renderModes(modes) {
   renderDefaultAction();
 }
 
-/** Rewrite modes from the form. New ones get an id derived from their name. */
-function readModes(form) {
-  const rows = [...form.querySelectorAll("#mode-list .category-row")].filter((row) => complete(row, "mode"));
-  const taken = new Set([IMPROVE, ...rows.map((row) => row.dataset.id).filter(Boolean)]);
-  return rows.map((row) => {
-    const name = row.querySelector("[name=mode-name]").value.trim();
-    let id = row.dataset.id;
-    if (!id) {
-      const base = slugify(name);
-      id = base;
-      for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
-      taken.add(id);
-      row.dataset.id = id;
-    }
-    return { id, name, prompt: row.querySelector("[name=mode-prompt]").value.trim(), enabled: row.querySelector("[name=mode-enabled]").checked };
-  });
-}
-
 export function renderExcludedApps() {
   const list = document.querySelector("#excluded-list");
   if (!list) return;
@@ -464,11 +451,23 @@ export function renderExcludedApps() {
     : `<div class="row"><span class="row-desc">${escapeHtml(t("excluded.none"))}</span></div>`;
 }
 
+/** Whether the user is working in this field right now (its window has the focus too). */
+export const isEditing = (field) => document.hasFocus() && document.activeElement === field;
+
+// Words added from a card while the user was typing in the dictionary: kept
+// out of the field (not under their cursor) and merged into the next save.
+let addedWords = [];
+
 export function renderDictionary() {
   const field = document.querySelector("#config-form")?.elements.dictionary;
-  // Never under the user's cursor: a word added from a card must not
-  // overwrite what they are typing.
-  if (field && document.activeElement !== field) field.value = (state.config.dictionary || []).join("\n");
+  if (field && !isEditing(field)) field.value = (state.config.dictionary || []).join("\n");
+}
+
+/** The dictionary changed elsewhere (a card): show it, or keep the new words for the next save. */
+export function noteDictionary(added) {
+  const field = document.querySelector("#config-form")?.elements.dictionary;
+  if (field && isEditing(field)) addedWords = mergeWords(addedWords, added);
+  else renderDictionary();
 }
 
 function renderCategories(categories) {
@@ -478,36 +477,41 @@ function renderCategories(categories) {
   list.querySelectorAll(".list-row").forEach(updateSummary);
 }
 
-/** Rows still being filled in (no name or no prompt yet) are not saved: the native side would refuse them. */
-const complete = (row, kind) => row.querySelector(`[name=${kind}-name]`).value.trim() !== "" && row.querySelector(`[name=${kind}-prompt]`).value.trim() !== "";
-
-function slugify(name) {
-  return name.toLowerCase().replace(/ß/g, "ss").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "category";
-}
-
-/** Categories from the form. New ones get an id derived from their name. */
-function readCategories(form) {
-  const rows = [...form.querySelectorAll("#category-list .category-row")].filter((row) => complete(row, "category"));
-  const taken = new Set(rows.map((row) => row.dataset.id).filter(Boolean));
-  return rows.map((row) => {
-    const name = row.querySelector("[name=category-name]").value.trim();
-    let id = row.dataset.id;
-    if (!id) {
-      const base = slugify(name);
-      id = base;
-      for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
-      taken.add(id);
-      // Kept from now on, so the next save does not derive it again.
-      row.dataset.id = id;
-    }
-    return {
-      id,
-      name,
-      color: row.querySelector("[name=category-color]").value,
-      prompt: row.querySelector("[name=category-prompt]").value.trim(),
-      enabled: row.querySelector("[name=category-enabled]").checked,
-    };
+/**
+ * Categories or rewrite modes as the list shows them, ready to save (see
+ * listForSave). New rows that got an id keep it; rows being emptied say why.
+ */
+function readList(form, kind) {
+  const list = form.querySelector(kind === "category" ? "#category-list" : "#mode-list");
+  const rows = [...list.querySelectorAll(".list-row")];
+  const read = (row) => ({
+    id: row.dataset.id,
+    name: row.querySelector(`[name=${kind}-name]`).value,
+    ...(kind === "category" ? { color: row.querySelector("[name=category-color]").value } : {}),
+    prompt: row.querySelector(`[name=${kind}-prompt]`).value,
+    enabled: row.querySelector(`[name=${kind}-enabled]`).checked,
   });
+  const saved = (kind === "category" ? state.config.categories : state.config.rewrite_modes) || [];
+  const result = listForSave(rows.map(read), saved, kind === "category" ? { requireEnabled: true } : { reserved: [IMPROVE] });
+  for (const [index, id] of result.assigned) rows[index].dataset.id = id;
+  for (const row of rows) {
+    const error = row.querySelector(".field-error");
+    error.hidden = !result.incomplete.includes(row.dataset.id);
+    error.textContent = error.hidden ? "" : t("validation.incomplete");
+  }
+  const listError = list.parentElement.querySelector(`.field-error[data-for="${kind}-list"]`);
+  if (listError) {
+    listError.hidden = !result.noneEnabled;
+    listError.textContent = result.noneEnabled ? t("error.no_category") : "";
+  }
+  if (result.noneEnabled) {
+    // The last switch cannot go off: show the saved state again.
+    for (const row of rows) {
+      const item = result.items.find((other) => other.id === row.dataset.id);
+      if (item) row.querySelector(`[name=${kind}-enabled]`).checked = item.enabled;
+    }
+  }
+  return result.items;
 }
 
 const saveQueue = createSaveQueue((config) => invoke("save_config", { config }));
@@ -550,9 +554,9 @@ function readConfig(form) {
     temperature: Number(field("temperature")),
     languagetool_enabled: languagetoolEnabled,
     languagetool_url: languagetoolUrl,
-    dictionary: form.elements.dictionary.value.split("\n"),
-    categories: readCategories(form),
-    rewrite_modes: readModes(form),
+    dictionary: mergeWords(form.elements.dictionary.value.split("\n"), addedWords),
+    categories: readList(form, "category"),
+    rewrite_modes: readList(form, "mode"),
     default_action: document.querySelector("#default-action").value || IMPROVE,
     // Chosen in the rewrite card.
     translate_language: state.config.translate_language || "",
@@ -572,7 +576,10 @@ export async function scheduleSave() {
   try {
     const saved = await saveQueue.push(config);
     state.config = saved;
+    addedWords = addedWords.filter((word) => !(saved.dictionary || []).includes(word));
     renderDictionary();
+    // New modes got their ids: offer them as the default action.
+    renderDefaultAction();
     checker.setDictionary(saved.dictionary || []);
     const before = state.fingerprints;
     await refreshFingerprint();
