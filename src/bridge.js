@@ -8,6 +8,8 @@
 //     (&tab=shorten opens another tab first, &checking=1 while the check runs)
 //   http://127.0.0.1:1420/?window=main                settings window
 //   http://127.0.0.1:1420/?window=main&lang=de        … in German
+//   …&os=windows                                      Windows design tokens
+//   …&accent=%23ffc600                                a system accent colour
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { emit as tauriEmit, emitTo as tauriEmitTo, listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -75,6 +77,7 @@ const mockCommands = {
   save_config: ({ config }) => config,
   get_accessibility_status: () => true,
   get_process_path: () => "(browser mock)",
+  get_appearance: () => ({ accent: params.get("accent"), nativeMaterial: false }),
   check_text: () => ({ issues: SAMPLE_ISSUES }),
   check_languagetool: () => ({ issues: [] }),
   verify_spelling: ({ words }) => words.map(() => ({ ok: false, replacement: "" })),

@@ -1,4 +1,5 @@
 import { getLanguage } from "./i18n.js";
+import { textOnAccent } from "./settings-model.js";
 
 export function escapeHtml(value) {
   return String(value)
@@ -26,3 +27,22 @@ export const ICONS = {
   back: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8H3.5M7.5 3.5L3 8l4.5 4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
   send: `<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 13V3.5M3.5 8L8 3.5 12.5 8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
 };
+
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+
+/**
+ * Applies what get_appearance / appearance-changed report: the system accent
+ * colour (with a readable text colour on it), or the stylesheet's fallback,
+ * and whether the window sits on a native material.
+ */
+export function applyAppearance({ accent, nativeMaterial } = {}) {
+  const root = document.documentElement;
+  if (typeof accent === "string" && HEX_COLOR.test(accent)) {
+    root.style.setProperty("--accent", accent);
+    root.style.setProperty("--text-on-accent", textOnAccent(accent));
+  } else {
+    root.style.removeProperty("--accent");
+    root.style.removeProperty("--text-on-accent");
+  }
+  root.dataset.material = nativeMaterial ? "native" : "opaque";
+}

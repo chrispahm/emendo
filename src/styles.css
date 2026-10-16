@@ -1,15 +1,95 @@
+/* ---------- Design tokens ----------
+   Colours live only in these blocks; component rules use the tokens. Light
+   values first, dark ones below, then what differs per OS
+   (html[data-os], set in main.js) and over a native material
+   (html[data-material="native"], set from get_appearance). --accent and
+   --text-on-accent are overridden inline with the system accent colour. */
 :root {
-  color: #e8eef7;
-  background: #11151d;
-  font-family: -apple-system, BlinkMacSystemFont, "Avenir Next", "Helvetica Neue", sans-serif;
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
+  color-scheme: light dark;
+  --window-bg: #f5f5f7;
+  --sidebar-bg: #e9e9ec;
+  --group-bg: #ffffff;
+  --card-bg: #ffffff;
+  --control-bg: #ffffff;
+  --hover-bg: rgba(0, 0, 0, .05);
+  --selected-bg: rgba(0, 0, 0, .08);
+  --text: #1d1d1f;
+  --text-secondary: #5f5f64;
+  --text-tertiary: #737378;
+  --text-on-accent: #ffffff;
+  --separator: rgba(0, 0, 0, .1);
+  --control-border: rgba(0, 0, 0, .16);
+  --accent: #2f9e75;
+  --success: #1a7f45;
+  --danger: #c4302b;
+  --warning: #9a5b00;
+  --shadow-color: rgba(0, 0, 0, .18);
+  --mock-a: #e4e4e8;
+  --mock-b: #d9d9de;
+
+  --accent-hover: color-mix(in srgb, var(--accent) 85%, var(--text));
+  --accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --success-soft: color-mix(in srgb, var(--success) 12%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 10%, transparent);
+  --focus-ring: 0 0 0 3px color-mix(in srgb, var(--accent) 40%, transparent);
+
+  --font: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  --fs-body: 13px;
+  --fs-small: 11px;
+  --fs-title: 20px;
+  --radius-control: 6px;
+  --radius-group: 10px;
+  --radius-card: 12px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --window-bg: #1e1e1f;
+    --sidebar-bg: #262628;
+    --group-bg: #2a2a2c;
+    --card-bg: #2a2a2c;
+    --control-bg: rgba(255, 255, 255, .06);
+    --hover-bg: rgba(255, 255, 255, .07);
+    --selected-bg: rgba(255, 255, 255, .11);
+    --text: #f5f5f7;
+    --text-secondary: #a8a8ad;
+    --text-tertiary: #909095;
+    --separator: rgba(255, 255, 255, .1);
+    --control-border: rgba(255, 255, 255, .16);
+    --accent: #5dcaa5;
+    --success: #4cc38a;
+    --danger: #ff6b62;
+    --warning: #e3a33b;
+    --shadow-color: rgba(0, 0, 0, .5);
+    --mock-a: #232327;
+    --mock-b: #1b1b1e;
+  }
+}
+
+html[data-os="windows"] {
+  --font: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  --fs-body: 14px;
+  --fs-small: 12px;
+  --radius-control: 4px;
+  --radius-group: 8px;
+  --radius-card: 8px;
+}
+
+html[data-material="native"] {
+  --sidebar-bg: transparent;
+  --card-bg: transparent;
 }
 
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 100%; min-height: 100vh; background: radial-gradient(circle at 20% 0%, #273f4b 0%, transparent 38%), #11151d; }
-button, input, select { font: inherit; }
+body { margin: 0; min-width: 100%; min-height: 100vh; color: var(--text); background: var(--window-bg); font: var(--fs-body)/1.4 var(--font); font-synthesis: none; -webkit-font-smoothing: antialiased; }
+button, input, select, textarea { font: inherit; color: inherit; }
 button { cursor: pointer; }
+:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
 
 .settings-shell { max-width: 760px; margin: 0 auto; padding: 52px 54px 64px; }
 .hero { margin-bottom: 28px; }
@@ -17,8 +97,8 @@ button { cursor: pointer; }
 .eyebrow { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
 .live-dot { width: 8px; height: 8px; border-radius: 50%; background: #8ee6bd; box-shadow: 0 0 0 4px rgba(142,230,189,.12); }
 h1, h2, p { margin-top: 0; }
-h1 { margin-bottom: 14px; max-width: 560px; font: 700 39px/1.05 "Avenir Next", -apple-system, BlinkMacSystemFont, sans-serif; letter-spacing: -.04em; }
-h2 { margin-bottom: 6px; font: 600 16px/1.2 "Avenir Next", -apple-system, BlinkMacSystemFont, sans-serif; }
+h1 { margin-bottom: 14px; max-width: 560px; font-size: 39px; font-weight: 700; line-height: 1.05; letter-spacing: -.04em; }
+h2 { margin-bottom: 6px; font-size: 16px; font-weight: 600; line-height: 1.2; }
 .hero-copy { max-width: 560px; color: #a6b2c4; font-size: 15px; line-height: 1.6; }
 .card { margin-top: 16px; padding: 22px; border: 1px solid rgba(183, 204, 223, .13); border-radius: 18px; background: rgba(31, 39, 51, .84); box-shadow: 0 18px 45px rgba(0,0,0,.18); }
 .permission-card { display: flex; gap: 16px; }
@@ -186,11 +266,12 @@ html.underline-window, html.underline-window body { min-height: 0; height: 100%;
 .mark::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px; border-radius: 1px; background: var(--mark); }
 .mark.hovered { background: color-mix(in srgb, var(--mark) 18%, transparent); }
 /* The handle left of a selection; resting the cursor on it opens the rewrite card. */
-.handle { position: absolute; border-radius: 7px; background: #2f9e75 url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5'%3E%3Cpath d='M1 1l3 3 3-3' fill='none' stroke='white' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center; box-shadow: 0 1px 3px rgba(0, 0, 0, .3); transition: background-color .12s, transform .12s; }
-.handle.hovered { background-color: #23805e; transform: scale(1.06); }
+.handle { position: absolute; border-radius: 7px; background-color: var(--accent); box-shadow: 0 1px 3px var(--shadow-color); transition: background-color .12s, transform .12s; }
+.handle::after { content: ""; position: absolute; inset: 0; background: var(--text-on-accent); -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5'%3E%3Cpath d='M1 1l3 3 3-3' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5'%3E%3Cpath d='M1 1l3 3 3-3' fill='none' stroke='black' stroke-width='1.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center; }
+.handle.hovered { background-color: var(--accent-hover); transform: scale(1.06); }
 
 /* ---------- Browser mock (Vite dev server without Tauri) ---------- */
-body.mock { background: repeating-conic-gradient(#1a2029 0% 25%, #151a22 0% 50%) 0 0 / 24px 24px; }
+body.mock { background: repeating-conic-gradient(var(--mock-a) 0% 25%, var(--mock-b) 0% 50%) 0 0 / 24px 24px; }
 .mock-desktop { position: fixed; inset: 0; }
 .mock-field { position: absolute; top: 260px; left: 120px; width: 460px; height: 120px; padding: 12px 14px; border: 1px solid #3a4759; border-radius: 8px; color: #222; background: #f6f6f3; font-size: 14px; line-height: 1.5; }
 .mock-window { position: absolute; outline: 1px dashed rgba(255, 255, 255, .25); }
