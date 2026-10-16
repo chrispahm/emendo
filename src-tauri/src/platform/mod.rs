@@ -189,7 +189,7 @@ mod unsupported {
     pub fn target_pid() -> Option<i32> {
         None
     }
-    pub fn millis_since_scroll_in(_area: &Rect) -> Option<u64> {
+    pub fn millis_since_scroll_in(_area: &Rect, _except: Option<&Rect>) -> Option<u64> {
         None
     }
     pub fn probe_rect(_start: usize, _end: usize) -> Option<Rect> {

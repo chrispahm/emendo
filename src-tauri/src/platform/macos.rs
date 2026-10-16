@@ -1737,8 +1737,11 @@ pub fn replace_range(
     app.set("AXFrontmost", CFBoolean::true_value().as_CFTypeRef());
 
     match model {
-        TextModel::Value => replace_via_value(element, &edit),
-        TextModel::Markers | TextModel::Ranged => replace_via_typing(element, model, pid, &edit),
+        // Word exposes short documents whole in AXValue, but AXSelectedText
+        // is read-only there and it ignores AXValue writes while reporting
+        // success: type into it like into the editors below.
+        TextModel::Value if element.is_settable("AXSelectedText") => replace_via_value(element, &edit),
+        _ => replace_via_typing(element, model, pid, &edit),
     }
 }
 
@@ -1798,12 +1801,14 @@ fn replace_via_value(element: &AxElement, edit: &Edit) -> Result<(), String> {
     units.splice(from..to, edit.replacement.encode_utf16());
     let value = CFString::new(&String::from_utf16_lossy(&units));
     match element.set("AXValue", value.as_concrete_TypeRef() as CFTypeRef) {
-        K_AX_ERROR_SUCCESS => Ok(()),
+        // Some apps answer success without changing anything.
+        K_AX_ERROR_SUCCESS if edit.segment_reads(element, TextModel::Value, &edit.new_segment) => Ok(()),
+        K_AX_ERROR_SUCCESS => Err(t("fix.rejected")),
         error => Err(format!("macOS rejected the text replacement (AX error {error})")),
     }
 }
 
-/// Editors that do not let us set the selected text (WebKit, Word): select the
+/// Fields that do not let us set the selected text (WebKit, Word): select the
 /// span, then type the replacement into the app. Every step is verified,
 /// because typed keys go wherever the keyboard focus is.
 fn replace_via_typing(element: &AxElement, model: TextModel, pid: i32, edit: &Edit) -> Result<(), String> {
@@ -2182,11 +2187,12 @@ pub fn start_scroll_watch() {
     });
 }
 
-/// Milliseconds since the last scroll or drag inside `area`, if any.
-pub fn millis_since_scroll_in(area: &Rect) -> Option<u64> {
+/// Milliseconds since the last scroll or drag inside `area` but not inside
+/// `except` (the open card, which lies over the field), if any.
+pub fn millis_since_scroll_in(area: &Rect, except: Option<&Rect>) -> Option<u64> {
     let (at, x, y) = *LAST_SCROLL.lock().ok()?;
-    let inside = x >= area.x && x <= area.right() && y >= area.y && y <= area.bottom();
-    (at > 0 && inside).then(|| now_millis().saturating_sub(at))
+    let within = |rect: &Rect| x >= rect.x && x <= rect.right() && y >= rect.y && y <= rect.bottom();
+    (at > 0 && within(area) && !except.is_some_and(within)).then(|| now_millis().saturating_sub(at))
 }
 
 /// Cheap motion probe: the screen rectangle of the first character of a span

@@ -837,9 +837,16 @@ fn start_underline_tracker(app: AppHandle) {
                 .and_then(|(start, end)| platform::probe_rect(start, end))
                 .map(|r| [r.x, r.y, r.width, r.height].map(|v| v.round() as i64));
             // Word keeps reporting the old positions while it scrolls, so
-            // scroll input over the field counts as motion by itself.
+            // scroll input over the field counts as motion by itself. Not
+            // over the open card: a click on it that moves the pointer a
+            // little is a drag, and closing the card then swallowed the click.
+            let card = state
+                .overlay
+                .lock()
+                .ok()
+                .and_then(|layout| (layout.visible && layout.expanded).then_some(layout.window));
             let scrolling = frame
-                .and_then(|frame| platform::millis_since_scroll_in(&frame))
+                .and_then(|frame| platform::millis_since_scroll_in(&frame, card.as_ref()))
                 .is_some_and(|age| age < 120);
             // Marks that were just drawn (a new field, or back from another
             // app) sit where the text is now: watch from here on instead of
@@ -847,6 +854,13 @@ fn start_underline_tracker(app: AppHandle) {
             // right after appearing.
             let fresh = has_marks && (!had_marks || probe != last_span);
             let moved = !fresh && (rounded != last_probe || front != last_front || scrolling);
+            if moved && has_marks && !hidden {
+                log!(
+                    "[emendo] underlines-moving probe={} front={} scrolling={scrolling}",
+                    rounded != last_probe,
+                    front != last_front
+                );
+            }
             last_probe = rounded;
             last_front = front;
             (last_span, had_marks) = (probe, has_marks);
