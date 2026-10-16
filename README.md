@@ -4,7 +4,7 @@
 
 Emendo is for organisations where cloud writing assistants such as Grammarly are not allowed for data-protection reasons, but an on-premise LLM with an OpenAI-compatible API (vLLM, SGLang, Ollama, …) is available — companies, public authorities, research institutes. It is an early prototype and meant to become open source.
 
-The shell is Tauri; the shared frontend owns settings, the checking logic and the floating suggestion card, while each OS supplies an accessibility adapter behind the Rust platform boundary. macOS is implemented; Windows is planned.
+The shell is Tauri; the shared frontend owns settings, the checking logic and the floating suggestion card (one module per window: `settings.js`, `monitor.js`, `overlay.js`, `rewrite-card.js`), while each OS supplies an accessibility adapter behind the Rust platform boundary. macOS is implemented; Windows is planned.
 
 ## Run the macOS MVP
 
@@ -42,6 +42,8 @@ With Vite running, open the overlay with mock data and no Tauri/Accessibility in
 - `…&selection=1` — the rewrite card at a selection (`&tab=translate` opens another tab first, `&checking=1` while the selection is still being checked)
 - `http://127.0.0.1:1420/?window=main` — settings window
 - `…&lang=de` — either window in German
+- `…&os=windows` — with the Windows design tokens
+- `…&accent=%23ffc600` — with a given system accent colour
 
 ### Build folder and iCloud
 
@@ -49,7 +51,7 @@ With Vite running, open the overlay with mock data and no Tauri/Accessibility in
 
 ## Overlay behaviour
 
-There is no badge in the text field: suggestions show up only as underlines (see below), and resting the cursor on one for 250 ms opens a suggestion card next to the word, below it or above when there is no room, clamped to the display. The overlay window exists only while a card is open and is exactly the card, so it never blocks clicks on the app underneath. The dwell is timed by the native hover tracker, because the overlay's webview is hidden in between and WebKit throttles timers in hidden pages. All geometry lives in `overlay_frame()` and `anchored_frame()` in `src-tauri/src/lib.rs` (unit-tested); the CSS variables in `src/styles.css` mirror its constants.
+There is no badge in the text field: suggestions show up only as underlines (see below), and resting the cursor on one for 250 ms opens a suggestion card next to the word, below it or above when there is no room, clamped to the display. The overlay window exists only while a card is open and is exactly the card, so it never blocks clicks on the app underneath. The dwell is timed by the native hover tracker, because the overlay's webview is hidden in between and WebKit throttles timers in hidden pages. All geometry lives in `overlay_frame()` and `anchored_frame()` in `src-tauri/src/lib.rs` (unit-tested); the CSS variables in `src/styles.css` mirror its constants. The card sits on the native popover material (`set_effects` at startup) and casts the window's own shadow (`set_window_shadow()` after each resize), so the window has no transparent margin (`WINDOW_PAD` is 0). `NATIVE_MATERIAL = false` in `lib.rs` switches back to an opaque card with a CSS shadow inside a 10 px margin; the frontend learns which from `get_appearance`.
 
 The overlay window is converted into a non-activating `NSPanel` at startup (`make_overlay_panel()` in `platform/macos.rs`), so clicking a suggestion neither activates Emendo nor raises the settings window, and keyboard focus stays in the field you are typing in. Applying a suggestion selects the span and replaces only the selection (formatting and ⌘Z keep working) and then restores your caret.
 
@@ -80,6 +82,12 @@ Emendo is a menu-bar app (no Dock icon, `LSUIElement`). A dot on the icon tells 
 The status is worked out natively (`tray_view()` in `lib.rs`, unit-tested) from the outcome of every model and LanguageTool request. When nothing was checked for a minute, or every 15 s while a server is unreachable, Emendo asks the server whether it still answers (`GET /models`, LanguageTool's `/v2/languages`), so the dot turns red when the server goes down while you are not typing and green again when it is back. A probe only clears connection errors; an error from a real request (e.g. an unknown model) stays until a request succeeds. The icon stays a template image that macOS tints for light and dark menu bars; the dot is a small view added to the status item's button. The tooltip names the error.
 
 The menu shows the current state as text (checking, document progress, paused, off in this app, missing Accessibility access, server not reachable) and offers *Check Whole Document* (for long documents of which only the part on screen is checked), *Pause/Resume Checking*, *Turn Off Emendo in <app>* (permanently, or *for 1 Hour*) for the app in front, *Settings…* and *Quit Emendo*. Excluded apps are listed in the settings; Emendo never reads text in them. Terminals, code editors and password managers are excluded by default. Closing the settings window only hides it. On a start without Accessibility access the settings open automatically.
+
+## Look and settings window
+
+The UI follows the system: light or dark (`prefers-color-scheme`), the system accent colour (`get_appearance` reads `NSColor.controlAccentColor`; `appearance-changed` follows a change in System Settings; text on the accent turns dark when white would be unreadable), and per-OS design tokens (`html[data-os]`: font, sizes, radii for macOS and, prepared, Windows). All colours are tokens at the top of `src/styles.css`; component rules use only the tokens.
+
+The settings window has a sidebar (General, Language model, LanguageTool, Categories, Rewrite, Apps, Diagnostics) on the sidebar material, with the title bar hidden. Changes save by themselves: switches, menus and colours at once, text fields when they lose focus or on Enter, and an edited field also when the window is closed. A field that does not validate (URLs, debounce, temperature) shows why and keeps its saved value; categories and modes are saved once they have a name and a prompt. Saves run one at a time, and cached results are dropped only when the prompts or the LanguageTool setup actually changed. The pure parts (validation, save queue, cache decision, OS detection, text on the accent) live in `src/settings-model.js` and are tested with `npm test`.
 
 ## Languages
 
@@ -131,7 +139,7 @@ Measured on a 26-page Word document (104,000 characters): an edit sends one requ
 
 ## Debug field detection and the floating card
 
-The main window now includes a **Debug status** panel. Its stages mean:
+The settings window's **Diagnostics** page shows the monitor's status. Its stages mean:
 
 - **Focused field** and **Field event** update when macOS returns an eligible text element.
 - **Language check** shows the debounce, backend response, issue count, or the exact failure.
