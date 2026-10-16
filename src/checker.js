@@ -52,9 +52,10 @@ const LT_PARALLEL = 4;
 const LT_RETRY_MS = 30_000;
 const LT_SOURCE = "languagetool";
 /**
- * LanguageTool's spell checker does not know most names. Words it flags are
- * shown only after the model has said which of them are right in context
- * (one short request per segment, under a second).
+ * LanguageTool misfires often: its spell checker does not know most names,
+ * and its rules ignore the context ("Hi" in "Hi Vera," as Catalan). Its
+ * findings are shown only after the model has said which of them are real
+ * errors (one short request per segment, under a second).
  */
 const VERIFY_PARALLEL = 2;
 
@@ -179,14 +180,14 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   // Words the user knows to be right: LanguageTool's spelling findings for
   // them are left out.
   let dictionary = new Set();
-  /** LanguageTool's findings, including unknown words the model has yet to judge. */
+  /** LanguageTool's findings, including those the model has yet to judge. */
   const ltFindings = (text) => {
     const issues = ltFingerprint ? ltCache.get(ltKey(text)) : undefined;
     return issues && issues.filter((issue) => !(issue.spelling && dictionary.has(text.slice(issue.start, issue.end))));
   };
   /** LanguageTool's findings to show. */
   const ltCached = (text) => ltFindings(text)?.filter((issue) => !issue.unverified);
-  // Segment texts whose unknown words the model is judging.
+  // Segment texts whose findings the model is judging.
   const verifyPending = new Set();
   let verifyInflight = 0;
 
@@ -352,7 +353,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
         .then((result) => {
           ltError = null;
           if (ltFingerprint !== fingerprintAtStart) return;
-          rememberLt(text, (result.issues || []).map((issue) => ({ ...issue, source: LT_SOURCE, ...(issue.spelling && { unverified: true }) })));
+          rememberLt(text, (result.issues || []).map((issue) => ({ ...issue, source: LT_SOURCE, unverified: true })));
         })
         .catch((error) => {
           console.warn("[emendo] LanguageTool check failed", error);
@@ -376,7 +377,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     }
   }
 
-  /** Next segment text with unknown words to judge (see checkOrder). */
+  /** Next segment text with findings to judge (see checkOrder). */
   function nextVerifyText() {
     const segments = ltScope();
     for (const index of checkOrder(segments)) {
@@ -392,16 +393,22 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       const text = nextVerifyText();
       if (text == null) break;
       const key = ltKey(text);
-      const unknown = ltFindings(text).filter((issue) => issue.unverified);
+      const unjudged = ltFindings(text).filter((issue) => issue.unverified);
       verifyInflight++;
       verifyPending.add(text);
-      const words = unknown.map((issue) => ({ original: text.slice(issue.start, issue.end), replacement: issue.replacement ?? "" }));
-      invoke("verify_spelling", { text, words })
-        .then((verdicts) => settleSpelling(key, text, unknown, verdicts))
+      const findings = unjudged.map((issue) => ({
+        original: text.slice(issue.start, issue.end),
+        replacement: issue.replacement ?? "",
+        message: issue.message ?? "",
+        rule: issue.rule ?? "",
+        spelling: !!issue.spelling,
+      }));
+      invoke("verify_findings", { text, findings })
+        .then((verdicts) => settleFindings(key, text, unjudged, verdicts))
         .catch((error) => {
           // Without a verdict, show them as LanguageTool reported them.
-          console.warn("[emendo] spelling verification failed", error);
-          settleSpelling(key, text, unknown, []);
+          console.warn("[emendo] verification of LanguageTool findings failed", error);
+          settleFindings(key, text, unjudged, []);
         })
         .finally(() => {
           verifyInflight--;
@@ -412,8 +419,8 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     }
   }
 
-  /** Drops the words the model found right; the others are shown, with its correction if it has one. */
-  function settleSpelling(key, text, judged, verdicts) {
+  /** Drops the findings the model found wrong; the others are shown, with its correction if it has one. */
+  function settleFindings(key, text, judged, verdicts) {
     const issues = ltCache.get(key);
     if (!issues) return;
     ltCache.set(

@@ -80,7 +80,7 @@ const mockCommands = {
   get_appearance: () => ({ accent: params.get("accent"), nativeMaterial: false }),
   check_text: () => ({ issues: SAMPLE_ISSUES }),
   check_languagetool: () => ({ issues: [] }),
-  verify_spelling: ({ words }) => words.map(() => ({ ok: false, replacement: "" })),
+  verify_findings: ({ findings }) => findings.map(() => ({ ok: false, replacement: "" })),
   languagetool_fingerprint: () => "",
   prompt_fingerprint: () => "",
   read_field_text: () => SAMPLE_TEXT,

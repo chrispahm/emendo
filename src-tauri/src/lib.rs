@@ -1002,6 +1002,9 @@ pub struct Issue {
     /// in the dictionary, which it can be added to.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spelling: bool,
+    /// The LanguageTool rule that reported it, for the log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1844,6 +1847,8 @@ struct LanguageToolReplacement {
 
 #[derive(Debug, Deserialize)]
 struct LanguageToolRule {
+    #[serde(default)]
+    id: String,
     #[serde(default, rename = "issueType")]
     issue_type: String,
 }
@@ -1885,6 +1890,7 @@ fn languagetool_issues(text: &str, response: LanguageToolResponse, categories: &
                 category: Some(category.into()),
                 source: Some("languagetool".into()),
                 spelling: m.rule.issue_type == "misspelling",
+                rule: Some(m.rule.id),
             })
         })
         .collect();
@@ -1951,10 +1957,11 @@ async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) 
         serde_json::from_str(&body).map_err(|e| format!("Invalid LanguageTool response: {e}"))?;
     let issues = languagetool_issues(text, parsed, &config.categories);
     log!(
-        "[emendo] languagetool chars={} issues={} ms={}",
+        "[emendo] languagetool chars={} issues={} ms={} rules={}",
         text.chars().count(),
         issues.len(),
-        started.elapsed().as_millis()
+        started.elapsed().as_millis(),
+        issues.iter().filter_map(|issue| issue.rule.as_deref()).collect::<Vec<_>>().join(",")
     );
     Ok(Analysis { issues })
 }
@@ -2086,68 +2093,83 @@ Return compact JSON: {\"explanations\":[\"...\"]} with exactly one entry per cha
     Ok(explanations)
 }
 
-/// A word LanguageTool's spell checker does not know, with its suggestion.
+/// A LanguageTool finding for the model to judge.
 #[derive(Debug, Deserialize)]
-struct UnknownWord {
+struct Finding {
     original: String,
     replacement: String,
+    /// LanguageTool's explanation.
+    #[serde(default)]
+    message: String,
+    /// LanguageTool's rule ID, for the log.
+    #[serde(default)]
+    rule: String,
+    /// A word the spell checker does not know.
+    #[serde(default)]
+    spelling: bool,
 }
 
-/// The model's verdict on an unknown word.
+/// The model's verdict on a finding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct SpellingVerdict {
-    /// Right as written (a name, term, abbreviation…).
+struct Verdict {
+    /// The text is right as written (a name, a salutation, a rule that
+    /// misfired…): the finding is dropped.
     ok: bool,
-    /// For a misspelling, the correction that fits the context.
+    /// For a real error, the correction that fits the context.
     #[serde(default)]
     replacement: String,
 }
 
 #[derive(Debug, Deserialize)]
-struct SpellingVerdicts {
+struct Verdicts {
     #[serde(default)]
-    words: Vec<SpellingVerdict>,
+    findings: Vec<Verdict>,
 }
 
-const SPELLING_PROMPT: &str = "A spell checker does not know some words of the user's text. For each numbered word, \
-decide from the context whether it is written correctly. Names of people, places, organisations and products, \
-technical terms, abbreviations, code and deliberately used foreign words are correct even if no dictionary has them. \
-A word is wrong only if it misspells an existing word or name, or is the wrong language's spelling (e.g. English \
-\"Author\" in a German sentence). Return compact JSON: {\"words\":[{\"ok\":true,\"replacement\":\"\"}]} \
-with exactly one entry per word, in order. For a wrong word, `replacement` is the corrected word (the spell \
-checker's suggestion only if it fits the context); for a correct word it is empty.";
+const VERIFY_PROMPT: &str = "A rule-based checker (LanguageTool) flagged passages of the user's text. For each \
+numbered finding, decide from the context whether it is a real error. Such checkers often misfire: on names of \
+people, places, organisations and products, technical terms, abbreviations, code and deliberately used foreign \
+words; on salutations, sign-offs, addresses, lists and headings; on text in another language than the rule's; and \
+with rules that ignore the context or only state a preference. A finding is real only if a careful editor would \
+change the text; an unknown word is wrong only if it misspells an existing word or name, or is the wrong \
+language's spelling (e.g. English \"Author\" in a German sentence). Return compact JSON: \
+{\"findings\":[{\"ok\":true,\"replacement\":\"\"}]} with exactly one entry per finding, in order. `ok` is true \
+when the text is right as written. For a real error, `replacement` replaces the flagged passage: the checker's \
+suggestion if it fits the context, otherwise a better one; for a passage that is right it is empty.";
 
-/// The text, then the numbered unknown words with the spell checker's suggestions.
-fn spelling_message(text: &str, words: &[UnknownWord]) -> String {
-    let mut message = format!("Text:\n{}\n\nWords:\n", text.chars().take(2_000).collect::<String>());
-    for (index, word) in words.iter().enumerate() {
+/// The text, then the numbered findings with the checker's suggestions and explanations.
+fn verify_message(text: &str, findings: &[Finding]) -> String {
+    let mut message = format!("Text:\n{}\n\nFindings:\n", text.chars().take(2_000).collect::<String>());
+    for (index, finding) in findings.iter().enumerate() {
+        let reason = if finding.spelling { "unknown word" } else { finding.message.as_str() };
         message.push_str(&format!(
-            "{}. {} (spell checker suggests {})\n",
+            "{}. {} -> {} ({})\n",
             index + 1,
-            serde_json::to_string(&word.original).unwrap_or_default(),
-            serde_json::to_string(&word.replacement).unwrap_or_default()
+            serde_json::to_string(&finding.original).unwrap_or_default(),
+            serde_json::to_string(&finding.replacement).unwrap_or_default(),
+            reason.trim()
         ));
     }
     message
 }
 
-/// Asks the model which of LanguageTool's unknown words are right in context
-/// (names, terms), so they are not flagged. One short answer per segment,
-/// much faster than a check.
+/// Asks the model which of LanguageTool's findings are real errors in
+/// context, so false alarms (names, salutations, rules that misfire) are not
+/// shown. One short answer per segment, much faster than a check.
 #[tauri::command]
-async fn verify_spelling(
+async fn verify_findings(
     text: String,
-    words: Vec<UnknownWord>,
+    findings: Vec<Finding>,
     state: State<'_, AppState>,
-) -> Result<Vec<SpellingVerdict>, String> {
-    if words.is_empty() {
+) -> Result<Vec<Verdict>, String> {
+    if findings.is_empty() {
         return Ok(Vec::new());
     }
     let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
     let schema = serde_json::json!({
         "type": "object",
         "properties": {
-            "words": {
+            "findings": {
                 "type": "array",
                 "items": {
                     "type": "object",
@@ -2158,28 +2180,40 @@ async fn verify_spelling(
                     "required": ["ok", "replacement"],
                     "additionalProperties": false
                 },
-                "minItems": words.len(),
-                "maxItems": words.len()
+                "minItems": findings.len(),
+                "maxItems": findings.len()
             }
         },
-        "required": ["words"],
+        "required": ["findings"],
         "additionalProperties": false
     });
     let started = std::time::Instant::now();
-    let message = spelling_message(&text, &words);
-    let content = chat_json(&state, &config, SPELLING_PROMPT, &message, schema, 40 + 30 * words.len() as u32, None).await?;
+    let message = verify_message(&text, &findings);
+    let max_tokens = 40 + 40 * findings.len() as u32;
+    let content = chat_json(&state, &config, VERIFY_PROMPT, &message, schema, max_tokens, None).await?;
     let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let verdicts = serde_json::from_str::<SpellingVerdicts>(cleaned)
-        .map_err(|e| format!("Invalid spelling verdicts: {e}"))?
-        .words;
-    if verdicts.len() != words.len() {
-        return Err(format!("Expected {} spelling verdicts, got {}", words.len(), verdicts.len()));
+    let verdicts = serde_json::from_str::<Verdicts>(cleaned)
+        .map_err(|e| format!("Invalid verdicts: {e}"))?
+        .findings;
+    if verdicts.len() != findings.len() {
+        return Err(format!("Expected {} verdicts, got {}", findings.len(), verdicts.len()));
     }
+    let rules = |ok: bool| {
+        findings
+            .iter()
+            .zip(&verdicts)
+            .filter(|(_, verdict)| verdict.ok == ok)
+            .map(|(finding, _)| finding.rule.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    };
     log!(
-        "[emendo] verify-spelling words={} ok={} ms={}",
-        words.len(),
+        "[emendo] verify-findings findings={} ok={} ms={} rejected={} kept={}",
+        findings.len(),
         verdicts.iter().filter(|v| v.ok).count(),
-        started.elapsed().as_millis()
+        started.elapsed().as_millis(),
+        rules(true),
+        rules(false)
     );
     Ok(verdicts)
 }
@@ -2860,7 +2894,7 @@ pub fn run() {
             load_result_cache,
             save_result_cache,
             explain_issues,
-            verify_spelling,
+            verify_findings,
             apply_fix,
             read_field_text,
             show_overlay,
@@ -2998,6 +3032,7 @@ mod tests {
             category: None,
             source: None,
             spelling: false,
+            rule: None,
         }
     }
 
@@ -3074,15 +3109,22 @@ mod tests {
     }
 
     #[test]
-    fn spelling_message_numbers_the_unknown_words() {
-        let words = [
-            UnknownWord { original: "Pahmeyer".into(), replacement: "Palmeyer".into() },
-            UnknownWord { original: "Author".into(), replacement: "Autor".into() },
+    fn verify_message_numbers_the_findings() {
+        let finding = |original: &str, replacement: &str, message: &str, spelling: bool| Finding {
+            original: original.into(),
+            replacement: replacement.into(),
+            message: message.into(),
+            rule: String::new(),
+            spelling,
+        };
+        let findings = [
+            finding("Pahmeyer", "Palmeyer", "Possible spelling mistake.", true),
+            finding("Hi", "Hi ha", " Volíeu dir «hi ha»? ", false),
         ];
-        let message = spelling_message("Der Author ist Pahmeyer.", &words);
-        assert!(message.starts_with("Text:\nDer Author ist Pahmeyer.\n\nWords:\n"));
-        assert!(message.contains("1. \"Pahmeyer\" (spell checker suggests \"Palmeyer\")\n"));
-        assert!(message.ends_with("2. \"Author\" (spell checker suggests \"Autor\")\n"));
+        let message = verify_message("Hi Vera, Pahmeyer here.", &findings);
+        assert!(message.starts_with("Text:\nHi Vera, Pahmeyer here.\n\nFindings:\n"));
+        assert!(message.contains("1. \"Pahmeyer\" -> \"Palmeyer\" (unknown word)\n"));
+        assert!(message.ends_with("2. \"Hi\" -> \"Hi ha\" (Volíeu dir «hi ha»?)\n"));
     }
 
     #[test]
