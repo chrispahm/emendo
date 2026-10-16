@@ -10,6 +10,7 @@
 // text is known. All offsets are UTF-16 (JavaScript string indices =
 // Accessibility API units).
 import { invoke } from "./bridge.js";
+import { anchor, createVerdicts, SENTENCE_BREAK } from "./sentence-verdicts.js";
 import { capitalizesContinuation } from "./sentence-start.js";
 
 /** Fields up to this length are checked completely without being asked. */
@@ -61,8 +62,6 @@ const VERIFY_PARALLEL = 2;
 
 // Keep in sync with is_paragraph_separator() in src-tauri/src/platform/macos.rs.
 const SEPARATORS = new Set(["\n", "\r", "\u0007", "\u000c", " "]);
-/** A sentence end followed by the start of the next sentence. */
-const SENTENCE_BREAK = /[.!?…][)"'»«“”’]*\s+(?=[\p{Lu}\d„"(»«])/gu;
 const SENTENCE_FINISHED = /[.!?…:;][)"'»«“”’]*\s*$/u;
 
 export function splitParagraphs(text, offset = 0) {
@@ -152,10 +151,16 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   // Segments of a batch that failed (e.g. the model's answer was cut off)
   // are retried one by one before giving up on them.
   const solo = new Set();
-  // Suggestions the user dismissed, keyed by segment text and span, so they
-  // stay dismissed when the segment moves.
+  // Earlier verdicts of unchanged sentences (see sentence-verdicts.js); their
+  // keys are told apart from segment keys in the persisted results by "s:".
+  const verdicts = createVerdicts({ keyOf: (text) => `s:${keyOf(text)}` });
+  // Suggestions the user dismissed, keyed by sentence text and span, so they
+  // stay dismissed when the sentence moves or another one changes.
   const ignored = new Set();
-  const ignoreKey = (text, issue) => `${keyOf(text)}:${issue.start}:${issue.end}:${issue.replacement}`;
+  const ignoreKey = (text, issue) => {
+    const { sentence, start, end } = anchor(text, issue);
+    return `${keyOf(sentence)}:${start}:${end}:${issue.replacement}`;
+  };
   // Running requests: id -> { docKey, texts }, cancelled when their text is gone.
   const requests = new Map();
   // Suggestions of running requests, by segment text, shown until the answer is complete.
@@ -209,6 +214,13 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     cache.set(key, issues);
     if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
     onCacheChange();
+  }
+
+  /** The model's answer for segment `text`, with unchanged sentences keeping their earlier verdict. */
+  function stabilized(text, issues) {
+    const result = verdicts.stabilize(text, issues);
+    if (result.dropped && import.meta.env?.DEV) console.info("[emendo] kept earlier verdicts of unchanged sentences", { dropped: result.dropped, restored: result.restored });
+    return result.issues;
   }
 
   function rememberLt(text, issues) {
@@ -320,7 +332,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     const texts = [...new Set(group.map((s) => s.text))];
     const result = await invoke("check_text", { text: texts.join(JOINER), requestId, known: knownIssues(texts) });
     const perText = splitIssues(texts, result.issues);
-    texts.forEach((text, i) => remember(text, perText[i]));
+    texts.forEach((text, i) => remember(text, stabilized(text, perText[i])));
   }
 
   function ltWanted(segment) {
@@ -553,12 +565,13 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
 
     /** Persisted results: [key, issues] pairs from an earlier session. */
     load(entries) {
-      for (const [key, issues] of entries) if (!cache.has(key)) cache.set(key, issues);
+      verdicts.load(entries.filter(([key]) => key.startsWith("s:")));
+      for (const [key, issues] of entries) if (!key.startsWith("s:") && !cache.has(key)) cache.set(key, issues);
       onChange();
     },
 
     entries() {
-      return [...cache].slice(-CACHE_LIMIT);
+      return [...cache, ...verdicts.entries()];
     },
 
     /** A new snapshot of the focused field from the native monitor. */
@@ -605,7 +618,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
 
     /** The overlay applied a fix: record the new segment text and its remaining issues. */
     applied({ segmentStart, oldText, newText, remaining }) {
-      remember(newText, remaining.filter((issue) => issue.source !== LT_SOURCE));
+      remember(newText, stabilized(newText, remaining.filter((issue) => issue.source !== LT_SOURCE)));
       rememberLt(newText, remaining.filter((issue) => issue.source === LT_SOURCE));
       if (!doc) return;
       const delta = newText.length - oldText.length;
@@ -623,7 +636,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       if (!request) return;
       const perText = splitIssues(request.texts, issues);
       request.texts.forEach((text, i) => {
-        if (!cache.has(keyOf(text))) partials.set(text, perText[i]);
+        if (!cache.has(keyOf(text))) partials.set(text, verdicts.stabilize(text, perText[i], { store: false }).issues);
       });
       onChange();
     },
