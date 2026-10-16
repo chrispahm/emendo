@@ -1,0 +1,427 @@
+import { emitTo, invoke } from "./bridge.js";
+import { getLanguage, t } from "./i18n.js";
+import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, defaultTarget, fillLanguage, fixPlan, improveSelection, needsLanguage, wordDiff } from "./rewrite.js";
+import { fitExpandedCard, overlay, renderOverlayState, setOverlayExpanded } from "./overlay.js";
+import { app, state } from "./state.js";
+import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
+
+/* ---------- Rewrite card at the selection ----------
+   Hovering the handle left of a selection opens it. "Improve" shows the
+   suggestions already found inside the selection and applies them without
+   a request; the other tabs are the configured modes, answered by the model
+   (streamed, cached per selection and mode). */
+
+/** Hover key of the selection handle (SELECTION_KEY in lib.rs). */
+export const SELECTION_KEY = "selection";
+/** Results key of a "Revise with AI" answer. */
+const REVISION = "\u0000revision";
+// Request ids of rewrites, apart from the checker's (both share cancel_check).
+let nextRewriteId = 1_000_000_000;
+
+
+const rewriteModes = () => state.overlay?.rewrite?.modes || [];
+const sameSelection = (a, b) => a && b && a.start === b.start && a.end === b.end && a.text === b.text;
+
+export async function openSelectionCard(hover) {
+  const selection = state.overlay?.selection;
+  if (overlay.busy || !selection) return;
+  const rewrite = state.overlay.rewrite || {};
+  const defaultTab = rewrite.defaultAction || IMPROVE;
+  overlay.kind = "selection";
+  app.dataset.kind = "selection";
+  overlay.renderedSignature = "";
+  overlay.anchor = hover;
+  overlay.rw = {
+    selection: { start: selection.start, end: selection.end, text: selection.text },
+    tab: rewriteModes().some((mode) => mode.id === defaultTab) ? defaultTab : IMPROVE,
+    // Answers of the model: results key -> { status, text, error, requestId }.
+    results: new Map(),
+    running: null,
+    language: rewrite.translateLanguage || defaultTarget(selection.text),
+    revising: false,
+    revision: null,
+    applying: false,
+    error: null,
+    copied: false,
+  };
+  renderOverlayState();
+  if (overlay.expanded) await fitExpandedCard({ force: true });
+  else await setOverlayExpanded(true);
+  requestModeResult();
+}
+
+/** The card closed (or turned into a word's card): stop what it started. */
+export function endRewrite() {
+  const rw = overlay.rw;
+  if (!rw) return;
+  cancelRewrite();
+  if (rw.revising) void invoke("set_overlay_focus", { focus: false });
+  overlay.rw = null;
+  overlay.kind = "issue";
+  app.dataset.kind = "issue";
+  overlay.renderedSignature = "";
+}
+
+function closeSelectionCard() {
+  if (overlay.rw) overlay.rw.revising = false;
+  void setOverlayExpanded(false);
+}
+
+const currentMode = (rw) => rewriteModes().find((mode) => mode.id === rw.tab);
+const resultKey = (rw, mode) => `${mode.id}\u0000${needsLanguage(mode.prompt) ? rw.language : ""}\u0000${mode.prompt}`;
+
+function cancelRewrite() {
+  const rw = overlay.rw;
+  if (!rw?.running) return;
+  invoke("cancel_check", { requestId: rw.running }).catch(() => {});
+  rw.running = null;
+}
+
+/** Asks the model for the current tab's rewrite, unless it has it. */
+function requestModeResult({ fresh = false } = {}) {
+  const rw = overlay.rw;
+  const mode = rw && rw.tab !== IMPROVE && !rw.revision && currentMode(rw);
+  if (!mode) return;
+  const key = resultKey(rw, mode);
+  const known = rw.results.get(key);
+  if (known && known.status !== "error" && !fresh) return;
+  if (rw.selection.text.length > REWRITE_LIMIT) {
+    rw.results.set(key, { status: "error", error: t("rewrite.too_long", { max: REWRITE_LIMIT.toLocaleString(getLanguage()) }), final: true });
+    refreshRewriteCard();
+    return;
+  }
+  const instruction = needsLanguage(mode.prompt) ? fillLanguage(mode.prompt, rw.language) : mode.prompt;
+  requestRewrite(key, rw.selection.text, instruction, fresh);
+}
+
+function requestRewrite(key, text, instruction, fresh) {
+  const rw = overlay.rw;
+  cancelRewrite();
+  const requestId = nextRewriteId++;
+  const entry = { status: "loading", text: "", requestId, base: text, instruction };
+  rw.results.set(key, entry);
+  rw.running = requestId;
+  rw.error = null;
+  refreshRewriteCard();
+  invoke("rewrite_text", { text, instruction, requestId, fresh })
+    .then((answer) => Object.assign(entry, { status: "done", text: answer }))
+    .catch((error) => {
+      // Cancelled (another tab, the card closed): asked again when needed.
+      if (String(error) === "cancelled") {
+        if (rw.results.get(key) === entry) rw.results.delete(key);
+      } else {
+        Object.assign(entry, { status: "error", error: diagnosticError(error) });
+      }
+    })
+    .finally(() => {
+      if (rw.running === requestId) rw.running = null;
+      if (overlay.rw === rw) refreshRewriteCard();
+    });
+}
+
+export function onRewritePartial({ requestId, text }) {
+  const rw = overlay.rw;
+  if (!rw || rw.running !== requestId) return;
+  const entry = [...rw.results.values()].find((other) => other.requestId === requestId);
+  if (!entry || entry.status !== "loading") return;
+  entry.text = text;
+  refreshRewriteCard();
+}
+
+function refreshRewriteCard() {
+  renderOverlayState();
+  void fitExpandedCard();
+}
+
+/**
+ * What the card shows: `kind` is "loading", "clean" (Improve found
+ * nothing), "improve", "model" (a mode's or a revision's answer), "error"
+ * or "unchanged"; `text` is the text Accept would write.
+ */
+function rewriteView(rw) {
+  const original = rw.selection.text;
+  const entry = rw.revision ? rw.results.get(REVISION) : rw.tab !== IMPROVE && currentMode(rw) ? rw.results.get(resultKey(rw, currentMode(rw))) : null;
+  if (rw.revision || rw.tab !== IMPROVE) {
+    const mode = currentMode(rw);
+    const plain = !rw.revision && mode && needsLanguage(mode.prompt);
+    const base = { title: rw.revision ? t("rewrite.revised", { instruction: rw.revision.instruction }) : "", plain, before: entry?.base ?? original };
+    if (!entry || (entry.status === "loading" && !entry.text)) return { ...base, kind: "loading" };
+    if (entry.status === "error") return { ...base, kind: "error", error: entry.error, final: entry.final };
+    if (entry.status === "done" && entry.text.trim() === original.trim()) return { ...base, kind: "unchanged" };
+    return { ...base, kind: "model", text: entry.text, streaming: entry.status === "loading" };
+  }
+  const coverage = state.overlay?.selection?.coverage;
+  const { edits, text } = improveSelection(rw.selection, state.overlay?.issues || []);
+  if (!edits.length) {
+    if (coverage === "checking") return { kind: "loading", note: t("rewrite.checking") };
+    return { kind: "clean", note: coverage === "failed" ? t("rewrite.unchecked") : t("rewrite.clean.hint") };
+  }
+  return { kind: "improve", title: t("rewrite.improve.title", { count: edits.length }), edits, text, note: coverage === "checking" ? t("rewrite.checking") : "" };
+}
+
+const diffHtml = (runs) => runs.map((run) => (run.type === "same" ? escapeHtml(run.text) : `<${run.type}>${escapeHtml(run.text)}</${run.type}>`)).join("");
+
+/** The selection with each suggestion marked; only the words it changes are struck. */
+function improveHtml(text, edits) {
+  let html = "";
+  let at = 0;
+  for (const edit of edits) {
+    html += escapeHtml(text.slice(at, edit.start)) + diffHtml(wordDiff(text.slice(edit.start, edit.end), edit.replacement));
+    at = edit.end;
+  }
+  return html + escapeHtml(text.slice(at));
+}
+
+/**
+ * A rewrite as a diff against `before`, or as plain text when most of it is
+ * new (a diff of a rephrased sentence is mostly strike-through and hard to read).
+ */
+function rewriteHtml(before, after) {
+  const runs = wordDiff(before, after);
+  const kept = runs.filter((run) => run.type === "same").reduce((sum, run) => sum + run.text.trim().length, 0);
+  return kept >= 0.5 * Math.max(before.trim().length, after.trim().length) ? diffHtml(runs) : escapeHtml(after);
+}
+
+const skeleton = `<div class="rw-skeleton" aria-hidden="true"><span></span><span></span><span></span></div>`;
+
+function rewriteBodyHtml(rw, view) {
+  switch (view.kind) {
+    case "loading":
+      return `${view.title ? `<div class="rw-title">${escapeHtml(view.title)}</div>` : ""}${skeleton}${view.note ? `<p class="rw-note">${escapeHtml(view.note)}</p>` : ""}`;
+    case "clean":
+      return `<div class="rw-clean">${ICONS.check}<div><div class="rw-title">${escapeHtml(t("rewrite.clean.title"))}</div><p class="rw-note">${escapeHtml(view.note)}</p></div></div>`;
+    case "error":
+      return `<p class="rw-error-text">${escapeHtml(t("rewrite.failed", { error: view.error }))}</p>${view.final ? "" : `<button class="rw-link" data-action="retry" type="button">${escapeHtml(t("rewrite.retry"))}</button>`}`;
+    case "unchanged":
+      return `${view.title ? `<div class="rw-title">${escapeHtml(view.title)}</div>` : ""}<p class="rw-note">${escapeHtml(t("rewrite.unchanged"))}</p>`;
+    case "improve":
+      return `<div class="rw-title">${escapeHtml(view.title)}</div><div class="rw-text">${improveHtml(rw.selection.text, view.edits)}</div>${view.note ? `<p class="rw-note">${escapeHtml(view.note)}</p>` : ""}`;
+    default: {
+      const text = view.plain ? escapeHtml(view.text) : rewriteHtml(view.before, view.text);
+      return `${view.title ? `<div class="rw-title">${escapeHtml(view.title)}</div>` : ""}<div class="rw-text${view.streaming ? " streaming" : ""}">${text}</div>`;
+    }
+  }
+}
+
+function languageOptions(selected) {
+  const names = new Intl.DisplayNames([getLanguage()], { type: "language", languageDisplay: "dialect" });
+  return TARGET_LANGUAGES.map((code) => `<option value="${code}"${code === selected ? " selected" : ""}>${escapeHtml(names.of(code) || code)}</option>`).join("");
+}
+
+export function renderRewriteCard(card) {
+  const rw = overlay.rw;
+  if (!rw) return;
+  // The selection changed (or is gone): the card no longer fits it. While
+  // fixes are applied it changes on purpose; the card closes after that, or
+  // stays to show why applying failed.
+  if (!rw.applying && !rw.error && !sameSelection(state.overlay?.selection, rw.selection)) {
+    if (overlay.expanded) closeSelectionCard();
+    return;
+  }
+  if (!card.querySelector(".rw")) {
+    card.innerHTML = `
+      <div class="rw">
+        <div class="rw-main"></div>
+        <form class="rw-revise" hidden>
+          <button class="rw-icon" data-action="back" type="button">${ICONS.back}</button>
+          <input name="instruction" type="text" autocomplete="off" spellcheck="false" />
+          <button class="rw-send" type="submit">${ICONS.send}</button>
+        </form>
+      </div>`;
+  }
+  const view = rewriteView(rw);
+  const modes = rewriteModes();
+  const mode = currentMode(rw);
+  const defaultAction = state.overlay?.rewrite?.defaultAction || IMPROVE;
+  const signature = JSON.stringify({ view, tab: rw.tab, modes, language: rw.language, revising: rw.revising, applying: rw.applying, error: rw.error, stale: rw.stale, copied: rw.copied, defaultAction, ui: getLanguage() });
+  const form = card.querySelector(".rw-revise");
+  form.hidden = !rw.revising;
+  form.elements.instruction.placeholder = t("rewrite.revise.placeholder");
+  form.querySelector("[data-action=back]").title = t("rewrite.revise.back");
+  form.querySelector(".rw-send").title = t("rewrite.revise.send");
+  if (signature === overlay.renderedSignature) return;
+  overlay.renderedSignature = signature;
+  const ready = view.kind === "improve" || (view.kind === "model" && !view.streaming);
+  const insert = !rw.revision && mode && needsLanguage(mode.prompt);
+  const tabs = [{ id: IMPROVE, name: t("rewrite.improve") }, ...modes];
+  card.querySelector(".rw-main").innerHTML = `
+    <nav class="rw-tabs" role="tablist">
+      ${tabs.map((tab) => `<button class="rw-tab" role="tab" type="button" data-action="tab" data-tab="${escapeHtml(tab.id)}" aria-selected="${tab.id === rw.tab}">${escapeHtml(tab.name)}</button>`).join("")}
+      <label class="rw-more" hidden><span>${escapeHtml(t("rewrite.more"))}</span><select data-action="more" aria-label="${escapeHtml(t("rewrite.more"))}"></select></label>
+    </nav>
+    <div class="rw-body">
+      <div class="rw-result" data-kind="${view.kind}">${rewriteBodyHtml(rw, view)}</div>
+      ${rw.error ? `<p class="rw-error-text">${escapeHtml(rw.error)}</p>` : ""}
+      <div class="rw-actions">
+        ${view.kind === "clean" || view.kind === "error" ? "" : `<button class="rw-button primary" data-action="accept" type="button" ${ready && !rw.applying && !rw.stale ? "" : "disabled"}>${escapeHtml(t(insert ? "rewrite.insert" : "rewrite.accept"))}</button>`}
+        ${rw.revising || view.kind === "clean" ? "" : `<button class="rw-button" data-action="revise" type="button" ${ready ? "" : "disabled"}>${ICONS.sparkle}${escapeHtml(t("rewrite.revise"))}</button>`}
+        ${insert ? `<label class="rw-language"><select data-action="language" aria-label="${escapeHtml(t("rewrite.language"))}">${languageOptions(rw.language)}</select></label>` : ""}
+        <span class="rw-spacer"></span>
+        ${ready ? `<button class="rw-icon" data-action="copy" type="button" title="${escapeHtml(t(rw.copied ? "rewrite.copied" : "rewrite.copy"))}">${rw.copied ? ICONS.check : ICONS.copy}</button>` : ""}
+        ${rw.revision || rw.tab !== IMPROVE ? `<button class="rw-icon" data-action="again" type="button" title="${escapeHtml(t("rewrite.again"))}" ${rw.running ? "disabled" : ""}>${ICONS.again}</button>` : ""}
+        <label class="rw-icon rw-gear" title="${escapeHtml(t("rewrite.default_action"))}">${ICONS.options}<select data-action="default" aria-label="${escapeHtml(t("rewrite.default_action"))}"><optgroup label="${escapeHtml(t("rewrite.default_action"))}">
+          ${tabs.map((tab) => `<option value="${escapeHtml(tab.id)}"${tab.id === defaultAction ? " selected" : ""}>${escapeHtml(tab.name)}</option>`).join("")}
+        </optgroup></select></label>
+      </div>
+    </div>`;
+  fitTabs(card, rw);
+  if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
+}
+
+/** Tabs that do not fit move into the "More" menu (never Improve or the open one). */
+function fitTabs(card, rw) {
+  const nav = card.querySelector(".rw-tabs");
+  const more = nav.querySelector(".rw-more");
+  const tabs = [...nav.querySelectorAll(".rw-tab")];
+  const hidden = [];
+  const overflows = () => nav.scrollWidth > nav.clientWidth + 1;
+  if (!overflows()) return;
+  more.hidden = false;
+  for (const tab of tabs.slice(1).reverse()) {
+    if (!overflows()) break;
+    if (tab.dataset.tab === rw.tab) continue;
+    tab.hidden = true;
+    hidden.unshift(tab);
+  }
+  more.querySelector("select").innerHTML = `<option value="" selected disabled>${escapeHtml(t("rewrite.more"))}</option>` + hidden.map((tab) => `<option value="${escapeHtml(tab.dataset.tab)}">${escapeHtml(tab.textContent)}</option>`).join("");
+}
+
+function switchTab(tab) {
+  const rw = overlay.rw;
+  if (!rw || (rw.tab === tab && !rw.revision)) return;
+  cancelRewrite();
+  rw.tab = tab;
+  rw.revision = null;
+  rw.error = null;
+  refreshRewriteCard();
+  requestModeResult();
+}
+
+export function onRewriteClick(button) {
+  const rw = overlay.rw;
+  if (!rw) return;
+  switch (button.dataset.action) {
+    case "tab":
+      switchTab(button.dataset.tab);
+      break;
+    case "accept":
+      void acceptRewrite();
+      break;
+    case "revise":
+      openRevision();
+      break;
+    case "back":
+      closeRevision();
+      break;
+    case "copy": {
+      const view = rewriteView(rw);
+      invoke("copy_text", { text: view.text }).then(() => {
+        rw.copied = true;
+        refreshRewriteCard();
+        setTimeout(() => {
+          rw.copied = false;
+          if (overlay.rw === rw) refreshRewriteCard();
+        }, 1500);
+      }).catch((error) => console.warn("[emendo] copy failed", error));
+      break;
+    }
+    case "again":
+    case "retry":
+      if (rw.revision) requestRewrite(REVISION, rw.results.get(REVISION)?.base ?? rw.selection.text, rw.revision.instruction, button.dataset.action === "again");
+      else requestModeResult({ fresh: button.dataset.action === "again" });
+      break;
+  }
+}
+
+export function onRewriteChange(event) {
+  const rw = overlay.rw;
+  const select = event.target;
+  if (!rw || select.tagName !== "SELECT") return;
+  if (select.dataset.action === "more" && select.value) switchTab(select.value);
+  if (select.dataset.action === "language") {
+    rw.language = select.value;
+    void invoke("update_rewrite_settings", { translateLanguage: select.value }).catch((error) => console.warn("[emendo] saving the language failed", error));
+    if (state.overlay.rewrite) state.overlay.rewrite.translateLanguage = select.value;
+    refreshRewriteCard();
+    requestModeResult();
+  }
+  if (select.dataset.action === "default") {
+    void invoke("update_rewrite_settings", { defaultAction: select.value }).catch((error) => console.warn("[emendo] saving the default action failed", error));
+    if (state.overlay.rewrite) state.overlay.rewrite.defaultAction = select.value;
+    refreshRewriteCard();
+  }
+}
+
+function openRevision() {
+  const rw = overlay.rw;
+  rw.revising = true;
+  refreshRewriteCard();
+  // The panel has to become key window before the field can take keys.
+  void invoke("set_overlay_focus", { focus: true }).then(() => document.querySelector(".rw-revise input")?.focus());
+}
+
+/** Leaves "Revise with AI": back to the tab's own result, keyboard back to the app. */
+export function closeRevision() {
+  const rw = overlay.rw;
+  if (!rw) return;
+  if (rw.revision) cancelRewrite();
+  rw.revising = false;
+  rw.revision = null;
+  rw.results.delete(REVISION);
+  document.querySelector(".rw-revise input")?.blur();
+  void invoke("set_overlay_focus", { focus: false });
+  refreshRewriteCard();
+}
+
+/** Revises what the card shows (or the selection) as the user typed. */
+export function submitRevision() {
+  const rw = overlay.rw;
+  const input = document.querySelector(".rw-revise input");
+  const instruction = input?.value.trim();
+  if (!rw || !instruction) return;
+  const view = rewriteView(rw);
+  const base = view.kind === "improve" || view.kind === "model" ? view.text : rw.selection.text;
+  if (base.length > REWRITE_LIMIT) return;
+  input.value = "";
+  rw.revision = { instruction };
+  requestRewrite(REVISION, base, instruction, false);
+}
+
+/**
+ * Writes the card's text into the app. Improve applies each suggestion on
+ * its own (back to front), so the formatting of the words around stays and
+ * the checker learns the new text without a re-check; a model's rewrite
+ * replaces the whole selection.
+ */
+async function acceptRewrite() {
+  const rw = overlay.rw;
+  const view = rewriteView(rw);
+  if (!(view.kind === "improve" || (view.kind === "model" && !view.streaming))) return;
+  rw.applying = true;
+  rw.error = null;
+  refreshRewriteCard();
+  try {
+    // Typed replacements go where the keyboard is: give it back to the app.
+    if (rw.revising) {
+      rw.revising = false;
+      await invoke("set_overlay_focus", { focus: false });
+    }
+    if (view.kind === "improve") {
+      const { steps, segments } = fixPlan(view.edits.map((edit) => edit.issue), state.overlay.issues || []);
+      for (const step of steps) await invoke("apply_fix", step);
+      for (const segment of segments) void emitTo("main", "fix-applied", segment);
+    } else {
+      const { start, text } = rw.selection;
+      await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text });
+    }
+  } catch (error) {
+    console.warn("[emendo] applying the rewrite failed", error);
+    rw.applying = false;
+    rw.error = t("rewrite.apply_failed", { error: diagnosticError(error) });
+    // What the card shows no longer matches the text: nothing to accept again.
+    rw.stale = !sameSelection(state.overlay?.selection, rw.selection);
+    refreshRewriteCard();
+    return;
+  }
+  closeSelectionCard();
+}

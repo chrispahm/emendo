@@ -1,0 +1,213 @@
+import { invoke, listen } from "./bridge.js";
+import { createChecker } from "./checker.js";
+import { t } from "./i18n.js";
+import { IMPROVE, isRewritable } from "./rewrite.js";
+import { fieldSummary, onLanguageChanged, renderDictionary, renderExcludedApps, renderSettings, setDiagnostic, updatePermissionUI } from "./settings.js";
+import { loadLanguage, state } from "./state.js";
+import { diagnosticError, timestamp } from "./ui.js";
+
+export const checker = createChecker({
+  debounceMs: () => state.config?.debounce_ms || 450,
+  onChange: schedulePublish,
+  onCacheChange: scheduleCacheSave,
+});
+
+/** Persists results (debounced), so reopening a document costs no requests. */
+function scheduleCacheSave() {
+  clearTimeout(state.cacheSaveTimer);
+  state.cacheSaveTimer = setTimeout(() => {
+    invoke("save_result_cache", { data: JSON.stringify(checker.entries()) }).catch((error) => console.warn("[emendo] saving results failed", error));
+  }, 10_000);
+}
+
+export async function refreshFingerprint() {
+  checker.setFingerprint(await invoke("prompt_fingerprint"));
+  checker.setLanguageToolFingerprint(await invoke("languagetool_fingerprint"));
+}
+
+/** Coalesces checker updates into one overlay update per animation-ish tick. */
+function schedulePublish() {
+  if (state.publishTimer) return;
+  state.publishTimer = setTimeout(() => {
+    state.publishTimer = null;
+    void publishOverlay();
+  }, 30);
+}
+
+async function publishOverlay() {
+  const field = state.latestField;
+  const view = state.paused ? null : checker.view();
+  publishDocumentState(field && view?.hasText ? view : null);
+  const stats = checker.stats();
+  const lt = stats.languageTool;
+  setDiagnostic("check", view ? () => [
+    t("status.check.summary", { issues: t("status.check.issues", { count: view.issues.length }), segments: stats.segments, pending: stats.pending, cached: stats.cached }),
+    view.error && diagnosticError(view.error),
+    lt && (lt.error ? t("status.check.languagetool_failed", { error: diagnosticError(lt.error) }) : t("status.check.languagetool", lt)),
+  ].filter(Boolean).join(" · ") : "status.check.waiting");
+  if (!field || !view || !view.hasText) {
+    if (state.overlayVisible) await hideOverlay("status.overlay.hidden_no_text");
+    return;
+  }
+  const categories = state.config?.categories || [];
+  const colorOf = (id) => categories.find((c) => c.id === id)?.color || "#8ba69f";
+  const { underlines, ...overlayView } = view;
+  const spans = underlines.map((span) => ({ key: span.key, start: span.start, end: span.end, text: span.text, color: colorOf(span.category) }));
+  const selection = selectionOf(field);
+  const rewrite = {
+    modes: (state.config?.rewrite_modes || []).filter((mode) => mode.enabled),
+    defaultAction: state.config?.default_action || IMPROVE,
+    translateLanguage: state.config?.translate_language || "",
+  };
+  const payload = {
+    ...overlayView,
+    categories,
+    fieldBounds: field.bounds,
+    selection: selection && { ...selection, coverage: checker.coverage(selection.start, selection.end) },
+    rewrite,
+  };
+  const signature = JSON.stringify(payload);
+  if (!state.overlayVisible || signature !== state.lastPublished) {
+    try {
+      await invoke("show_overlay", { payload });
+      state.overlayVisible = true;
+      state.lastPublished = signature;
+      setDiagnostic("overlay", "status.overlay.showing", { count: view.issues.length });
+    } catch (error) {
+      setDiagnostic("overlay", "status.overlay.show_failed", { error: diagnosticError(error) });
+    }
+  }
+  // After show_overlay: the underlines are laid out over the field it
+  // stored, which would otherwise still be the previous field (another app).
+  const spanSignature = JSON.stringify(spans);
+  if (spanSignature !== state.lastUnderlines) {
+    state.lastUnderlines = spanSignature;
+    invoke("set_underlines", { spans }).catch((error) => console.warn("[emendo] set_underlines failed", error));
+  }
+  const handleSignature = JSON.stringify(selection);
+  if (handleSignature !== state.lastHandle) {
+    state.lastHandle = handleSignature;
+    invoke("set_selection_handle", { selection }).catch((error) => console.warn("[emendo] set_selection_handle failed", error));
+  }
+}
+
+/** The selected text of `field`, when it is worth rewriting (at least a word). */
+function selectionOf(field) {
+  const range = field?.selection;
+  const text = field?.selectedText;
+  if (!range || text == null || !isRewritable(text)) return null;
+  return { start: range.start, end: range.end, text };
+}
+
+/** `reason`: translation key of the status to show. */
+async function hideOverlay(reason) {
+  state.overlayVisible = false;
+  state.lastUnderlines = "";
+  state.lastHandle = "";
+  try {
+    await invoke("hide_overlay");
+    setDiagnostic("overlay", reason);
+  } catch (error) {
+    setDiagnostic("overlay", "status.overlay.hide_failed", { error: diagnosticError(error) });
+  }
+}
+
+/**
+ * Tells the menu bar whether "Check Whole Document" applies and how far it
+ * got; the menu bar works out the rest of its status itself.
+ */
+function publishDocumentState(view) {
+  const document = {
+    canCheckDocument: Boolean(view?.canCheckDocument),
+    progress: view?.progress ? [view.progress.done, view.progress.total] : null,
+  };
+  const signature = JSON.stringify(document);
+  if (signature === state.documentState) return;
+  state.documentState = signature;
+  invoke("set_document_state", { document }).catch(() => {});
+}
+
+async function setPaused(paused) {
+  state.paused = paused;
+  if (paused) {
+    publishDocumentState(null);
+    checker.reset();
+    await invoke("set_underlines", { spans: [] }).catch(() => {});
+    await invoke("set_selection_handle", { selection: null }).catch(() => {});
+    await hideOverlay("status.overlay.paused");
+  } else {
+    void invoke("refresh_field");
+  }
+}
+
+function onFieldUpdate(field) {
+  state.latestField = field;
+  if (state.paused) return;
+  setDiagnostic("event", "status.event.received", { time: timestamp() });
+  setDiagnostic("field", () => fieldSummary(field));
+  if (field.secure || !field.length) {
+    checker.reset();
+    void hideOverlay(field.secure ? "status.overlay.hidden_secure" : "status.overlay.hidden_empty");
+    return;
+  }
+  checker.update(field);
+  // A new selection alone changes nothing for the checker.
+  schedulePublish();
+}
+
+export async function initMain() {
+  const listeners = [
+    listen("field-update", ({ payload }) => onFieldUpdate(payload)),
+    listen("field-cleared", () => {
+      state.latestField = null;
+      checker.reset();
+      publishDocumentState(null);
+      setDiagnostic("field", "status.field.none");
+      setDiagnostic("event", "status.event.focus_cleared", { time: timestamp() });
+      void hideOverlay("status.overlay.hidden_focus");
+    }),
+    listen("check-document", () => {
+      checker.checkWholeDocument().catch((error) => setDiagnostic("check", "status.check.read_failed", { error: diagnosticError(error) }));
+    }),
+    listen("check-partial", ({ payload }) => checker.partial(payload)),
+    listen("fix-applied", ({ payload }) => checker.applied(payload)),
+    listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
+    // Excluded apps changed from the menu bar, or a word was added to the
+    // dictionary from a suggestion card.
+    // The rewrite card's default action or target language changed there.
+    listen("config-changed", ({ payload }) => {
+      const { excluded_apps, dictionary, default_action, translate_language } = payload;
+      state.config = { ...state.config, excluded_apps, dictionary, default_action, translate_language };
+      renderExcludedApps();
+      renderDictionary();
+      const select = document.querySelector("#default-action");
+      if (select) select.value = default_action;
+      checker.setDictionary(dictionary || []);
+      schedulePublish();
+    }),
+    listen("pause-changed", ({ payload }) => void setPaused(Boolean(payload))),
+    listen("accessibility-status", ({ payload }) => {
+      state.accessibility = Boolean(payload);
+      updatePermissionUI();
+    }),
+    listen("overlay-ready", () => setDiagnostic("overlay", "status.overlay.ready")),
+    listen("overlay-rendered", ({ payload }) => setDiagnostic("overlay", "status.overlay.rendered", { count: payload.issueCount || 0 })),
+    listen("language-changed", ({ payload }) => onLanguageChanged(payload)),
+  ];
+  await Promise.all(listeners);
+  await loadLanguage();
+  state.config = await invoke("get_config");
+  checker.setDictionary(state.config.dictionary || []);
+  state.accessibility = await invoke("get_accessibility_status");
+  renderSettings();
+  await refreshFingerprint();
+  try {
+    checker.load(JSON.parse(await invoke("load_result_cache")));
+  } catch (error) {
+    console.warn("[emendo] loading results failed", error);
+  }
+  // Start from a clean overlay and the field that is focused right now (also
+  // after a dev hot reload, which wipes both windows' state).
+  await invoke("hide_overlay");
+  void invoke("refresh_field");
+}
