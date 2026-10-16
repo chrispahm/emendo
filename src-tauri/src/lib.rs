@@ -1813,6 +1813,11 @@ fn languagetool_endpoint(base_url: &str) -> String {
 /// The languages Emendo expects; LanguageTool detects which one a text is in
 /// and uses these variants for German and English.
 const LANGUAGETOOL_VARIANTS: &str = "de-DE,en-US";
+/// Short paragraphs ("Hi Vera,") are too little to detect a language from:
+/// on its own, LanguageTool takes "Hi Vera," for Catalan and suggests
+/// "Hi ha". Preferring German and English settles such cases, while longer
+/// text in another language is still recognised as such.
+const LANGUAGETOOL_LANGUAGES: &str = "de,en";
 
 #[derive(Debug, Deserialize)]
 struct LanguageToolResponse {
@@ -1929,6 +1934,7 @@ async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) 
             ("text", text),
             ("language", "auto"),
             ("preferredVariants", LANGUAGETOOL_VARIANTS),
+            ("preferredLanguages", LANGUAGETOOL_LANGUAGES),
         ])
         .send()
         .await
