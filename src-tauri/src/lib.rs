@@ -375,6 +375,17 @@ struct SelectionSpan {
     end: usize,
     /// The selected text; the handle is only drawn where it still is.
     text: String,
+    /// The start of the paragraph the selection starts in, when that is
+    /// before the selection: the handle goes left of the paragraph.
+    #[serde(default)]
+    lead: Option<SelectionLead>,
+}
+
+/// The first characters of a paragraph, located like a span.
+#[derive(Debug, Clone, Deserialize)]
+struct SelectionLead {
+    start: usize,
+    text: String,
 }
 
 /// Key of the selection handle among the hover targets.
@@ -413,21 +424,23 @@ struct Underlines {
 
 /// Room around the field so underlines below the last line stay visible.
 const UNDERLINE_MARGIN: f64 = 4.0;
-/// The selection handle: a pill left of the selection that spans all its
-/// lines on screen, overlapping the text a little (as Grammarly's does).
-/// Room for it is kept left of the field.
+/// The selection handle: a pill left of the paragraph the selection starts
+/// in, spanning the selection's lines on screen and overlapping the text a
+/// little (as Grammarly's does). Room for it is kept left of the field.
 const HANDLE_WIDTH: f64 = 14.0;
 const HANDLE_OVERLAP: f64 = 4.0;
 const HANDLE_MIN_HEIGHT: f64 = 22.0;
 
 /// The handle for a selection whose lines are `lines` (screen rectangles,
 /// clipped to what is visible): from the top of the first to the bottom of
-/// the last, at the left edge of the line that starts furthest left.
-fn handle_rect(lines: &[Rect]) -> Option<Rect> {
+/// the last, at `left` (the paragraph's left edge) or the left edge of the
+/// line that starts furthest left, whichever is further left.
+fn handle_rect(lines: &[Rect], left: Option<f64>) -> Option<Rect> {
     let span = lines.iter().copied().reduce(|a, b| a.union(&b))?;
     let height = span.height.max(HANDLE_MIN_HEIGHT);
+    let x = left.map_or(span.x, |left| left.min(span.x));
     Some(Rect {
-        x: span.x - HANDLE_WIDTH + HANDLE_OVERLAP,
+        x: x - HANDLE_WIDTH + HANDLE_OVERLAP,
         y: span.y + (span.height - height) / 2.0,
         width: HANDLE_WIDTH,
         height,
@@ -703,6 +716,20 @@ fn refresh_underlines(app: &AppHandle) {
         Some(_) => rects.pop().unwrap_or_default(),
         None => Vec::new(),
     };
+    let paragraph_left = selection.as_ref().and_then(|selection| selection.lead.as_ref()).and_then(|lead| {
+        // Measured outside the visible part too: the paragraph may start
+        // above it (scrolled) or left of it (a one-line field scrolled
+        // sideways), where the field's edge stands in for it.
+        let wide = Rect {
+            x: field.x - 1e5,
+            y: field.y - 1e5,
+            width: field.width + 1e5,
+            height: field.height + 2e5,
+        };
+        let lines = platform::span_rects(&[(lead.start, lead.start + lead.text.encode_utf16().count(), lead.text.as_str())], &wide);
+        let left = lines.first()?.iter().map(|line| line.x).reduce(f64::min)?;
+        Some(left.max(field.x))
+    });
     // Room for the selection handle left of the field.
     let frame = Rect {
         x: field.x - UNDERLINE_MARGIN - HANDLE_WIDTH,
@@ -730,7 +757,7 @@ fn refresh_underlines(app: &AppHandle) {
             });
         }
     }
-    let handle = handle_rect(&selection_lines).zip(selection_lines.iter().copied().reduce(|a, b| a.union(&b)));
+    let handle = handle_rect(&selection_lines, paragraph_left).zip(selection_lines.iter().copied().reduce(|a, b| a.union(&b)));
     if let (Some((rect, _)), Some(selection)) = (handle, &selection) {
         probe = probe.or(Some((selection.start, selection.end)));
         marks.push(UnderlineMark {
@@ -3255,14 +3282,25 @@ mod tests {
             Rect { x: 120.0, y: 118.0, width: 380.0, height: 16.0 },
             Rect { x: 120.0, y: 136.0, width: 90.0, height: 16.0 },
         ];
-        let handle = handle_rect(&lines).expect("a selection with lines has a handle");
+        let handle = handle_rect(&lines, None).expect("a selection with lines has a handle");
         assert_eq!(handle.right(), 120.0 + HANDLE_OVERLAP);
         assert_eq!((handle.y, handle.bottom()), (100.0, 152.0));
         // One short line: the handle stays big enough to hit.
-        let one = handle_rect(&lines[..1]).unwrap();
+        let one = handle_rect(&lines[..1], None).unwrap();
         assert_eq!(one.height, HANDLE_MIN_HEIGHT);
         assert_eq!(one.y + one.height / 2.0, 108.0);
-        assert_eq!(handle_rect(&[]), None);
+        assert_eq!(handle_rect(&[], None), None);
+    }
+
+    #[test]
+    fn handle_sits_left_of_the_paragraph_not_of_the_selection() {
+        let lines = [Rect { x: 300.0, y: 100.0, width: 120.0, height: 16.0 }];
+        let handle = handle_rect(&lines, Some(80.0)).unwrap();
+        assert_eq!(handle.right(), 80.0 + HANDLE_OVERLAP);
+        assert_eq!(handle.y + handle.height / 2.0, 108.0);
+        // A later line of the selection that starts further left wins.
+        let handle = handle_rect(&lines, Some(400.0)).unwrap();
+        assert_eq!(handle.right(), 300.0 + HANDLE_OVERLAP);
     }
 
     #[test]

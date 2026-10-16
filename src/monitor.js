@@ -98,7 +98,19 @@ function selectionOf(field) {
   const range = field?.selection;
   const text = field?.selectedText;
   if (!range || text == null || !isRewritable(text)) return null;
-  return { start: range.start, end: range.end, text };
+  return { start: range.start, end: range.end, text, lead: paragraphLead(field.paragraph, range.start) };
+}
+
+/**
+ * The first characters of the paragraph the selection starts in, when it
+ * starts after them: the handle sits left of the paragraph, not of the
+ * selection, so it covers no text (as Grammarly's does).
+ */
+function paragraphLead(paragraph, selectionStart) {
+  if (!paragraph || paragraph.start >= selectionStart) return null;
+  const before = paragraph.text.slice(0, selectionStart - paragraph.start);
+  if (!before) return null;
+  return { start: paragraph.start, text: Array.from(before).slice(0, 8).join("") };
 }
 
 /** `reason`: translation key of the status to show. */
