@@ -2,7 +2,7 @@ import { emit, emitTo, invoke, listen } from "./bridge.js";
 import { getLanguage, setLanguage, t } from "./i18n.js";
 import { SELECTION_KEY, closeRevision, endRewrite, onRewriteChange, onRewriteClick, onRewritePartial, openSelectionCard, renderRewriteCard, submitRevision } from "./rewrite-card.js";
 import { app, loadLanguage, state } from "./state.js";
-import { escapeHtml } from "./ui.js";
+import { ICONS, escapeHtml } from "./ui.js";
 
 export const overlay = {
   expanded: false,
@@ -182,9 +182,9 @@ async function openAnchoredCard(hover) {
 
 function categoryLabel(id, categories = [], source) {
   const category = categories.find((c) => c.id === id);
-  const color = category?.color || "#8ba69f";
+  const color = category?.color || "var(--text-tertiary)";
   const via = source === "languagetool" ? `<span class="suggestion-source">LanguageTool</span>` : "";
-  return `<div class="suggestion-meta"><span class="category-dot" style="background:${escapeHtml(color)}"></span>${escapeHtml(category?.name || id || t("category.fallback"))}${via}</div>`;
+  return `<div class="suggestion-meta"><span class="dot" style="--dot:${escapeHtml(color)}"></span>${escapeHtml(category?.name || id || t("category.fallback"))}${via}</div>`;
 }
 
 function issuesOf(data) {
@@ -267,10 +267,12 @@ export function renderOverlayState() {
           <li class="suggestion">
             ${categoryLabel(issue.category, data.categories, issue.source)}
             ${issue.replacement != null ? `
-              <button class="replacement" data-index="${index}" type="button" title="${escapeHtml(t("overlay.apply"))}">
-                ${original.trim() ? `<del>${escapeHtml(original)}</del>` : ""}
-                <ins>${escapeHtml(issue.replacement) || `<em>${escapeHtml(t("overlay.remove"))}</em>`}</ins>
-              </button>` : ""}
+              <div class="change">
+                ${original.trim() ? `<del>${escapeHtml(original)}</del>${ICONS.arrow}` : ""}
+                <button class="replacement" data-index="${index}" type="button" title="${escapeHtml(t("overlay.apply"))}">
+                  ${issue.replacement ? `<ins>${escapeHtml(issue.replacement)}</ins>` : `<em>${escapeHtml(t("overlay.remove"))}</em>`}
+                </button>
+              </div>` : ""}
             ${message === null ? `<p class="explaining" aria-label="${escapeHtml(t("overlay.explaining"))}"></p>` : message ? `<p>${escapeHtml(message)}</p>` : ""}
             <div class="suggestion-actions">
               <button class="ignore" data-index="${index}" type="button">${escapeHtml(t("overlay.ignore"))}</button>
@@ -318,6 +320,7 @@ async function applyIssue(issue, button) {
   renderOverlayState();
   void emitTo("main", "fix-applied", { segmentStart: issue.segmentStart, oldText: issue.segmentText, newText, remaining });
 }
+
 export async function initOverlay() {
   await Promise.all([
     listen("language-changed", ({ payload }) => {
