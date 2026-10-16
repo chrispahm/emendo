@@ -476,6 +476,61 @@ pub fn watch_app_activation(on_activate: impl Fn(i32) + Send + Sync + 'static) {
     log!("[emendo] app-activation watch started");
 }
 
+/// The system accent colour as sRGB components, or `None` if AppKit cannot
+/// convert it. Must run on the main thread.
+pub fn accent_color() -> Option<(f64, f64, f64)> {
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let accent: *mut AnyObject = msg_send![AnyClass::get(c"NSColor")?, controlAccentColor];
+        let srgb: *mut AnyObject = msg_send![AnyClass::get(c"NSColorSpace")?, sRGBColorSpace];
+        let rgb: *mut AnyObject = msg_send![accent.as_ref()?, colorUsingColorSpace: srgb];
+        let rgb = rgb.as_ref()?;
+        let red: f64 = msg_send![rgb, redComponent];
+        let green: f64 = msg_send![rgb, greenComponent];
+        let blue: f64 = msg_send![rgb, blueComponent];
+        Some((red, green, blue))
+    })
+}
+
+static ON_APPEARANCE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
+
+/// Calls `on_change` on the main thread whenever the system colours change,
+/// which includes the accent colour picked in System Settings. Must be
+/// called on the main thread.
+pub fn watch_appearance(on_change: impl Fn() + Send + Sync + 'static) {
+    if ON_APPEARANCE.set(Box::new(on_change)).is_err() {
+        return;
+    }
+    extern "C-unwind" fn changed(_this: &AnyObject, _sel: Sel, _notification: *mut AnyObject) {
+        if let Some(on_change) = ON_APPEARANCE.get() {
+            on_change();
+        }
+    }
+    let Some(superclass) = AnyClass::get(c"NSObject") else { return };
+    let Some(mut builder) = ClassBuilder::new(c"EmendoAppearanceObserver", superclass) else {
+        return;
+    };
+    unsafe {
+        builder.add_method(sel!(changed:), changed as extern "C-unwind" fn(_, _, _));
+    }
+    let class = builder.register();
+    objc2::rc::autoreleasepool(|_| unsafe {
+        // Never released: it observes for the lifetime of the app.
+        let observer: *mut AnyObject = msg_send![class, new];
+        let Some(centers) = AnyClass::get(c"NSNotificationCenter") else { return };
+        let center: *mut AnyObject = msg_send![centers, defaultCenter];
+        let Some(center) = center.as_ref() else { return };
+        let name = CFString::from_static_string("NSSystemColorsDidChangeNotification");
+        let _: () = msg_send![
+            center,
+            addObserver: observer,
+            selector: sel!(changed:),
+            name: name.as_concrete_TypeRef().cast::<AnyObject>(),
+            object: ptr::null::<AnyObject>()
+        ];
+    });
+    log!("[emendo] appearance watch started");
+}
+
 /// Owned (retained) AXUIElement reference, released on drop.
 struct AxElement(AXUIElementRef);
 

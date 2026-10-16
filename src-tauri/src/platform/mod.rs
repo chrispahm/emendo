@@ -181,6 +181,10 @@ mod unsupported {
     }
     pub fn raise_panel_level(_ns_window: *mut std::ffi::c_void) {}
     pub fn watch_app_activation(_on_activate: impl Fn(i32) + Send + Sync + 'static) {}
+    pub fn accent_color() -> Option<(f64, f64, f64)> {
+        None
+    }
+    pub fn watch_appearance(_on_change: impl Fn() + Send + Sync + 'static) {}
     pub fn target_pid() -> Option<i32> {
         None
     }

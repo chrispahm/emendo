@@ -1204,6 +1204,39 @@ fn get_process_path() -> String {
         .unwrap_or_else(|_| "unknown".into())
 }
 
+/// Whether the cards and the settings sidebar sit on a native material
+/// (`set_effects`) with the window's own shadow. `false` falls back to opaque
+/// cards with a CSS shadow inside a transparent margin (`WINDOW_PAD`).
+const NATIVE_MATERIAL: bool = false;
+
+/// What the webviews need to look like the system: its accent colour and
+/// whether the windows have a native material behind them.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Appearance {
+    accent: Option<String>,
+    native_material: bool,
+}
+
+/// `#rrggbb` from sRGB components between 0 and 1.
+fn hex_color(r: f64, g: f64, b: f64) -> String {
+    let byte = |c: f64| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
+}
+
+fn appearance() -> Appearance {
+    Appearance {
+        accent: platform::accent_color().map(|(r, g, b)| hex_color(r, g, b)),
+        native_material: NATIVE_MATERIAL,
+    }
+}
+
+/// Runs on the main thread (a synchronous command), as AppKit colours must.
+#[tauri::command]
+fn get_appearance() -> Appearance {
+    appearance()
+}
+
 #[tauri::command]
 fn open_accessibility_settings() -> Result<(), String> {
     platform::open_accessibility_settings()
@@ -2763,6 +2796,7 @@ pub fn run() {
             add_to_dictionary,
             get_accessibility_status,
             get_process_path,
+            get_appearance,
             open_accessibility_settings,
             check_text,
             check_languagetool,
@@ -2818,6 +2852,11 @@ pub fn run() {
             platform::start_scroll_watch();
             let handle = app.handle().clone();
             platform::watch_app_activation(move |pid| on_app_activated(&handle, pid));
+            let handle = app.handle().clone();
+            // The user picked another accent colour in System Settings.
+            platform::watch_appearance(move || {
+                let _ = handle.emit("appearance-changed", appearance());
+            });
             // A menu-bar app: no Dock icon, no app menu, settings via the tray.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -2854,6 +2893,12 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_color_rounds_and_clamps() {
+        assert_eq!(hex_color(0.0, 0.478, 1.0), "#007aff");
+        assert_eq!(hex_color(1.2, -0.1, 0.5), "#ff0080");
+    }
 
     #[test]
     fn parses_plain_issue_json() {
