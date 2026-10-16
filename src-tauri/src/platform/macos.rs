@@ -241,6 +241,17 @@ pub fn make_overlay_panel(ns_window: *mut c_void) {
     log!("[emendo] overlay converted to non-activating panel");
 }
 
+/// Gives a borderless, transparent window the system's shadow, recomputed for
+/// its current size and shape (the material's rounded corners). Must run on
+/// the main thread.
+pub fn set_window_shadow(ns_window: *mut c_void) {
+    let Some(window) = (unsafe { ns_window.cast::<AnyObject>().as_ref() }) else { return };
+    unsafe {
+        let _: () = msg_send![window, setHasShadow: true];
+        let _: () = msg_send![window, invalidateShadow];
+    }
+}
+
 /// Lets the overlay panel take keyboard input (and makes it key) or gives it
 /// up again. Being non-activating, the panel takes the keyboard without
 /// activating Emendo: the user's app stays in front and keeps its selection.

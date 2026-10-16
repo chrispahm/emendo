@@ -143,6 +143,7 @@ mod unsupported {
     pub fn unsnooze_app(_bundle_id: &str) {}
     pub fn make_overlay_panel(_ns_window: *mut std::ffi::c_void) {}
     pub fn set_overlay_keyable(_ns_window: *mut std::ffi::c_void, _keyable: bool) {}
+    pub fn set_window_shadow(_ns_window: *mut std::ffi::c_void) {}
     pub fn copy_text(_text: &str) -> Result<(), String> {
         Err("Copying is not implemented for this platform yet".into())
     }

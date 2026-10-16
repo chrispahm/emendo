@@ -436,8 +436,9 @@ fn handle_rect(lines: &[Rect]) -> Option<Rect> {
 
 // Overlay geometry in logical points. Keep in sync with the CSS variables in
 // src/styles.css (--pad, --card-width, --card-max-height).
-/// Transparent margin around the visible content so its shadow is not clipped.
-const WINDOW_PAD: f64 = 10.0;
+/// Transparent margin around the card so a CSS shadow is not clipped; none
+/// on the native material, where the window is the card and casts its own.
+const WINDOW_PAD: f64 = if NATIVE_MATERIAL { 0.0 } else { 10.0 };
 const CARD_WIDTH: f64 = 320.0;
 const CARD_MAX_HEIGHT: f64 = 440.0;
 const SCREEN_MARGIN: f64 = 4.0;
@@ -1208,7 +1209,7 @@ fn get_process_path() -> String {
 /// Whether the cards and the settings sidebar sit on a native material
 /// (`set_effects`) with the window's own shadow. `false` falls back to opaque
 /// cards with a CSS shadow inside a transparent margin (`WINDOW_PAD`).
-const NATIVE_MATERIAL: bool = false;
+const NATIVE_MATERIAL: bool = true;
 
 /// What the webviews need to look like the system: its accent colour and
 /// whether the windows have a native material behind them.
@@ -2318,6 +2319,11 @@ fn set_overlay_expanded(
     if let (true, Some(window)) = (layout.expanded, app.get_webview_window("overlay")) {
         if let Ok(ns_window) = window.ns_window() {
             log!("[emendo] overlay-panel {}", platform::overlay_panel_state(ns_window));
+            if NATIVE_MATERIAL {
+                // Queued after the resize: the shadow follows the new size.
+                let ns_window = ns_window as usize;
+                let _ = app.run_on_main_thread(move || platform::set_window_shadow(ns_window as *mut std::ffi::c_void));
+            }
         }
     }
     Ok(direction)
@@ -2840,6 +2846,13 @@ pub fn run() {
                     }
                     Err(error) => log!("[emendo] overlay-panel-failed error={error}"),
                 }
+                if NATIVE_MATERIAL {
+                    // Active even though Emendo never is: the card must not look dimmed.
+                    let effects = EffectsBuilder::new().effect(Effect::Popover).state(EffectState::Active).radius(12.0).build();
+                    if let Err(error) = overlay.set_effects(effects) {
+                        log!("[emendo] card-material-failed error={error}");
+                    }
+                }
             }
             if NATIVE_MATERIAL {
                 if let Some(main) = app.get_webview_window("main") {
@@ -2902,6 +2915,18 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_window_is_exactly_the_card_on_native_material() {
+        assert!(NATIVE_MATERIAL, "the cards sit on the native material");
+        let word = Rect { x: 100.0, y: 100.0, width: 40.0, height: 16.0 };
+        let frame = anchored_frame(&word, CARD_WIDTH, 150.0, &SCREEN);
+        assert_eq!(frame.window, Rect { x: word.x, y: word.bottom() + ANCHOR_GAP, width: CARD_WIDTH, height: 150.0 });
+        // The hover tracker's card area (window minus the margin) is the card.
+        let just_inside_top = word.bottom() + ANCHOR_GAP + 0.5;
+        assert!(contains(&frame.window, word.x + 1.0, just_inside_top, WINDOW_PAD));
+        assert!(!contains(&frame.window, word.x + 1.0, word.bottom() + ANCHOR_GAP - 0.5, WINDOW_PAD));
+    }
 
     #[test]
     fn hex_color_rounds_and_clamps() {
