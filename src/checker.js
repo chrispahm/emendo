@@ -10,6 +10,7 @@
 // text is known. All offsets are UTF-16 (JavaScript string indices =
 // Accessibility API units).
 import { invoke } from "./bridge.js";
+import { capitalizesContinuation } from "./sentence-start.js";
 
 /** Fields up to this length are checked completely without being asked. */
 const AUTO_CHECK_LIMIT = 10_000;
@@ -641,10 +642,11 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     view() {
       if (!doc) return null;
       const issues = [];
-      for (const segment of doc.segments) {
+      for (const [index, segment] of doc.segments.entries()) {
         // LanguageTool's findings win over the model's for the same span and
         // category: they arrive first and stay put when the model answers.
-        const lt = ltCached(segment.text) || [];
+        const previous = doc.segments[index - 1];
+        const lt = (ltCached(segment.text) || []).filter((issue) => !capitalizesContinuation(issue, segment, previous));
         const duplicate = (issue, other) => overlaps(issue, other) && (other.category === issue.category || other.replacement === issue.replacement);
         const answer = cached(segment.text) || partials.get(segment.text) || [];
         const model = answer.filter((issue) => !lt.some((other) => duplicate(issue, other)));
