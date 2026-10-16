@@ -207,13 +207,38 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
   }
 
   const cached = (text) => cache.get(keyOf(text));
+  // Keys of cached answers the sentence verdicts have seen.
+  const adopted = new Set();
 
   function remember(text, issues) {
     const key = keyOf(text);
     cache.delete(key);
     cache.set(key, issues);
-    if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value);
+    adopted.add(key);
+    if (cache.size > CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      cache.delete(oldest);
+      adopted.delete(oldest);
+    }
     onCacheChange();
+  }
+
+  /**
+   * Cached answers (of earlier sessions, too) are lined up with the sentence
+   * verdicts before anything is re-checked: their sentences get a verdict of
+   * their own, and a sentence that already has one keeps it. Else a paragraph
+   * that came from the cache had no verdicts, and the first edit in it
+   * brought the very suggestions for its other sentences this should prevent.
+   */
+  function adoptCached() {
+    for (const { text } of doc.segments) {
+      const key = keyOf(text);
+      const issues = cache.get(key);
+      if (!issues || adopted.has(key)) continue;
+      const result = verdicts.stabilize(text, issues);
+      if (result.dropped || result.restored) remember(text, result.issues);
+      adopted.add(key);
+    }
   }
 
   /** The model's answer for segment `text`, with unchanged sentences keeping their earlier verdict. */
@@ -596,6 +621,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
         if (snapshot.paragraph) mergeParagraph(snapshot.paragraph, delta);
         if (snapshot.visibleText) mergeWindow(snapshot.visibleText);
       }
+      adoptCached();
       cancelObsolete();
       failed.clear();
       // Check after the user paused typing; cached results show right away.
@@ -613,6 +639,7 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       doc.segments = splitSegments(text);
       doc.length = text.length;
       doc.wholeDocument = true;
+      adoptCached();
       pump();
     },
 
