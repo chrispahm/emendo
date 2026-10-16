@@ -3,7 +3,8 @@ import { languageName, languages, setLanguage, t, translate } from "./i18n.js";
 import { IMPROVE } from "./rewrite.js";
 import { checker, refreshFingerprint } from "./monitor.js";
 import { app, state } from "./state.js";
-import { diagnosticError, escapeHtml } from "./ui.js";
+import { createSaveQueue, needsCacheReset, validateField } from "./settings-model.js";
+import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 
 /** Sets a status: a translation key, or a function returning the text (for composed ones). */
 export function setDiagnostic(name, key, params) {
@@ -19,9 +20,11 @@ function updateDiagnosticsUI() {
 }
 
 function setSaveStatus(key, params) {
-  state.saveStatus = [key, params];
+  state.saveStatus = key ? [key, params] : null;
   const node = document.querySelector("#save-status");
-  if (node) node.textContent = t(key, params);
+  if (!node) return;
+  node.textContent = key ? t(key, params) : "";
+  node.classList.toggle("error", key === "save.failed");
 }
 
 export function fieldSummary(field) {
@@ -36,100 +39,122 @@ export function fieldSummary(field) {
   });
 }
 
+const PAGES = [
+  { id: "general", icon: "general" },
+  { id: "model", icon: "model" },
+  { id: "languagetool", icon: "text" },
+  { id: "categories", icon: "tag" },
+  { id: "rewrite", icon: "wand" },
+  { id: "apps", icon: "apps" },
+  { id: "diagnostics", icon: "pulse" },
+];
+const PAGE_KEY = "emendo.page";
+
+const fieldError = (name) => `<p class="field-error" data-for="${name}" hidden></p>`;
+
 export function renderSettings() {
+  document.documentElement.classList.add("settings-window");
   app.innerHTML = `
-    <main class="settings-shell">
-      <section class="hero">
-        <div class="eyebrow"><span class="live-dot"></span> <span data-i18n="settings.eyebrow"></span></div>
-        <h1 data-i18n="settings.title"></h1>
-        <p class="hero-copy" data-i18n="settings.intro"></p>
-      </section>
-
-      <section class="card permission-card">
-        <div class="card-icon">⌁</div>
-        <div class="card-content">
-          <div class="card-heading-row">
-            <div>
-              <h2 data-i18n="permission.title"></h2>
-              <p id="permission-copy" data-i18n="permission.checking"></p>
-              <p id="process-path" class="process-path"></p>
+    <div class="settings">
+      <div class="drag-strip" data-tauri-drag-region></div>
+      <nav class="sidebar" role="tablist" aria-orientation="vertical">
+        ${PAGES.map(({ id, icon }) => `
+          <button class="nav-item" id="tab-${id}" role="tab" type="button" data-page="${id}" aria-controls="page-${id}" aria-selected="false" tabindex="-1">
+            ${ICONS[icon]}<span data-i18n="nav.${id}"></span>${id === "general" ? `<span class="nav-alert" hidden></span>` : ""}
+          </button>`).join("")}
+        <p id="save-status" class="save-status" role="status"></p>
+      </nav>
+      <form id="config-form" class="content" novalidate>
+        <section class="page" id="page-general" role="tabpanel" aria-labelledby="tab-general" hidden>
+          <h1 class="page-title" data-i18n="nav.general"></h1>
+          <div class="group">
+            <div class="row">
+              <div class="row-text"><div class="row-label" data-i18n="permission.title"></div><div id="permission-copy" class="row-desc" data-i18n="permission.checking"></div></div>
+              <span id="permission-badge" class="pill" data-i18n="permission.badge.checking"></span>
             </div>
-            <span id="permission-badge" class="badge" data-i18n="permission.badge.checking"></span>
+            <div class="row" id="permission-action" hidden>
+              <button id="permission-button" class="button" type="button" data-i18n="permission.open_settings"></button>
+            </div>
           </div>
-          <button id="permission-button" class="button secondary" data-i18n="permission.open_settings"></button>
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="section-label" data-i18n="interface.label"></div>
-        <label><span data-i18n="interface.language"></span><select id="language-select"></select></label>
-      </section>
-
-      <section class="card">
-        <div class="section-label" data-i18n="backend.label"></div>
-        <form id="config-form" class="config-form">
-          <label><span data-i18n="backend.base_url"></span><input name="base_url" type="url" required /></label>
-          <label><span data-i18n="backend.model"></span> <span class="muted" data-i18n="backend.model.hint"></span><input name="model" type="text" data-i18n-placeholder="backend.model.placeholder" /></label>
-          <label><span data-i18n="backend.api_key"></span> <span class="muted" data-i18n="backend.api_key.hint"></span><input name="api_key" type="password" autocomplete="off" data-i18n-placeholder="backend.api_key.placeholder" /></label>
-          <div class="form-row">
-            <label><span data-i18n="backend.debounce"></span><input name="debounce_ms" type="number" min="200" max="2000" step="50" /></label>
-            <label><span data-i18n="backend.temperature"></span><input name="temperature" type="number" min="0" max="1" step="0.1" /></label>
+          <div class="group">
+            <div class="row">
+              <label class="row-text" for="language-select"><span class="row-label" data-i18n="interface.language"></span></label>
+              <select id="language-select"></select>
+            </div>
           </div>
-          <fieldset class="categories">
-            <legend><span data-i18n="languagetool.legend"></span> <span class="muted" data-i18n="languagetool.hint"></span></legend>
-            <label class="toggle"><input name="languagetool_enabled" type="checkbox" /> <span data-i18n="languagetool.enable"></span></label>
-            <label><span data-i18n="languagetool.url"></span> <span class="muted" data-i18n="languagetool.url.hint"></span><input name="languagetool_url" type="url" placeholder="http://localhost:8010" /></label>
-            <label><span data-i18n="dictionary.label"></span> <span class="muted" data-i18n="dictionary.hint"></span><textarea name="dictionary" rows="4" spellcheck="false" placeholder="Thünen"></textarea></label>
-          </fieldset>
-          <fieldset class="categories">
-            <legend><span data-i18n="categories.legend"></span> <span class="muted" data-i18n="categories.hint"></span></legend>
-            <div id="category-list" class="category-list"></div>
-            <button id="add-category" class="button secondary" type="button" data-i18n="categories.add"></button>
-          </fieldset>
-          <fieldset class="categories">
-            <legend><span data-i18n="rewrite.legend"></span> <span class="muted" data-i18n="rewrite.hint"></span></legend>
-            <p class="muted" data-i18n="rewrite.help"></p>
-            <label><span data-i18n="rewrite.default_action"></span><select id="default-action"></select></label>
-            <div id="mode-list" class="category-list"></div>
-            <button id="add-mode" class="button secondary" type="button" data-i18n="rewrite.add"></button>
-          </fieldset>
-          <fieldset class="categories">
-            <legend><span data-i18n="excluded.legend"></span> <span class="muted" data-i18n="excluded.hint"></span></legend>
-            <div id="excluded-list" class="excluded-list"></div>
-            <p class="muted" data-i18n="excluded.help"></p>
-          </fieldset>
-          <div class="form-footer">
-            <p id="save-status" class="status-copy"></p>
-            <button class="button primary" type="submit" data-i18n="save.button"></button>
+        </section>
+
+        <section class="page" id="page-model" role="tabpanel" aria-labelledby="tab-model" hidden>
+          <h1 class="page-title" data-i18n="nav.model"></h1>
+          <div class="group">
+            <label class="row stacked"><span class="row-label" data-i18n="backend.base_url"></span><input name="base_url" type="url" spellcheck="false" />${fieldError("base_url")}</label>
+            <label class="row stacked"><span class="row-label" data-i18n="backend.model"></span><span class="row-desc" data-i18n="backend.model.hint"></span><input name="model" type="text" spellcheck="false" data-i18n-placeholder="backend.model.placeholder" /></label>
+            <label class="row stacked"><span class="row-label" data-i18n="backend.api_key"></span><span class="row-desc" data-i18n="backend.api_key.hint"></span><input name="api_key" type="password" autocomplete="off" data-i18n-placeholder="backend.api_key.placeholder" /></label>
           </div>
-        </form>
-      </section>
+          <div class="group">
+            <label class="row"><span class="row-text"><span class="row-label" data-i18n="backend.debounce"></span>${fieldError("debounce_ms")}</span><input class="number" name="debounce_ms" type="number" min="200" max="2000" step="50" /></label>
+            <label class="row"><span class="row-text"><span class="row-label" data-i18n="backend.temperature"></span>${fieldError("temperature")}</span><input class="number" name="temperature" type="number" min="0" max="1" step="0.1" /></label>
+          </div>
+        </section>
 
-      <section class="card guide-card">
-        <div>
-          <div class="section-label" data-i18n="guide.label"></div>
-          <h2 data-i18n="guide.title"></h2>
-          <p data-i18n="guide.copy"></p>
-        </div>
-        <div class="shortcut">⌘ <span>+</span> <span data-i18n="guide.type"></span></div>
-      </section>
+        <section class="page" id="page-languagetool" role="tabpanel" aria-labelledby="tab-languagetool" hidden>
+          <h1 class="page-title" data-i18n="nav.languagetool"></h1>
+          <div class="group">
+            <label class="row"><span class="row-text"><span class="row-label" data-i18n="languagetool.enable"></span><span class="row-desc" data-i18n="languagetool.hint"></span></span><input name="languagetool_enabled" type="checkbox" role="switch" /></label>
+            <label class="row stacked"><span class="row-label" data-i18n="languagetool.url"></span><span class="row-desc" data-i18n="languagetool.url.hint"></span><input name="languagetool_url" type="url" spellcheck="false" placeholder="http://localhost:8010" />${fieldError("languagetool_url")}</label>
+          </div>
+          <div class="group">
+            <label class="row stacked"><span class="row-label" data-i18n="dictionary.label"></span><span class="row-desc" data-i18n="dictionary.hint"></span><textarea name="dictionary" rows="5" spellcheck="false" placeholder="Thünen"></textarea></label>
+          </div>
+        </section>
 
-      <section class="card diagnostics-card">
-        <div class="section-label" data-i18n="diagnostics.label"></div>
-        <h2 data-i18n="diagnostics.title"></h2>
-        <p class="diagnostics-copy" data-i18n="diagnostics.copy"></p>
-        <dl class="diagnostics-grid">
-          <div><dt data-i18n="diagnostics.field"></dt><dd id="diagnostic-field"></dd></div>
-          <div><dt data-i18n="diagnostics.event"></dt><dd id="diagnostic-event"></dd></div>
-          <div><dt data-i18n="diagnostics.check"></dt><dd id="diagnostic-check"></dd></div>
-          <div><dt data-i18n="diagnostics.overlay"></dt><dd id="diagnostic-overlay"></dd></div>
-        </dl>
-        <div class="diagnostics-actions">
-          <button id="test-overlay-button" class="button secondary" type="button" data-i18n="diagnostics.test"></button>
-          <span data-i18n="diagnostics.test.hint"></span>
-        </div>
-      </section>
-    </main>
+        <section class="page" id="page-categories" role="tabpanel" aria-labelledby="tab-categories" hidden>
+          <h1 class="page-title" data-i18n="nav.categories"></h1>
+          <p class="group-caption" data-i18n="categories.hint"></p>
+          <div id="category-list" class="group list"></div>
+          <button id="add-category" class="button add" type="button" data-i18n="categories.add"></button>
+        </section>
+
+        <section class="page" id="page-rewrite" role="tabpanel" aria-labelledby="tab-rewrite" hidden>
+          <h1 class="page-title" data-i18n="nav.rewrite"></h1>
+          <div class="group">
+            <div class="row">
+              <label class="row-text" for="default-action"><span class="row-label" data-i18n="rewrite.default_action"></span></label>
+              <select id="default-action" name="default_action"></select>
+            </div>
+          </div>
+          <p class="group-caption" data-i18n="rewrite.help"></p>
+          <div id="mode-list" class="group list"></div>
+          <button id="add-mode" class="button add" type="button" data-i18n="rewrite.add"></button>
+        </section>
+
+        <section class="page" id="page-apps" role="tabpanel" aria-labelledby="tab-apps" hidden>
+          <h1 class="page-title" data-i18n="nav.apps"></h1>
+          <p class="group-caption" data-i18n="excluded.hint"></p>
+          <div id="excluded-list" class="group"></div>
+          <p class="group-note" data-i18n="excluded.help"></p>
+        </section>
+
+        <section class="page" id="page-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+          <h1 class="page-title" data-i18n="nav.diagnostics"></h1>
+          <p class="group-caption" data-i18n="diagnostics.copy"></p>
+          <div class="group">
+            <div class="row"><span class="row-label" data-i18n="diagnostics.field"></span><span id="diagnostic-field" class="row-value"></span></div>
+            <div class="row"><span class="row-label" data-i18n="diagnostics.event"></span><span id="diagnostic-event" class="row-value"></span></div>
+            <div class="row"><span class="row-label" data-i18n="diagnostics.check"></span><span id="diagnostic-check" class="row-value"></span></div>
+            <div class="row"><span class="row-label" data-i18n="diagnostics.overlay"></span><span id="diagnostic-overlay" class="row-value"></span></div>
+          </div>
+          <div class="group">
+            <div class="row">
+              <span class="row-text"><span class="row-desc" data-i18n="diagnostics.test.hint"></span></span>
+              <button id="test-overlay-button" class="button" type="button" data-i18n="diagnostics.test"></button>
+            </div>
+            <div class="row stacked"><span id="process-path" class="row-desc mono"></span></div>
+          </div>
+          <p class="group-note" data-i18n="diagnostics.quicktest"></p>
+        </section>
+      </form>
+    </div>
   `;
 
   const form = document.querySelector("#config-form");
@@ -154,6 +179,7 @@ export function renderSettings() {
     if (!event.target.closest(".remove-mode")) return;
     event.target.closest(".category-row").remove();
     renderDefaultAction();
+    scheduleSave();
   });
   // The default action lists the modes as named and switched on right now.
   form.querySelector("#mode-list").addEventListener("input", () => renderDefaultAction());
@@ -162,7 +188,7 @@ export function renderSettings() {
     if (!button) return;
     state.config.excluded_apps = (state.config.excluded_apps || []).filter((app) => app.bundle_id !== button.dataset.id);
     renderExcludedApps();
-    setSaveStatus("save.pending");
+    scheduleSave();
   });
   form.querySelector("#add-category").addEventListener("click", () => {
     const list = document.querySelector("#category-list");
@@ -171,9 +197,44 @@ export function renderSettings() {
     list.lastElementChild.querySelector("[name=category-name]").focus();
   });
   form.querySelector("#category-list").addEventListener("click", (event) => {
-    if (event.target.closest(".remove-category")) event.target.closest(".category-row").remove();
+    if (!event.target.closest(".remove-category")) return;
+    event.target.closest(".category-row").remove();
+    scheduleSave();
   });
-  form.addEventListener("submit", saveSettings);
+  // Auto-save: switches, menus and colours on change; text fields when they
+  // lose focus or on Enter (both fire "change").
+  form.addEventListener("change", (event) => {
+    if (event.target.id === "language-select") return;
+    scheduleSave();
+  });
+  form.addEventListener("input", (event) => {
+    dirty = true;
+    const error = form.querySelector(`.field-error[data-for="${event.target.name}"]`);
+    if (error && !error.hidden) showFieldError(event.target.name, validateField(event.target.name, event.target.value));
+  });
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    scheduleSave();
+  });
+  // Closing or leaving the window while a field still has focus: keep the edit.
+  const flush = () => {
+    if (dirty) scheduleSave();
+  };
+  window.addEventListener("blur", flush);
+  window.addEventListener("beforeunload", flush);
+  const nav = document.querySelector(".sidebar");
+  nav.addEventListener("click", (event) => {
+    const item = event.target.closest(".nav-item");
+    if (item) showPage(item.dataset.page);
+  });
+  nav.addEventListener("keydown", (event) => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    event.preventDefault();
+    const index = PAGES.findIndex(({ id }) => id === currentPage);
+    const next = PAGES[(index + (event.key === "ArrowDown" ? 1 : PAGES.length - 1)) % PAGES.length].id;
+    showPage(next);
+    document.querySelector(`#tab-${next}`).focus();
+  });
   document.querySelector("#language-select").addEventListener("change", (event) => void changeLanguage(event.target.value));
   document.querySelector("#permission-button").addEventListener("click", () => invoke("open_accessibility_settings"));
   document.querySelector("#test-overlay-button").addEventListener("click", testOverlay);
@@ -181,7 +242,28 @@ export function renderSettings() {
     state.processPath = path;
     updateProcessPath();
   });
+  let page = "general";
+  try {
+    page = sessionStorage.getItem(PAGE_KEY) || page;
+  } catch {}
+  showPage(PAGES.some(({ id }) => id === page) ? page : "general");
   translateSettings();
+}
+
+let currentPage = "general";
+
+/** Shows one page. Pages are only hidden, never re-rendered, so edits and open editors stay. */
+function showPage(id) {
+  currentPage = id;
+  for (const item of document.querySelectorAll(".nav-item")) {
+    const selected = item.dataset.page === id;
+    item.setAttribute("aria-selected", String(selected));
+    item.tabIndex = selected ? 0 : -1;
+  }
+  for (const page of document.querySelectorAll(".page")) page.hidden = page.id !== `page-${id}`;
+  try {
+    sessionStorage.setItem(PAGE_KEY, id);
+  } catch {}
 }
 
 /** Puts the settings window into the current language, keeping what the user typed. */
@@ -193,7 +275,8 @@ function translateSettings() {
   updateProcessPath();
   updatePermissionUI();
   updateDiagnosticsUI();
-  setSaveStatus(...state.saveStatus);
+  setSaveStatus(...(state.saveStatus || [null]));
+  for (const node of document.querySelectorAll(".field-error:not([hidden])")) showFieldError(node.dataset.for, JSON.parse(node.dataset.error));
 }
 
 /** Options of the default-action menu: Improve and the modes switched on in the form. */
@@ -235,7 +318,9 @@ export function onLanguageChanged(code) {
 
 function updateProcessPath() {
   const node = document.querySelector("#process-path");
-  if (node && state.processPath) node.textContent = t("permission.process", { path: state.processPath });
+  if (!node || !state.processPath) return;
+  node.textContent = t("permission.process", { path: state.processPath });
+  node.title = state.processPath;
 }
 
 async function testOverlay() {
@@ -270,8 +355,10 @@ export function updatePermissionUI() {
   const copy = document.querySelector("#permission-copy");
   if (!badge || !copy) return;
   badge.textContent = t(state.accessibility ? "permission.badge.granted" : "permission.badge.missing");
-  badge.className = `badge ${state.accessibility ? "success" : "warning"}`;
+  badge.className = `pill ${state.accessibility ? "success" : "warning"}`;
   copy.textContent = t(state.accessibility ? "permission.granted" : "permission.missing");
+  document.querySelector("#permission-action").hidden = state.accessibility;
+  document.querySelector(".nav-alert").hidden = state.accessibility;
 }
 
 function categoryRow(category) {
@@ -308,7 +395,7 @@ function renderModes(modes) {
 
 /** Rewrite modes from the form. New ones get an id derived from their name. */
 function readModes(form) {
-  const rows = [...form.querySelectorAll("#mode-list .category-row")];
+  const rows = [...form.querySelectorAll("#mode-list .category-row")].filter((row) => complete(row, "mode"));
   const taken = new Set([IMPROVE, ...rows.map((row) => row.dataset.id).filter(Boolean)]);
   return rows.map((row) => {
     const name = row.querySelector("[name=mode-name]").value.trim();
@@ -318,6 +405,7 @@ function readModes(form) {
       id = base;
       for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
       taken.add(id);
+      row.dataset.id = id;
     }
     return { id, name, prompt: row.querySelector("[name=mode-prompt]").value.trim(), enabled: row.querySelector("[name=mode-enabled]").checked };
   });
@@ -329,17 +417,18 @@ export function renderExcludedApps() {
   const apps = state.config.excluded_apps || [];
   list.innerHTML = apps.length
     ? apps.map((app) => `
-        <div class="excluded-row">
-          <span class="excluded-name">${escapeHtml(app.name)}</span>
-          <span class="excluded-id">${escapeHtml(app.bundle_id)}</span>
-          <button class="remove-excluded remove-category" type="button" data-id="${escapeHtml(app.bundle_id)}" aria-label="${escapeHtml(t("excluded.remove", { app: app.name }))}" title="${escapeHtml(t("excluded.remove.title"))}">×</button>
+        <div class="row">
+          <span class="row-text"><span class="row-label">${escapeHtml(app.name)}</span><span class="row-desc mono">${escapeHtml(app.bundle_id)}</span></span>
+          <button class="button remove-excluded" type="button" data-id="${escapeHtml(app.bundle_id)}" aria-label="${escapeHtml(t("excluded.remove", { app: app.name }))}">${escapeHtml(t("excluded.enable"))}</button>
         </div>`).join("")
-    : `<p class="muted">${escapeHtml(t("excluded.none"))}</p>`;
+    : `<div class="row"><span class="row-desc">${escapeHtml(t("excluded.none"))}</span></div>`;
 }
 
 export function renderDictionary() {
   const field = document.querySelector("#config-form")?.elements.dictionary;
-  if (field) field.value = (state.config.dictionary || []).join("\n");
+  // Never under the user's cursor: a word added from a card must not
+  // overwrite what they are typing.
+  if (field && document.activeElement !== field) field.value = (state.config.dictionary || []).join("\n");
 }
 
 function renderCategories(categories) {
@@ -348,13 +437,16 @@ function renderCategories(categories) {
   translate(list);
 }
 
+/** Rows still being filled in (no name or no prompt yet) are not saved: the native side would refuse them. */
+const complete = (row, kind) => row.querySelector(`[name=${kind}-name]`).value.trim() !== "" && row.querySelector(`[name=${kind}-prompt]`).value.trim() !== "";
+
 function slugify(name) {
   return name.toLowerCase().replace(/ß/g, "ss").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "category";
 }
 
 /** Categories from the form. New ones get an id derived from their name. */
 function readCategories(form) {
-  const rows = [...form.querySelectorAll("#category-list .category-row")];
+  const rows = [...form.querySelectorAll("#category-list .category-row")].filter((row) => complete(row, "category"));
   const taken = new Set(rows.map((row) => row.dataset.id).filter(Boolean));
   return rows.map((row) => {
     const name = row.querySelector("[name=category-name]").value.trim();
@@ -364,6 +456,8 @@ function readCategories(form) {
       id = base;
       for (let n = 2; taken.has(id); n++) id = `${base}-${n}`;
       taken.add(id);
+      // Kept from now on, so the next save does not derive it again.
+      row.dataset.id = id;
     }
     return {
       id,
@@ -375,39 +469,81 @@ function readCategories(form) {
   });
 }
 
-async function saveSettings(event) {
-  event.preventDefault();
-  const form = event.currentTarget;
-  const next = {
-    base_url: form.elements.base_url.value.trim(),
+const saveQueue = createSaveQueue((config) => invoke("save_config", { config }));
+// The form has edits that no save has read yet.
+let dirty = false;
+let savedTimer = null;
+
+function showFieldError(name, error) {
+  const node = document.querySelector(`.field-error[data-for="${name}"]`);
+  if (!node) return;
+  node.hidden = !error;
+  node.textContent = error ? t(error.key, error.params) : "";
+  node.dataset.error = JSON.stringify(error);
+  document.querySelector(`#config-form [name="${name}"]`)?.setAttribute("aria-invalid", String(Boolean(error)));
+}
+
+/**
+ * The configuration as the form shows it. A field that does not validate
+ * keeps its saved value (and shows why), so the other fields still save.
+ */
+function readConfig(form) {
+  const field = (name) => {
+    const value = form.elements[name].value;
+    const error = validateField(name, value);
+    showFieldError(name, error);
+    return error ? state.config[name] : value.trim();
+  };
+  const languagetoolUrl = field("languagetool_url") || "";
+  let languagetoolEnabled = form.elements.languagetool_enabled.checked;
+  if (languagetoolEnabled && !languagetoolUrl) {
+    // Switched on without a server: ask for one before saving the switch.
+    showFieldError("languagetool_url", { key: "validation.url" });
+    languagetoolEnabled = Boolean(state.config.languagetool_enabled);
+  }
+  return {
+    base_url: field("base_url"),
     model: form.elements.model.value.trim(),
     api_key: form.elements.api_key.value,
-    debounce_ms: Number(form.elements.debounce_ms.value),
-    temperature: Number(form.elements.temperature.value),
-    languagetool_enabled: form.elements.languagetool_enabled.checked,
-    languagetool_url: form.elements.languagetool_url.value.trim(),
+    debounce_ms: Number(field("debounce_ms")),
+    temperature: Number(field("temperature")),
+    languagetool_enabled: languagetoolEnabled,
+    languagetool_url: languagetoolUrl,
     dictionary: form.elements.dictionary.value.split("\n"),
     categories: readCategories(form),
     rewrite_modes: readModes(form),
     default_action: document.querySelector("#default-action").value || IMPROVE,
     // Chosen in the rewrite card.
     translate_language: state.config.translate_language || "",
-    // Managed in the list above and from the menu bar, not by form fields.
+    // Managed in the Apps list and from the menu bar, not by form fields.
     excluded_apps: state.config.excluded_apps || [],
-    // Switched right away by its own menu, not on saving.
+    // Switched right away by its own menu.
     language: state.language.setting,
   };
+}
+
+/** Saves the whole form now; saves run one at a time (see createSaveQueue). */
+export async function scheduleSave() {
+  const form = document.querySelector("#config-form");
+  if (!form) return;
+  dirty = false;
+  const config = readConfig(form);
   try {
-    state.config = await invoke("save_config", { config: next });
-    renderCategories(state.config.categories);
-    renderModes(state.config.rewrite_modes || []);
+    const saved = await saveQueue.push(config);
+    state.config = saved;
     renderDictionary();
-    checker.setDictionary(state.config.dictionary || []);
-    // Results of the old configuration no longer match the fingerprint.
+    checker.setDictionary(saved.dictionary || []);
+    const before = state.fingerprints;
     await refreshFingerprint();
-    checker.clearCache();
-    setSaveStatus("save.done");
+    // Results of the old prompts no longer apply; a switch or the API key alone keeps them.
+    if (needsCacheReset(before, state.fingerprints)) checker.clearCache();
+    setSaveStatus("save.saved");
+    clearTimeout(savedTimer);
+    savedTimer = setTimeout(() => {
+      if (state.saveStatus?.[0] === "save.saved") setSaveStatus(null);
+    }, 2000);
   } catch (error) {
+    clearTimeout(savedTimer);
     setSaveStatus("save.failed", { error });
   }
 }

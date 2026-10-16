@@ -21,8 +21,10 @@ function scheduleCacheSave() {
 }
 
 export async function refreshFingerprint() {
-  checker.setFingerprint(await invoke("prompt_fingerprint"));
-  checker.setLanguageToolFingerprint(await invoke("languagetool_fingerprint"));
+  const [prompt, languagetool] = await Promise.all([invoke("prompt_fingerprint"), invoke("languagetool_fingerprint")]);
+  state.fingerprints = { prompt, languagetool };
+  checker.setFingerprint(prompt);
+  checker.setLanguageToolFingerprint(languagetool);
 }
 
 /** Coalesces checker updates into one overlay update per animation-ish tick. */
@@ -181,7 +183,7 @@ export async function initMain() {
       renderExcludedApps();
       renderDictionary();
       const select = document.querySelector("#default-action");
-      if (select) select.value = default_action;
+      if (select && document.activeElement !== select) select.value = default_action;
       checker.setDictionary(dictionary || []);
       schedulePublish();
     }),

@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
+    window::{Effect, EffectState, EffectsBuilder},
     AppHandle, Emitter, Manager, State, WindowEvent, Wry,
 };
 
@@ -2838,6 +2839,14 @@ pub fn run() {
                         platform::raise_panel_level(ns_window);
                     }
                     Err(error) => log!("[emendo] overlay-panel-failed error={error}"),
+                }
+            }
+            if NATIVE_MATERIAL {
+                if let Some(main) = app.get_webview_window("main") {
+                    let effects = EffectsBuilder::new().effect(Effect::Sidebar).state(EffectState::FollowsWindowActiveState).build();
+                    if let Err(error) = main.set_effects(effects) {
+                        log!("[emendo] sidebar-material-failed error={error}");
+                    }
                 }
             }
             if let Some(underlines) = app.get_webview_window("underlines") {

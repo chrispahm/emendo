@@ -16,10 +16,13 @@
       {
         "label": "main",
         "title": "Emendo Settings",
-        "width": 760,
-        "height": 620,
-        "minWidth": 580,
-        "minHeight": 520,
+        "width": 720,
+        "height": 540,
+        "minWidth": 620,
+        "minHeight": 440,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "transparent": true,
         "resizable": true,
         "center": true,
         "visible": false

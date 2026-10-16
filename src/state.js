@@ -25,7 +25,10 @@ export const state = {
     overlay: ["status.overlay.hidden"],
     event: ["status.event.none"],
   },
-  saveStatus: ["save.idle"],
+  // Translation key and parameters of the save status, or null for none.
+  saveStatus: null,
+  // Fingerprints the checker currently uses (see refreshFingerprint).
+  fingerprints: { prompt: "", languagetool: "" },
 };
 
 export async function loadLanguage() {
