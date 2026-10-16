@@ -169,36 +169,20 @@ export function renderSettings() {
   renderCategories(state.config.categories || []);
   renderModes(state.config.rewrite_modes || []);
   form.querySelector("#add-mode").addEventListener("click", () => {
-    const list = document.querySelector("#mode-list");
-    list.insertAdjacentHTML("beforeend", modeRow({ id: "", name: "", prompt: "", enabled: true }));
-    translate(list.lastElementChild);
-    list.lastElementChild.querySelector("[name=mode-name]").focus();
+    addRow(document.querySelector("#mode-list"), modeRow({ id: "", name: "", prompt: "", enabled: true }, { expanded: true }));
     renderDefaultAction();
-  });
-  form.querySelector("#mode-list").addEventListener("click", (event) => {
-    if (!event.target.closest(".remove-mode")) return;
-    event.target.closest(".category-row").remove();
-    renderDefaultAction();
-    scheduleSave();
   });
   // The default action lists the modes as named and switched on right now.
-  form.querySelector("#mode-list").addEventListener("input", () => renderDefaultAction());
+  wireList(form.querySelector("#mode-list"), renderDefaultAction);
+  form.querySelector("#add-category").addEventListener("click", () => {
+    addRow(document.querySelector("#category-list"), categoryRow({ id: "", name: "", color: "#2f9e75", prompt: "", enabled: true }, { expanded: true }));
+  });
+  wireList(form.querySelector("#category-list"));
   form.querySelector("#excluded-list").addEventListener("click", (event) => {
     const button = event.target.closest(".remove-excluded");
     if (!button) return;
     state.config.excluded_apps = (state.config.excluded_apps || []).filter((app) => app.bundle_id !== button.dataset.id);
     renderExcludedApps();
-    scheduleSave();
-  });
-  form.querySelector("#add-category").addEventListener("click", () => {
-    const list = document.querySelector("#category-list");
-    list.insertAdjacentHTML("beforeend", categoryRow({ id: "", name: "", color: "#2f9e75", prompt: "", enabled: true }));
-    translate(list.lastElementChild);
-    list.lastElementChild.querySelector("[name=category-name]").focus();
-  });
-  form.querySelector("#category-list").addEventListener("click", (event) => {
-    if (!event.target.closest(".remove-category")) return;
-    event.target.closest(".category-row").remove();
     scheduleSave();
   });
   // Auto-save: switches, menus and colours on change; text fields when they
@@ -269,6 +253,7 @@ function showPage(id) {
 /** Puts the settings window into the current language, keeping what the user typed. */
 function translateSettings() {
   translate(app);
+  document.querySelectorAll(".list-row").forEach(updateSummary);
   renderLanguageSelect();
   renderDefaultAction();
   renderExcludedApps();
@@ -361,35 +346,90 @@ export function updatePermissionUI() {
   document.querySelector(".nav-alert").hidden = state.accessibility;
 }
 
-function categoryRow(category) {
+/**
+ * One category or rewrite mode in its list: a summary line (colour dot,
+ * name, prompt preview, switch) that opens an editor below it. Ids, names
+ * and classes stay as readCategories/readModes expect them.
+ */
+function listRow(kind, item, { expanded = false } = {}) {
+  const prefix = kind === "category" ? "category" : "mode";
+  const dot = kind === "category" ? `<span class="dot" style="--dot:${escapeHtml(item.color)}"></span>` : "";
+  const color = kind === "category"
+    ? `<label class="editor-field color"><span data-i18n="category.color"></span><input name="category-color" type="color" value="${escapeHtml(item.color)}" /></label>`
+    : "";
   return `
-    <div class="category-row" data-id="${escapeHtml(category.id)}">
-      <div class="category-head">
-        <input name="category-color" type="color" value="${escapeHtml(category.color)}" data-i18n-aria-label="category.color" />
-        <input name="category-name" type="text" value="${escapeHtml(category.name)}" data-i18n-placeholder="category.name.placeholder" data-i18n-aria-label="category.name" />
-        <label class="toggle"><input name="category-enabled" type="checkbox" ${category.enabled ? "checked" : ""} /> <span data-i18n="category.enabled"></span></label>
-        <button class="remove-category" type="button" data-i18n-aria-label="category.remove" data-i18n-title="category.remove">×</button>
+    <div class="list-row category-row" data-id="${escapeHtml(item.id)}">
+      <div class="list-summary">
+        <button class="list-toggle" type="button" aria-expanded="${expanded}">
+          ${dot}
+          <span class="list-text"><span class="list-name"></span><span class="list-preview"></span></span>
+          <span class="chevron">${ICONS.chevron}</span>
+        </button>
+        <input name="${prefix}-enabled" type="checkbox" role="switch" ${item.enabled ? "checked" : ""} data-i18n-aria-label="${prefix}.enabled" />
       </div>
-      <textarea name="category-prompt" rows="2" data-i18n-placeholder="category.prompt.placeholder" data-i18n-aria-label="category.prompt">${escapeHtml(category.prompt)}</textarea>
+      <div class="list-editor"${expanded ? "" : " hidden"}>
+        <label class="editor-field"><span data-i18n="${prefix}.name"></span><input name="${prefix}-name" type="text" value="${escapeHtml(item.name)}" data-i18n-placeholder="${prefix}.name.placeholder" /></label>
+        ${color}
+        <label class="editor-field"><span data-i18n="${prefix}.prompt"></span><textarea name="${prefix}-prompt" rows="3" data-i18n-placeholder="${prefix}.prompt.placeholder">${escapeHtml(item.prompt)}</textarea></label>
+        <button class="remove remove-${prefix}${kind === "mode" ? " remove-category" : ""}" type="button" data-i18n="${prefix}.remove"></button>
+      </div>
     </div>`;
 }
 
-function modeRow(mode) {
-  return `
-    <div class="category-row" data-id="${escapeHtml(mode.id)}">
-      <div class="category-head">
-        <input name="mode-name" type="text" value="${escapeHtml(mode.name)}" data-i18n-placeholder="mode.name.placeholder" data-i18n-aria-label="mode.name" />
-        <label class="toggle"><input name="mode-enabled" type="checkbox" ${mode.enabled ? "checked" : ""} /> <span data-i18n="mode.enabled"></span></label>
-        <button class="remove-mode remove-category" type="button" data-i18n-aria-label="mode.remove" data-i18n-title="mode.remove">×</button>
-      </div>
-      <textarea name="mode-prompt" rows="2" data-i18n-placeholder="mode.prompt.placeholder" data-i18n-aria-label="mode.prompt">${escapeHtml(mode.prompt)}</textarea>
-    </div>`;
+const categoryRow = (category, options) => listRow("category", category, options);
+const modeRow = (mode, options) => listRow("mode", mode, options);
+
+/** Fills a row's summary line from its editor, as the user types. */
+function updateSummary(row) {
+  const kind = row.querySelector("[name=category-name]") ? "category" : "mode";
+  const name = row.querySelector(`[name=${kind}-name]`).value.trim();
+  const nameNode = row.querySelector(".list-name");
+  nameNode.textContent = name || t(`${kind}.name.placeholder`);
+  nameNode.classList.toggle("placeholder", !name);
+  row.querySelector(".list-preview").textContent = row.querySelector(`[name=${kind}-prompt]`).value.trim();
+  const color = row.querySelector("[name=category-color]");
+  if (color) row.querySelector(".dot").style.setProperty("--dot", color.value);
+}
+
+/** Opens or closes a row's editor. */
+function toggleRow(row, expanded = row.querySelector(".list-editor").hidden) {
+  row.querySelector(".list-editor").hidden = !expanded;
+  row.querySelector(".list-toggle").setAttribute("aria-expanded", String(expanded));
+}
+
+/** Appends a new, open row with its name field focused. */
+function addRow(list, html) {
+  list.insertAdjacentHTML("beforeend", html);
+  const row = list.lastElementChild;
+  translate(row);
+  updateSummary(row);
+  row.querySelector("input[type=text]").focus();
+}
+
+/** Clicks, typing and removal inside a category or mode list. */
+function wireList(list, onChange = () => {}) {
+  list.addEventListener("click", (event) => {
+    const row = event.target.closest(".list-row");
+    if (!row) return;
+    if (event.target.closest(".list-toggle")) toggleRow(row);
+    if (event.target.closest(".remove")) {
+      row.remove();
+      onChange();
+      scheduleSave();
+    }
+  });
+  list.addEventListener("input", (event) => {
+    const row = event.target.closest(".list-row");
+    if (row) updateSummary(row);
+    onChange();
+  });
 }
 
 function renderModes(modes) {
   const list = document.querySelector("#mode-list");
-  list.innerHTML = modes.map(modeRow).join("");
+  list.innerHTML = modes.map((mode) => modeRow(mode)).join("");
   translate(list);
+  list.querySelectorAll(".list-row").forEach(updateSummary);
   renderDefaultAction();
 }
 
@@ -433,8 +473,9 @@ export function renderDictionary() {
 
 function renderCategories(categories) {
   const list = document.querySelector("#category-list");
-  list.innerHTML = categories.map(categoryRow).join("");
+  list.innerHTML = categories.map((category) => categoryRow(category)).join("");
   translate(list);
+  list.querySelectorAll(".list-row").forEach(updateSummary);
 }
 
 /** Rows still being filled in (no name or no prompt yet) are not saved: the native side would refuse them. */
