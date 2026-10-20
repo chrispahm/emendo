@@ -217,8 +217,12 @@ include neighbouring words when needed to make it unique. `replacement` is the f
 For a missing punctuation mark, include the word before it, e.g. original \"gemacht weil\", replacement \"gemacht, weil\". \
 `category` must be one of the category ids above. Do not report offsets. \
 Use an empty issues array when there are no problems. \
-The message may first list problems a spell checker already reported; do not report those again, \
-and check only the text after \"Text:\".",
+The message may first list problems a spell checker already reported; do not report those again. \
+It may also give the document around the text, with the text to check marked ⟦like this⟧: use the document to judge \
+the text (the form of address and names used there, lists and sentences that go on across lines), but report nothing outside the marks. \
+Check only the text after \"Text:\"; where it does not fit its context (e.g. \"du\" where the context says \"Sie\"), that is a problem of the text. \
+Letter conventions are not errors: in German, the text after a salutation ending in a comma (\"Hallo Vera,\") goes on in lower case, \
+list items may start in lower case and end with a comma, and closings such as \"Viele Grüße\" take no punctuation.",
     );
     prompt
 }
@@ -1561,22 +1565,40 @@ struct KnownIssue {
     replacement: String,
 }
 
-/// The user message: problems already reported, then the text. Listing them
-/// keeps the model from repeating LanguageTool's findings, which made its
-/// answers about half as long (and as slow).
-fn check_message(text: &str, known: &[KnownIssue]) -> String {
-    if known.is_empty() {
+/// The user message: problems already reported, the document around the text
+/// (the separators next to it kept) with the text marked in it, then the
+/// text. Listing the problems keeps the model from repeating LanguageTool's
+/// findings, which made its answers about half as long (and as slow). The
+/// context lets it judge a list item or a "du" by the rest of the document:
+/// checked on their own, list items were taken for broken sentences and
+/// capitalized, and a "Sie" in a mail that says "du" went unnoticed.
+fn check_message(text: &str, known: &[KnownIssue], before: &str, after: &str) -> String {
+    if known.is_empty() && before.trim().is_empty() && after.trim().is_empty() {
         return text.to_string();
     }
-    let mut message = String::from("Already reported by a spell checker (do not report these again):\n");
-    for issue in known {
+    let mut message = String::new();
+    if !known.is_empty() {
+        message.push_str("Already reported by a spell checker (do not report these again):\n");
+        for issue in known {
+            message.push_str(&format!(
+                "- {} -> {}\n",
+                serde_json::to_string(&issue.original).unwrap_or_default(),
+                serde_json::to_string(&issue.replacement).unwrap_or_default()
+            ));
+        }
+        message.push('\n');
+    }
+    if !before.trim().is_empty() || !after.trim().is_empty() {
+        // The text in its place, not a placeholder: with "[TEXT]" on a line
+        // of its own the model took "danke" after "Hi Jonas," for a sentence
+        // start and "Mit freundlichen Grüßen" for one missing its comma.
         message.push_str(&format!(
-            "- {} -> {}\n",
-            serde_json::to_string(&issue.original).unwrap_or_default(),
-            serde_json::to_string(&issue.replacement).unwrap_or_default()
+            "Document (for context; check only the part marked with ⟦ ⟧):\n<<<\n{}⟦{text}⟧{}\n>>>\n\n",
+            before.trim_start(),
+            after.trim_end()
         ));
     }
-    message.push_str("\nText:\n");
+    message.push_str("Text:\n");
     message.push_str(text);
     message
 }
@@ -1645,6 +1667,8 @@ async fn check_text(
     text: String,
     request_id: Option<u64>,
     known: Option<Vec<KnownIssue>>,
+    before: Option<String>,
+    after: Option<String>,
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Analysis, String> {
@@ -1656,13 +1680,24 @@ async fn check_text(
         .lock()
         .map_err(|_| "config mutex poisoned")?
         .clone();
-    log!("[emendo] check-text chars={} request={:?}", text.chars().count(), request_id);
+    log!(
+        "[emendo] check-text chars={} context={}+{} request={:?}",
+        text.chars().count(),
+        before.as_deref().map_or(0, |b| b.chars().count()),
+        after.as_deref().map_or(0, |a| a.chars().count()),
+        request_id
+    );
     let (abort, registration) = futures_util::future::AbortHandle::new_pair();
     if let Some(id) = request_id {
         state.requests.lock().map_err(|_| "request mutex poisoned")?.insert(id, abort);
     }
     let system = system_prompt(&config.categories);
-    let message = check_message(&text, known.as_deref().unwrap_or_default());
+    let message = check_message(
+        &text,
+        known.as_deref().unwrap_or_default(),
+        before.as_deref().unwrap_or_default(),
+        after.as_deref().unwrap_or_default(),
+    );
     let reported = std::sync::atomic::AtomicUsize::new(0);
     let on_partial = |content: &str| {
         let Some(request_id) = request_id else {
@@ -1980,7 +2015,7 @@ fn languagetool_fingerprint(state: State<'_, AppState>) -> Result<String, String
 }
 
 /// Bump when the request format changes in a way that changes results.
-const PROMPT_VERSION: &str = "2";
+const PROMPT_VERSION: &str = "3";
 
 /// FNV-1a: a stable hash (unlike std's DefaultHasher) for persisted keys.
 fn fnv1a(text: &str) -> u64 {
@@ -2994,6 +3029,9 @@ pub fn run() {
 }
 
 #[cfg(test)]
+mod eval;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3100,12 +3138,28 @@ mod tests {
 
     #[test]
     fn check_message_lists_known_issues_before_the_text() {
-        assert_eq!(check_message("Text ohne Hinweise.", &[]), "Text ohne Hinweise.");
+        assert_eq!(check_message("Text ohne Hinweise.", &[], "", ""), "Text ohne Hinweise.");
         let known = [KnownIssue { original: "Ergebniss".into(), replacement: "Ergebnis".into() }];
-        let message = check_message("Ein Ergebniss.", &known);
+        let message = check_message("Ein Ergebniss.", &known, "", "");
         assert!(message.starts_with("Already reported"));
         assert!(message.contains("- \"Ergebniss\" -> \"Ergebnis\"\n"));
-        assert!(message.ends_with("\nText:\nEin Ergebniss."));
+        assert!(message.ends_with("\n\nText:\nEin Ergebniss."));
+    }
+
+    #[test]
+    fn check_message_marks_where_the_text_stands_in_its_context() {
+        let message = check_message("- im Intranet,", &[], "\nDer Chat sucht\n- im Internet,\n", "\n- in der Bilddatenbank.\n");
+        assert_eq!(
+            message,
+            "Document (for context; check only the part marked with ⟦ ⟧):\n<<<\nDer Chat sucht\n- im Internet,\n⟦- im Intranet,⟧\n- in der Bilddatenbank.\n>>>\n\nText:\n- im Intranet,"
+        );
+        // Text at the start of the field: no context before it.
+        let message = check_message("Hallo Vera,", &[], "  ", "\n\nwie geht es?");
+        assert!(message.contains("<<<\n⟦Hallo Vera,⟧\n\nwie geht es?\n>>>"));
+        let known = [KnownIssue { original: "Ergebniss".into(), replacement: "Ergebnis".into() }];
+        let message = check_message("Ein Ergebniss.", &known, "Vorher. ", "");
+        assert!(message.starts_with("Already reported"));
+        assert!(message.ends_with("\n\nDocument (for context; check only the part marked with ⟦ ⟧):\n<<<\nVorher. ⟦Ein Ergebniss.⟧\n>>>\n\nText:\nEin Ergebniss."));
     }
 
     #[test]

@@ -1,24 +1,23 @@
 // Segment-based checking engine. Runs in the main window.
 //
-// Texts are split into paragraphs, and long paragraphs into groups of
-// sentences ("segments"). Results are cached per segment, so an edit only
-// re-checks the segment that changed. The segment at the caret goes first, but
-// only once the sentence being typed is finished (or typing paused), then the
-// text on screen. Small fields are checked completely; long documents at the
-// caret and where the user scrolls to, until the user asks for the whole
-// document. LanguageTool, being cheap, checks whole documents whenever their
-// text is known. All offsets are UTF-16 (JavaScript string indices =
-// Accessibility API units).
+// Texts are split into paragraphs (short lines such as list items joined
+// into blocks), and long paragraphs into groups of sentences ("segments").
+// Results are cached per segment, so an edit only re-checks the segment that
+// changed. The segment at the caret goes first, but only once the sentence
+// being typed is finished (or typing paused), then the text on screen. Small
+// fields are checked completely; long documents at the caret and where the
+// user scrolls to, until the user asks for the whole document. Each request
+// carries the text around its segments, so the model judges them in context
+// (see segments.js). LanguageTool, being cheap, checks whole documents
+// whenever their text is known. All offsets are UTF-16 (JavaScript string
+// indices = Accessibility API units).
 import { invoke } from "./bridge.js";
-import { anchor, createVerdicts, SENTENCE_BREAK } from "./sentence-verdicts.js";
+import { anchor, createVerdicts } from "./sentence-verdicts.js";
 import { capitalizesContinuation } from "./sentence-start.js";
+import { contextAround, contextFromSegments, splitLong, splitSegments } from "./segments.js";
 
 /** Fields up to this length are checked completely without being asked. */
 const AUTO_CHECK_LIMIT = 10_000;
-/** Paragraphs longer than this are split into groups of sentences… */
-const LONG_PARAGRAPH = 600;
-/** …of about this size, so an edit re-checks only its own sentences. */
-const SEGMENT_TARGET = 300;
 /** Consecutive segments are sent together up to this size… */
 const CHUNK_CHARS = 1_500;
 const CHUNK_SEGMENTS = 8;
@@ -60,45 +59,11 @@ const LT_SOURCE = "languagetool";
  */
 const VERIFY_PARALLEL = 2;
 
-// Keep in sync with is_paragraph_separator() in src-tauri/src/platform/macos.rs.
-const SEPARATORS = new Set(["\n", "\r", "\u0007", "\u000c", " "]);
 const SENTENCE_FINISHED = /[.!?…:;][)"'»«“”’]*\s*$/u;
-
-export function splitParagraphs(text, offset = 0) {
-  const paragraphs = [];
-  let start = 0;
-  for (let i = 0; i <= text.length; i++) {
-    if (i === text.length || SEPARATORS.has(text[i])) {
-      if (i > start) paragraphs.push({ start: offset + start, text: text.slice(start, i) });
-      start = i + 1;
-    }
-  }
-  return paragraphs;
-}
-
-/** Splits a long paragraph into groups of whole sentences. */
-export function splitLong(paragraph) {
-  const { text } = paragraph;
-  if (text.length <= LONG_PARAGRAPH) return [paragraph];
-  const cuts = [...text.matchAll(SENTENCE_BREAK)].map((match) => match.index + match[0].length);
-  const segments = [];
-  let start = 0;
-  for (const cut of [...cuts, text.length]) {
-    if (cut - start >= SEGMENT_TARGET || cut === text.length) {
-      if (cut > start) segments.push({ start: paragraph.start + start, text: text.slice(start, cut) });
-      start = cut;
-    }
-  }
-  return segments;
-}
-
-export function splitSegments(text, offset = 0) {
-  return splitParagraphs(text, offset).flatMap(splitLong);
-}
 
 /** Headings, numbers and empty table cells are not worth a request. */
 function isCheckable(text) {
-  return /\p{L}{2,}.*\s.*\p{L}{2,}/u.test(text);
+  return /\p{L}{2,}[\s\S]*\s[\s\S]*\p{L}{2,}/u.test(text);
 }
 
 const overlaps = (a, b) => a.start < b.end && b.start < a.end;
@@ -353,9 +318,17 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     );
   }
 
+  /** The text around a group: from the field's text, or for large fields from the segments known. */
+  function contextOf(group) {
+    const start = group[0].start;
+    const end = group.at(-1).start + group.at(-1).text.length;
+    return doc.text != null ? contextAround(doc.text, start, end) : contextFromSegments(doc.segments, start, end);
+  }
+
   async function checkGroup(group, requestId) {
     const texts = [...new Set(group.map((s) => s.text))];
-    const result = await invoke("check_text", { text: texts.join(JOINER), requestId, known: knownIssues(texts) });
+    const { before, after } = contextOf(group);
+    const result = await invoke("check_text", { text: texts.join(JOINER), requestId, known: knownIssues(texts), before, after });
     const perText = splitIssues(texts, result.issues);
     texts.forEach((text, i) => remember(text, stabilized(text, perText[i])));
   }
@@ -616,7 +589,9 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       doc.text = snapshot.text ?? null;
       doc.visible = snapshot.visible ?? null;
       if (delta !== 0 || (doc.full && previousText !== doc.text)) doc.editedAt = Date.now();
-      if (doc.full) doc.segments = splitSegments(snapshot.text);
+      // Short lines are joined only when the whole text is known: large
+      // fields are merged paragraph by paragraph (mergeParagraph).
+      if (doc.full) doc.segments = splitSegments(snapshot.text, 0, { blocks: true });
       else {
         if (snapshot.paragraph) mergeParagraph(snapshot.paragraph, delta);
         if (snapshot.visibleText) mergeWindow(snapshot.visibleText);

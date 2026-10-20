@@ -3,13 +3,16 @@
 // text, often finds something new in them: a paragraph that was fine gets a
 // clarity suggestion for a sentence the user never touched. This remembers
 // the model's verdict per sentence: an unchanged sentence keeps the clarity
-// and style suggestions it had (none, if it had none). Correctness findings
-// stay open, so a real error the model missed the first time still shows up.
+// suggestions it had (none, if it had none). Correctness findings stay open,
+// so a real error the model missed the first time still shows up, and so do
+// style findings: whether a sentence's tone fits depends on the others (after
+// "Hallo Frau Büttner, wir möchten Sie…" an unchanged "kennst du schon" is
+// wrong, though it was fine while the mail said "dich").
 
 /** A sentence end followed by the start of the next sentence. */
 export const SENTENCE_BREAK = /[.!?…][)"'»«“”’]*\s+(?=[\p{Lu}\d„"(»«])/gu;
 /** Categories whose new findings in unchanged sentences are shown anyway. */
-const OPEN_CATEGORIES = new Set(["correctness"]);
+const OPEN_CATEGORIES = new Set(["correctness", "style"]);
 const LIMIT = 15_000;
 
 /** The sentences of `text`, without surrounding white space (offsets into `text`). */
@@ -45,7 +48,7 @@ const sameSuggestion = (a, b) => a.start < b.end && b.start < a.end && a.categor
 
 /** `keyOf(text)` gives the cache key of a text (it covers model and prompts). */
 export function createVerdicts({ keyOf }) {
-  // Sentence key -> the clarity and style suggestions shown for it, with
+  // Sentence key -> the clarity suggestions shown for it, with
   // offsets relative to the sentence and the key of the text they replace.
   const verdicts = new Map();
 
@@ -57,8 +60,8 @@ export function createVerdicts({ keyOf }) {
 
   return {
     /**
-     * The model's answer for segment `text`, with clarity and style findings
-     * in sentences it judged before replaced by its earlier verdict.
+     * The model's answer for segment `text`, with clarity findings in
+     * sentences it judged before replaced by its earlier verdict.
      * `store: false` for previews of a running check.
      */
     stabilize(text, issues, { store = true } = {}) {

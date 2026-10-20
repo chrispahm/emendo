@@ -1,0 +1,23 @@
+Hallo Frau Berger,
+
+wir möchten Sie gern in den Test unseres neuen Chat-Portals einbeziehen. Die Oberfläche kennst du schon von chat.example.org. Neu ist: Der Chat kann jetzt selbst nachschauen, und zwar
+
+- im Internet,
+- in unseren Stellungnahmen,
+- im Intranet,
+- in der Bilddatenbank und
+- in der Projektdatenbank (FoPro+).
+
+Er antwortet also nicht mehr nur „aus dem Bauch heraus“, sondern stützt sich auf unsere eigenen Inhalte (wenn alles klappt 😊).
+
+Für Sie besonders interessant ist der sog. Skill „Hausstil“: Das Werkzeug überarbeitet Texte nach den offiziellen Anweisungen für die Kommunikation aus dem Intranet. Tippen Sie im Chat einfach $Hausstil ein und fügen Sie den Text dazu.
+
+Ihre Zugangsdaten:
+Adresse: https://beta.example.org
+Benutzername: anna.schmidt@example.org
+Passwort: Beispiel-Passwort-123
+
+Das Portal ist noch ein Prototyp, da hakt sicher noch einiges. Genau deshalb brauchen wir dich! Schreib mir einfach kurz, was gut klappt, was nervt und was dir fehlt!
+
+Viele Grüße
+Christoph

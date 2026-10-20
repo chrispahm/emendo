@@ -27,7 +27,7 @@ test("the first answer for a paragraph is shown as it is", () => {
   assert.equal(dropped, 0);
 });
 
-test("an unchanged sentence gets no new clarity or style suggestions", () => {
+test("an unchanged sentence gets no new clarity suggestions", () => {
   const verdicts = createVerdicts({ keyOf });
   verdicts.stabilize(paragraph, []);
   const fix = spanOf(typo, "Berricht", "Bericht", "correctness");
@@ -51,6 +51,15 @@ test("new correctness findings in an unchanged sentence still show", () => {
   assert.deepEqual(verdicts.stabilize(typo, [grammar]).issues, [grammar]);
 });
 
+test("new style findings in an unchanged sentence still show: tone depends on the other sentences", () => {
+  const verdicts = createVerdicts({ keyOf });
+  const before = "wir möchten dich gern einbeziehen. Die Oberfläche kennst du schon.";
+  verdicts.stabilize(before, []);
+  const after = "wir möchten Sie gern einbeziehen. Die Oberfläche kennst du schon.";
+  const address = spanOf(after, "kennst du", "kennen Sie", "style");
+  assert.deepEqual(verdicts.stabilize(after, [address]).issues, [address]);
+});
+
 test("an unchanged sentence keeps its earlier suggestion, even if the model drops or rewords it", () => {
   const verdicts = createVerdicts({ keyOf });
   verdicts.stabilize(paragraph, [spanOf(paragraph, "im Rahmen der Durchführung der Maßnahme", "bei der Maßnahme", "clarity")]);
@@ -71,13 +80,13 @@ test("unchanged sentences are recognized in another paragraph layout", () => {
 test("a suggestion spanning a changed sentence is judged anew", () => {
   const verdicts = createVerdicts({ keyOf });
   verdicts.stabilize(paragraph, []);
-  const merge = { start: 0, end: typo.length, replacement: "Unser Bericht hat sich verzögert.", category: "style" };
+  const merge = { start: 0, end: typo.length, replacement: "Unser Bericht hat sich verzögert.", category: "clarity" };
   assert.deepEqual(verdicts.stabilize(typo, [merge]).issues, [merge]);
 });
 
 test("a suggestion spanning two sentences comes back only while both are unchanged", () => {
   const verdicts = createVerdicts({ keyOf });
-  const merge = { start: 0, end: paragraph.length, replacement: "Unser Bericht hat sich verzögert.", category: "style" };
+  const merge = { start: 0, end: paragraph.length, replacement: "Unser Bericht hat sich verzögert.", category: "clarity" };
   verdicts.stabilize(paragraph, [merge]);
   const longer = `${paragraph} Ein dritter Satz.`;
   assert.deepEqual(verdicts.stabilize(longer, []).issues, [merge]);
