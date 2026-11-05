@@ -14,7 +14,8 @@
     "tauri": "tauri",
     "dev:app": "scripts/dev-app.sh",
     "dev:app:stop": "scripts/dev-app.sh --stop",
-    "tauri:debug-app": "tauri build --debug --bundles app"
+    "tauri:debug-app": "tauri build --debug --bundles app",
+    "release": "scripts/release.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "2.3.0"

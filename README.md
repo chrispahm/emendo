@@ -33,6 +33,20 @@ macOS ties the Accessibility grant to the app's code signature. Ad-hoc signed bu
 
 Keep the bundle identifier (`org.emendo.app.dev`) and the signing identity unchanged, or macOS will ask again.
 
+### Release build (DMG)
+
+```bash
+npm run release
+```
+
+`scripts/release.sh` builds the release app outside iCloud (`~/Library/Developer/Emendo/release`), signs it with the first "Developer ID Application" identity, has Tauri notarize the app and then notarizes and staples the DMG. It needs the app-specific password of the Apple ID in the keychain, once:
+
+```bash
+security add-generic-password -a "<apple-id>" -s emendo-notarize -w
+```
+
+The release app has the bundle identifier `org.emendo.app`, so it needs its own Accessibility grant, separate from the dev app.
+
 ### Iterating on the overlay in a browser
 
 With Vite running, open the overlay with mock data and no Tauri/Accessibility involved:
