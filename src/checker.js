@@ -619,8 +619,9 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     },
 
     /** The overlay applied a fix: record the new segment text and its remaining issues. */
-    applied({ segmentStart, oldText, newText, remaining }) {
+    applied({ segmentStart, oldText, newText, remaining, accepted }) {
       remember(newText, stabilized(newText, remaining.filter((issue) => issue.source !== LT_SOURCE)));
+      verdicts.accept(newText, accepted);
       rememberLt(newText, remaining.filter((issue) => issue.source === LT_SOURCE));
       if (!doc) return;
       const delta = newText.length - oldText.length;
@@ -630,6 +631,11 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
       });
       doc.length += delta;
       onChange();
+    },
+
+    /** The user took `text` over from a rewrite: the model does not judge it again. */
+    accepted(text) {
+      verdicts.accept(text);
     },
 
     /** Suggestions a running check has streamed so far (`check-partial`). */

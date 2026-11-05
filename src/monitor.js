@@ -185,6 +185,7 @@ export async function initMain() {
     }),
     listen("check-partial", ({ payload }) => checker.partial(payload)),
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
+    listen("rewrite-accepted", ({ payload }) => checker.accepted(payload.text)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
     // Excluded apps changed from the menu bar, or a word was added to the
     // dictionary from a suggestion card.

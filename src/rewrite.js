@@ -84,7 +84,9 @@ export function fixPlan(chosen, all) {
       .filter((other) => other.segmentStart === segmentStart && other.segmentText === segmentText && !fixes.includes(other))
       .filter((other) => fixes.every((fix) => other.end <= fix.start || other.start >= fix.end))
       .map(({ segmentStart: _start, segmentText: _text, key: _key, ...other }) => ({ ...other, start: shift(other.start), end: shift(other.end) }));
-    segments.push({ segmentStart, oldText: segmentText, newText: text, remaining });
+    // Where the replacements ended up in the new text.
+    const accepted = fixes.map((fix) => ({ start: shift(fix.start), end: shift(fix.start) + fix.replacement.length }));
+    segments.push({ segmentStart, oldText: segmentText, newText: text, remaining, accepted });
   }
   return { steps, segments };
 }

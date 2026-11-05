@@ -8,6 +8,10 @@
 // style findings: whether a sentence's tone fits depends on the others (after
 // "Hallo Frau Büttner, wir möchten Sie…" an unchanged "kennst du schon" is
 // wrong, though it was fine while the mail said "dich").
+//
+// A sentence the user took over from a suggestion (or a rewrite) is marked
+// as accepted: the model proposed it, so it must not judge it again and
+// suggest the next change, or the old wording back.
 
 /** A sentence end followed by the start of the next sentence. */
 export const SENTENCE_BREAK = /[.!?…][)"'»«“”’]*\s+(?=[\p{Lu}\d„"(»«])/gu;
@@ -43,6 +47,9 @@ export function anchor(text, issue) {
   return { sentence: text.slice(start, end), start: issue.start - start, end: issue.end - start };
 }
 
+/** Verdict entry that marks a sentence the user accepted; it is no suggestion. */
+const ACCEPTED = { accepted: true };
+const isAccepted = (entry) => Boolean(entry?.some((issue) => issue.accepted));
 const frozen = (issue) => !OPEN_CATEGORIES.has(issue.category);
 const sameSuggestion = (a, b) => a.start < b.end && b.start < a.end && a.category === b.category;
 
@@ -74,9 +81,13 @@ export function createVerdicts({ keyOf }) {
         const spanned = touched(issue);
         return spanned.length > 0 && spanned.every((s) => s.earlier);
       };
-      const kept = issues.filter((issue) => !frozen(issue) || !judged(issue));
+      const accepted = (issue) => {
+        const spanned = touched(issue);
+        return spanned.length > 0 && spanned.every((s) => isAccepted(s.earlier));
+      };
+      const kept = issues.filter((issue) => !accepted(issue) && (!frozen(issue) || !judged(issue)));
       const restored = sentences.flatMap((s) =>
-        (s.earlier || []).flatMap(({ check, ...issue }) => {
+        (s.earlier || []).filter((issue) => !issue.accepted).flatMap(({ check, ...issue }) => {
           const shifted = { ...issue, start: s.start + issue.start, end: s.start + issue.end };
           const intact = shifted.end <= text.length && keyOf(text.slice(shifted.start, shifted.end)) === check && judged(shifted);
           return intact && !kept.some((other) => sameSuggestion(other, shifted)) ? [shifted] : [];
@@ -90,9 +101,21 @@ export function createVerdicts({ keyOf }) {
           const { start } = sentences[index];
           own[index].push({ ...issue, start: issue.start - start, end: issue.end - start, check: keyOf(text.slice(issue.start, issue.end)) });
         }
-        sentences.forEach((s, i) => remember(s.key, own[i]));
+        sentences.forEach((s, i) => remember(s.key, isAccepted(s.earlier) ? [ACCEPTED, ...own[i]] : own[i]));
       }
       return { issues: result, dropped: issues.length - kept.length, restored: restored.length };
+    },
+
+    /**
+     * The user took `text` over from a suggestion: its sentences (only those
+     * touching `ranges`, if given) are not judged by the model again.
+     */
+    accept(text, ranges) {
+      for (const s of splitSentences(text)) {
+        if (ranges && !ranges.some((r) => r.start <= s.end && s.start <= r.end)) continue;
+        const key = keyOf(text.slice(s.start, s.end));
+        remember(key, [ACCEPTED, ...(verdicts.get(key) || []).filter((issue) => !issue.accepted)]);
+      }
     },
 
     /** [key, issues] pairs, for persisting. */

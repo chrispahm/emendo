@@ -115,3 +115,41 @@ test("a suggestion is anchored to its sentence", () => {
   assert.equal(sentence, second);
   assert.equal(second.slice(start, end), "Verzögerung");
 });
+
+test("an accepted sentence is not judged again, whatever the category", () => {
+  const verdicts = createVerdicts({ keyOf });
+  const accepted = "Die Prüfung ist nicht erfolgt, obwohl alles bereit war.";
+  verdicts.accept(accepted);
+  const text = `${first} ${accepted}`;
+  const clarity = spanOf(text, "nicht erfolgt", "unterblieben", "clarity");
+  const style = spanOf(text, "obwohl", "dennoch", "style");
+  const correctness = spanOf(text, "alles", "allem", "correctness");
+  const other = spanOf(text, "von uns", "durch uns", "clarity");
+  const { issues } = verdicts.stabilize(text, [clarity, style, correctness, other]);
+  assert.deepEqual(issues, [other]);
+});
+
+test("accepting only touches the sentences around the given ranges", () => {
+  const verdicts = createVerdicts({ keyOf });
+  verdicts.accept(paragraph, [{ start: 0, end: 5 }]);
+  const clarity = spanOf(paragraph, "im Rahmen der Durchführung der Maßnahme", "bei der Maßnahme", "clarity");
+  const { issues } = verdicts.stabilize(paragraph, [clarity]);
+  assert.deepEqual(issues, [clarity]);
+});
+
+test("an accepted sentence stays accepted after its paragraph was checked again", () => {
+  const verdicts = createVerdicts({ keyOf });
+  verdicts.accept(first);
+  verdicts.stabilize(paragraph, []);
+  const clarity = spanOf(paragraph, "von uns", "durch uns", "clarity");
+  assert.deepEqual(verdicts.stabilize(paragraph, [clarity]).issues, []);
+});
+
+test("accepted marks survive persisting", () => {
+  const verdicts = createVerdicts({ keyOf });
+  verdicts.accept(first);
+  const loaded = createVerdicts({ keyOf });
+  loaded.load(JSON.parse(JSON.stringify(verdicts.entries())));
+  const clarity = spanOf(first, "von uns", "durch uns", "clarity");
+  assert.deepEqual(loaded.stabilize(first, [clarity]).issues, []);
+});

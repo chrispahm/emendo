@@ -135,7 +135,7 @@ function refreshRewriteCard() {
 
 /**
  * What the card shows: `kind` is "loading", "clean" (Improve found
- * nothing), "improve", "model" (a mode's or a revision's answer), "error"
+ * nothing), "unchecked" (it could not check), "improve", "model" (a mode's or a revision's answer), "error"
  * or "unchanged"; `text` is the text Accept would write.
  */
 function rewriteView(rw) {
@@ -154,9 +154,11 @@ function rewriteView(rw) {
   const { edits, text } = improveSelection(rw.selection, state.overlay?.issues || []);
   if (!edits.length) {
     if (coverage === "checking") return { kind: "loading", note: t("rewrite.checking") };
-    return { kind: "clean", note: coverage === "failed" ? t("rewrite.unchecked") : t("rewrite.clean.hint") };
+    if (coverage === "failed") return { kind: "unchecked", note: t("rewrite.unchecked") };
+    return { kind: "clean", note: t("rewrite.clean.hint") };
   }
-  return { kind: "improve", title: t("rewrite.improve.title", { count: edits.length }), edits, text, note: coverage === "checking" ? t("rewrite.checking") : "" };
+  const note = coverage === "checking" ? t("rewrite.checking") : coverage === "failed" ? t("rewrite.unchecked") : "";
+  return { kind: "improve", title: t("rewrite.improve.title", { count: edits.length }), edits, text, note };
 }
 
 const diffHtml = (runs) => runs.map((run) => (run.type === "same" ? escapeHtml(run.text) : `<${run.type}>${escapeHtml(run.text)}</${run.type}>`)).join("");
@@ -190,6 +192,8 @@ function rewriteBodyHtml(rw, view) {
       return `${view.title ? `<div class="rw-title">${escapeHtml(view.title)}</div>` : ""}${skeleton}${view.note ? `<p class="rw-note">${escapeHtml(view.note)}</p>` : ""}`;
     case "clean":
       return `<div class="rw-clean">${ICONS.check}<div><div class="rw-title">${escapeHtml(t("rewrite.clean.title"))}</div><p class="rw-note">${escapeHtml(view.note)}</p></div></div>`;
+    case "unchecked":
+      return `<div class="rw-title">${escapeHtml(t("rewrite.unchecked.title"))}</div><p class="rw-note">${escapeHtml(view.note)}</p>`;
     case "error":
       return `<p class="rw-error-text">${escapeHtml(t("rewrite.failed", { error: view.error }))}</p>${view.final ? "" : `<button class="rw-link" data-action="retry" type="button">${escapeHtml(t("rewrite.retry"))}</button>`}`;
     case "unchanged":
@@ -253,8 +257,8 @@ export function renderRewriteCard(card) {
       <div class="rw-result" data-kind="${view.kind}">${rewriteBodyHtml(rw, view)}</div>
       ${rw.error ? `<p class="rw-error-text">${escapeHtml(rw.error)}</p>` : ""}
       <div class="rw-actions">
-        ${view.kind === "clean" || view.kind === "error" ? "" : `<button class="rw-button primary" data-action="accept" type="button" ${ready && !rw.applying && !rw.stale ? "" : "disabled"}>${escapeHtml(t(insert ? "rewrite.insert" : "rewrite.accept"))}</button>`}
-        ${rw.revising || view.kind === "clean" ? "" : `<button class="rw-button" data-action="revise" type="button" ${ready ? "" : "disabled"}>${ICONS.sparkle}${escapeHtml(t("rewrite.revise"))}</button>`}
+        ${view.kind === "clean" || view.kind === "unchecked" || view.kind === "error" ? "" : `<button class="rw-button primary" data-action="accept" type="button" ${ready && !rw.applying && !rw.stale ? "" : "disabled"}>${escapeHtml(t(insert ? "rewrite.insert" : "rewrite.accept"))}</button>`}
+        ${rw.revising || view.kind === "clean" || view.kind === "unchecked" ? "" : `<button class="rw-button" data-action="revise" type="button" ${ready ? "" : "disabled"}>${ICONS.sparkle}${escapeHtml(t("rewrite.revise"))}</button>`}
         ${insert ? `<label class="rw-language"><select data-action="language" aria-label="${escapeHtml(t("rewrite.language"))}">${languageOptions(rw.language)}</select></label>` : ""}
         <span class="rw-spacer"></span>
         ${ready ? `<button class="rw-icon" data-action="copy" type="button" title="${escapeHtml(t(rw.copied ? "rewrite.copied" : "rewrite.copy"))}">${rw.copied ? ICONS.check : ICONS.copy}</button>` : ""}
@@ -413,6 +417,7 @@ async function acceptRewrite() {
     } else {
       const { start, text } = rw.selection;
       await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text });
+      void emitTo("main", "rewrite-accepted", { text: view.text });
     }
   } catch (error) {
     console.warn("[emendo] applying the rewrite failed", error);

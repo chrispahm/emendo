@@ -1761,6 +1761,17 @@ impl Edit<'_> {
         read_range(element, model, self.segment_start, expected.encode_utf16().count()).as_deref()
             == Some(expected)
     }
+
+    /// `segment_reads`, giving the app time to take the edit: Chromium
+    /// editors apply it asynchronously, the longer the field the later.
+    fn segment_reads_soon(&self, element: &AxElement, model: TextModel, expected: &str) -> bool {
+        (0..20).any(|attempt| {
+            if attempt > 0 {
+                thread::sleep(Duration::from_millis(25));
+            }
+            self.segment_reads(element, model, expected)
+        })
+    }
 }
 
 fn replace_via_value(element: &AxElement, edit: &Edit) -> Result<(), String> {
@@ -1775,7 +1786,7 @@ fn replace_via_value(element: &AxElement, edit: &Edit) -> Result<(), String> {
             replacement_value.as_concrete_TypeRef() as CFTypeRef,
         );
     }
-    if edit.segment_reads(element, TextModel::Value, &edit.new_segment) {
+    if edit.segment_reads_soon(element, TextModel::Value, &edit.new_segment) {
         // Put the caret back where the user was typing (shifted by the
         // length change) instead of after the replaced span.
         if let Some(caret) = caret {
@@ -1802,7 +1813,7 @@ fn replace_via_value(element: &AxElement, edit: &Edit) -> Result<(), String> {
     let value = CFString::new(&String::from_utf16_lossy(&units));
     match element.set("AXValue", value.as_concrete_TypeRef() as CFTypeRef) {
         // Some apps answer success without changing anything.
-        K_AX_ERROR_SUCCESS if edit.segment_reads(element, TextModel::Value, &edit.new_segment) => Ok(()),
+        K_AX_ERROR_SUCCESS if edit.segment_reads_soon(element, TextModel::Value, &edit.new_segment) => Ok(()),
         K_AX_ERROR_SUCCESS => Err(t("fix.rejected")),
         error => Err(format!("macOS rejected the text replacement (AX error {error})")),
     }

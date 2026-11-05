@@ -149,6 +149,7 @@
   "rewrite.clean.title": "This text is well-written",
   "rewrite.clean.hint": "To see a different version, choose a rewrite option.",
   "rewrite.checking": "Checking the selection …",
+  "rewrite.unchecked.title": "Not checked",
   "rewrite.unchecked": "Part of the selection could not be checked.",
   "rewrite.unchanged": "No change suggested.",
   "rewrite.failed": "Could not rewrite: {error}",

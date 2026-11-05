@@ -46,6 +46,8 @@ test("fix plan goes back to front with the segment as it reads by then", () => {
   assert.deepEqual(first.remaining.map((r) => [r.start, r.end]), [[55, 64]]);
   assert.equal(first.newText.slice(55, 64), "Ergebniss");
   assert.equal("segmentText" in first.remaining[0], false);
+  // The accepted ranges point at the replacements in the new text.
+  assert.deepEqual(first.accepted.map((r) => first.newText.slice(r.start, r.end)).sort(), ["Zeit", "gemacht, weil"]);
 });
 
 test("word diff marks changed words and keeps the rest", () => {
