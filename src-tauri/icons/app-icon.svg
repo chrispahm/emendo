@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Emendo app icon: the menu-bar motif (an "e" over a correction squiggle)
+       on the accent green. macOS grid: 824 pt body, centred, with shadow.
+       Regenerate the icon set with: npx tauri icon src-tauri/icons/app-icon.png -->
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#43c493"/>
+      <stop offset="1" stop-color="#1a6c50"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.22"/>
+      <stop offset="0.5" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="14"/>
+      <feOffset dy="12" result="blur"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.35"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+
+  <g filter="url(#shadow)">
+    <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#body)"/>
+  </g>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#sheen)"/>
+
+  <!-- "e": an open ring with a crossbar -->
+  <g fill="none" stroke="#ffffff" stroke-width="92" stroke-linecap="round">
+    <path d="M 712 455 A 200 200 0 1 0 665.2 583.6"/>
+    <path d="M 312 455 H 712"/>
+  </g>
+
+  <!-- correction squiggle -->
+  <path d="M 300 780 q 26.5 -40 53 0 t 53 0 t 53 0 t 53 0 t 53 0 t 53 0 t 53 0 t 53 0"
+        fill="none" stroke="#ffd166" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
