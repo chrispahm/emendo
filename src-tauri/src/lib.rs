@@ -1056,11 +1056,37 @@ fn config_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("settings.json"))
 }
 
+/// Settings built into the app (src-tauri/preset/settings.json, see build.rs);
+/// empty when the build had none.
+const PRESET: &str = include_str!(concat!(env!("OUT_DIR"), "/preset.json"));
+
+/// The preset as a configuration, without the personal settings (dictionary,
+/// UI and translation language). None when there is no valid preset.
+fn parse_preset(json: &str) -> Option<AppConfig> {
+    if json.trim().is_empty() {
+        return None;
+    }
+    match serde_json::from_str::<AppConfig>(json) {
+        Ok(config) => Some(AppConfig {
+            dictionary: Vec::new(),
+            language: String::new(),
+            translate_language: String::new(),
+            ..config
+        }),
+        Err(error) => {
+            log!("[emendo] preset-invalid error={error}");
+            None
+        }
+    }
+}
+
+/// The saved settings; without them the preset, else the built-in defaults.
 fn load_config(app: &AppHandle) -> AppConfig {
     config_path(app)
         .ok()
         .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|json| serde_json::from_str(&json).ok())
+        .or_else(|| parse_preset(PRESET))
         .unwrap_or_default()
 }
 
@@ -3045,6 +3071,38 @@ mod tests {
         let just_inside_top = word.bottom() + ANCHOR_GAP + 0.5;
         assert!(contains(&frame.window, word.x + 1.0, just_inside_top, WINDOW_PAD));
         assert!(!contains(&frame.window, word.x + 1.0, word.bottom() + ANCHOR_GAP - 0.5, WINDOW_PAD));
+    }
+
+    #[test]
+    fn preset_supplies_shared_settings_but_not_personal_ones() {
+        let preset = parse_preset(
+            r#"{"base_url":"http://llm:8000/v1","model":"m","languagetool_enabled":true,
+                "languagetool_url":"http://lt:8010","dictionary":["Emendo"],
+                "language":"de","translate_language":"en-US"}"#,
+        )
+        .expect("valid preset");
+        assert_eq!(preset.base_url, "http://llm:8000/v1");
+        assert_eq!(preset.model, "m");
+        assert!(preset.languagetool_enabled);
+        assert_eq!(preset.languagetool_url, "http://lt:8010");
+        assert!(preset.dictionary.is_empty());
+        assert_eq!(preset.language, "");
+        assert_eq!(preset.translate_language, "");
+        assert_eq!(preset.categories.len(), default_categories().len(), "missing fields keep their defaults");
+    }
+
+    #[test]
+    fn no_or_broken_preset_means_built_in_defaults() {
+        assert!(parse_preset("").is_none());
+        assert!(parse_preset("  \n").is_none());
+        assert!(parse_preset("{not json").is_none());
+    }
+
+    #[test]
+    fn embedded_preset_is_valid_when_present() {
+        if !PRESET.trim().is_empty() {
+            assert!(parse_preset(PRESET).is_some(), "src-tauri/preset/settings.json does not parse");
+        }
     }
 
     #[test]

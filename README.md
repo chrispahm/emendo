@@ -47,6 +47,8 @@ security add-generic-password -a "<apple-id>" -s emendo-notarize -w
 
 The release app has the bundle identifier `org.emendo.app`, so it needs its own Accessibility grant, separate from the dev app.
 
+On GitHub, `.github/workflows/release.yml` runs the same script when `main` carries a version (`src-tauri/tauri.conf.json`) that has no `v<version>` tag yet, and publishes the DMG as a release. Bump the version to release; other pushes only run the version check. The workflow needs the secrets `APPLE_CERTIFICATE` (base64 of the Developer ID `.p12`), `APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID` and `APPLE_PASSWORD` (app-specific password).
+
 ### Iterating on the overlay in a browser
 
 With Vite running, open the overlay with mock data and no Tauri/Accessibility involved:

@@ -5,3 +5,4 @@ src-tauri/target.nosync/
 src-tauri/gen/
 .DS_Store
 .claude/
+src-tauri/preset/*.json

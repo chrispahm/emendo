@@ -16,6 +16,7 @@
 # Environment (all optional):
 #   APPLE_SIGNING_IDENTITY  codesign identity (default: first "Developer ID Application" identity)
 #   APPLE_ID                Apple ID for notarization (default: account of the keychain item)
+#   APPLE_PASSWORD          app-specific password (default: from the keychain item; set in CI)
 #   APPLE_TEAM_ID           team ID (default: taken from the identity's name)
 #   EMENDO_RELEASE_DIR      build directory (default: ~/Library/Developer/Emendo/release)
 set -euo pipefail
@@ -37,7 +38,8 @@ fi
 
 TEAM_ID="${APPLE_TEAM_ID:-$(sed -n 's/.*(\([A-Z0-9]*\))$/\1/p' <<<"$IDENTITY")}"
 APPLE_ID_VALUE="${APPLE_ID:-$(security find-generic-password -s "$KEYCHAIN_SERVICE" 2>/dev/null | sed -n 's/.*"acct"<blob>="\(.*\)"/\1/p')}"
-if ! PASSWORD="$(security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null)" || [[ -z "$APPLE_ID_VALUE" || -z "$TEAM_ID" ]]; then
+PASSWORD="${APPLE_PASSWORD:-$(security find-generic-password -s "$KEYCHAIN_SERVICE" -w 2>/dev/null || true)}"
+if [[ -z "$PASSWORD" || -z "$APPLE_ID_VALUE" || -z "$TEAM_ID" ]]; then
   echo "Notarization credentials missing: store the app-specific password with" >&2
   echo "  security add-generic-password -a \"<apple-id>\" -s $KEYCHAIN_SERVICE -w" >&2
   exit 1
@@ -47,6 +49,14 @@ export APPLE_SIGNING_IDENTITY="$IDENTITY" APPLE_ID="$APPLE_ID_VALUE" APPLE_PASSW
 VERSION="$(node -p "require('$ROOT/src-tauri/tauri.conf.json').version")"
 if [[ -n "$(git -C "$ROOT" status --porcelain)" ]]; then
   echo "⚠ The working tree has uncommitted changes; they go into this build." >&2
+fi
+
+PRESET="$ROOT/src-tauri/preset/settings.json"
+if [[ -f "$PRESET" ]]; then
+  node -e 'const c = JSON.parse(require("fs").readFileSync(process.argv[1])); if (!c.base_url) throw new Error("base_url missing")' "$PRESET"
+  echo "▸ Including preset settings (model server $(node -p 'require(process.argv[1]).base_url' "$PRESET"))"
+else
+  echo "▸ No preset settings; fresh installs start with the built-in defaults"
 fi
 
 echo "▸ Building Emendo $VERSION, signed by $IDENTITY"
@@ -62,3 +72,6 @@ echo "▸ Checking with Gatekeeper"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
 
 echo "▸ Done: $DMG"
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  echo "dmg=$DMG" >>"$GITHUB_OUTPUT"
+fi
