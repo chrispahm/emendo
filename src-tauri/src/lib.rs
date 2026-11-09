@@ -22,16 +22,39 @@ mod platform;
 use i18n::{t, tf};
 use platform::Rect;
 
+/// Broken-down local time for seconds since the epoch.
+fn local_tm(seconds: u64) -> Option<libc::tm> {
+    let time = seconds as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    #[cfg(windows)]
+    let ok = unsafe { libc::localtime_s(&mut tm, &time) } == 0;
+    #[cfg(not(windows))]
+    let ok = !unsafe { libc::localtime_r(&time, &mut tm) }.is_null();
+    ok.then_some(tm)
+}
+
+/// The window's native handle (`NSWindow` on macOS, `HWND` on Windows), the
+/// one the `platform` functions take.
+fn native_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<*mut std::ffi::c_void> {
+    #[cfg(target_os = "macos")]
+    return window.ns_window();
+    #[cfg(windows)]
+    return window.hwnd().map(|hwnd| hwnd.0 as *mut std::ffi::c_void);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = window;
+        Err(tauri::Error::WindowNotFound)
+    }
+}
+
 /// Local time as `2026-10-13 09:29:01.123`.
 fn timestamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    let seconds = now.as_secs() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
+    let Some(tm) = local_tm(now.as_secs()) else {
         return format!("{}.{:03}", now.as_secs(), now.subsec_millis());
-    }
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
         tm.tm_year + 1900,
@@ -944,7 +967,7 @@ fn set_overlay_keyable(app: &AppHandle, keyable: bool) {
     let Some(window) = app.get_webview_window("overlay") else {
         return;
     };
-    let Ok(ns_window) = window.ns_window() else {
+    let Ok(ns_window) = native_window(&window) else {
         return;
     };
     // Raw pointers are not Send; the window outlives the app's main loop.
@@ -1256,8 +1279,10 @@ fn get_process_path() -> String {
 
 /// Whether the cards and the settings sidebar sit on a native material
 /// (`set_effects`) with the window's own shadow. `false` falls back to opaque
-/// cards with a CSS shadow inside a transparent margin (`WINDOW_PAD`).
-const NATIVE_MATERIAL: bool = true;
+/// cards with a CSS shadow inside a transparent margin (`WINDOW_PAD`). The
+/// materials used here (popover, sidebar) are macOS ones; Windows starts with
+/// the opaque cards.
+const NATIVE_MATERIAL: bool = cfg!(target_os = "macos");
 
 /// What the webviews need to look like the system: its accent colour and
 /// whether the windows have a native material behind them.
@@ -2433,7 +2458,7 @@ fn set_overlay_expanded(
     layout.anchor = if expanded { anchor } else { None };
     let direction = apply_overlay_layout(&app, &mut layout)?;
     if let (true, Some(window)) = (layout.expanded, app.get_webview_window("overlay")) {
-        if let Ok(ns_window) = window.ns_window() {
+        if let Ok(ns_window) = native_window(&window) {
             log!("[emendo] overlay-panel {}", platform::overlay_panel_state(ns_window));
             if NATIVE_MATERIAL {
                 // Queued after the resize: the shadow follows the new size.
@@ -2489,11 +2514,9 @@ const SNOOZE_SECONDS: u64 = 60 * 60;
 
 /// Local "HH:MM" for seconds since the epoch.
 fn local_time(seconds: u64) -> String {
-    let time = seconds as libc::time_t;
-    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&time, &mut parts) }.is_null() {
+    let Some(parts) = local_tm(seconds) else {
         return String::new();
-    }
+    };
     format!("{:02}:{:02}", parts.tm_hour, parts.tm_min)
 }
 
@@ -2634,8 +2657,18 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             &quit,
         ],
     )?;
+    // The template image is black and only macOS tints it; elsewhere it would
+    // vanish on a dark taskbar, so the app icon stands in until there are
+    // light and dark variants.
+    #[cfg(target_os = "macos")]
+    let icon = tray_icon_image();
+    #[cfg(not(target_os = "macos"))]
+    let icon = app
+        .default_window_icon()
+        .map(|icon| tauri::image::Image::new_owned(icon.rgba().to_vec(), icon.width(), icon.height()))
+        .unwrap_or_else(tray_icon_image);
     TrayIconBuilder::with_id("emendo")
-        .icon(tray_icon_image())
+        .icon(icon)
         .icon_as_template(true)
         .tooltip("Emendo")
         .menu(&menu)
@@ -2955,7 +2988,7 @@ pub fn run() {
                 .lock()
                 .expect("config mutex poisoned") = config;
             if let Some(overlay) = app.get_webview_window("overlay") {
-                match overlay.ns_window() {
+                match native_window(&overlay) {
                     Ok(ns_window) => {
                         platform::make_overlay_panel(ns_window);
                         platform::raise_panel_level(ns_window);
@@ -2979,7 +3012,7 @@ pub fn run() {
                 }
             }
             if let Some(underlines) = app.get_webview_window("underlines") {
-                if let Ok(ns_window) = underlines.ns_window() {
+                if let Ok(ns_window) = native_window(&underlines) {
                     platform::make_overlay_panel(ns_window);
                 }
                 // Clicks must reach the app underneath.
@@ -3036,6 +3069,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn card_window_is_exactly_the_card_on_native_material() {
         assert!(NATIVE_MATERIAL, "the cards sit on the native material");
         let word = Rect { x: 100.0, y: 100.0, width: 40.0, height: 16.0 };
@@ -3045,6 +3079,27 @@ mod tests {
         let just_inside_top = word.bottom() + ANCHOR_GAP + 0.5;
         assert!(contains(&frame.window, word.x + 1.0, just_inside_top, WINDOW_PAD));
         assert!(!contains(&frame.window, word.x + 1.0, word.bottom() + ANCHOR_GAP - 0.5, WINDOW_PAD));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn card_window_has_a_shadow_margin_without_native_material() {
+        assert!(!NATIVE_MATERIAL);
+        let word = Rect { x: 100.0, y: 100.0, width: 40.0, height: 16.0 };
+        let frame = anchored_frame(&word, CARD_WIDTH, 150.0, &SCREEN);
+        let card_top = word.bottom() + ANCHOR_GAP;
+        assert_eq!(
+            frame.window,
+            Rect {
+                x: word.x - WINDOW_PAD,
+                y: card_top - WINDOW_PAD,
+                width: CARD_WIDTH + 2.0 * WINDOW_PAD,
+                height: 150.0 + 2.0 * WINDOW_PAD,
+            }
+        );
+        // The hover tracker's card area (window minus the margin) is the card.
+        assert!(contains(&frame.window, word.x + 1.0, card_top + 0.5, WINDOW_PAD));
+        assert!(!contains(&frame.window, word.x + 1.0, card_top - 0.5, WINDOW_PAD));
     }
 
     #[test]

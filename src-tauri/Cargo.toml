@@ -8,10 +8,16 @@ edition = "2021"
 
 [lib]
 name = "emendo_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# Desktop only: the `staticlib`/`cdylib` types of the Tauri template are for
+# iOS/Android, and a `cdylib` cannot link with the GNU toolchain on Windows
+# (more than 65,535 exports: "export ordinal too large").
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "=2.0.6", features = [] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0"
 
 [dependencies]
 tauri = { version = "=2.3.1", features = ["macos-private-api", "tray-icon"] }

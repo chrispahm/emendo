@@ -9,7 +9,8 @@
 ## State on 2026-11-09
 
 - **Done:** research on a Windows 11 ARM64 machine without Rust/Node: UIA measured in Notepad, Edge, Electron (Claude app), Win32 `EDIT`/RichEdit, WinForms, and Word 16.0.17928 (unlicensed; a generated `.docx` and a real 69-page document in Protected View). Results and design: the spec above. Probe tools: `scripts/uia-probe/`.
-- **Not done:** no Windows code. `platform/windows.rs` does not exist; Windows falls back to the `unsupported` module in `platform/mod.rs`. **The project has never been compiled on Windows.**
+- **Done (step 0, second machine, Windows 11 x64, non-elevated):** the project builds and runs on Windows with the GNU toolchain (see section 2): `npm test` (52) and `cargo test` (44, 1 ignored) pass; `npm run tauri dev` opens the settings window and creates the tray icon.
+- **Not done:** no Windows adapter. `platform/windows.rs` does not exist; Windows falls back to the `unsupported` module in `platform/mod.rs`. Not yet built with MSVC.
 - **Key decisions so far** (details in the spec):
   - UTF-16 offsets stay the contract; UIA ranges are translated by measuring text length and correcting (`Character` units differ per provider: UTF-16 in RichEdit, code points in Chromium, Word and the Win32 `EDIT` proxy).
   - Word gets its own model (`UiaParagraphs`): its `GetText` caps at 65,000 units and can cut multi-paragraph ranges at fields, so Word is read one paragraph at a time with a paragraph table of start offsets.
@@ -20,6 +21,8 @@
 ## 1. Set up the new machine
 
 1. Git, Node 22 (`.nvmrc`), and the Tauri prerequisites for Windows: Rust via rustup (MSVC toolchain), Visual Studio 2022 Build Tools with *Desktop development with C++* (MSVC + Windows SDK). WebView2 ships with Windows 11.
+
+   **Without administrator rights** (how the second machine is set up): scoop with `rustup-gnu` (Rust's `x86_64-pc-windows-gnu` toolchain) and `mingw` (GCC, `ld`, `windres`), Node via fnm (`fnm install 22`). scoop sets `RUSTUP_HOME`/`CARGO_HOME` for the user; a terminal opened before the install does not see them yet. The GNU build differs from MSVC in two ways the code now handles (section 2) and links slowly (a few minutes for the first test binary); `WebView2Loader.dll` is copied next to the binary by tauri-build and has to ship with it.
 2. Clone, check out `feature/windows-adapter`, then:
 
    ```bash
@@ -33,13 +36,16 @@
 
 ## 2. Make the existing code build on Windows (step 0)
 
-Expected blockers, not yet confirmed by a compiler:
+**Done.** What it took:
 
-- `src-tauri/src/lib.rs` calls `window.ns_window()` in `set_overlay_keyable` (~line 947), after the overlay resize (~2436) and in `setup` for the overlay (~2958) and underline windows (~2982). Tauri 2 only has `ns_window()` on macOS (Windows has `hwnd()`). Put a small helper behind `cfg` that yields the native handle as `*mut c_void` on both, and keep the `platform::…(handle)` signatures.
-- `set_effects` with `Effect::Popover` / `Effect::Sidebar`: macOS materials; on Windows pick `Acrylic` (card) and `Mica` (settings), or none at first.
-- README still says Windows builds through the unsupported adapter; correct it once it really does.
+- `native_window()` in `lib.rs` yields the native handle (`ns_window()` on macOS, `hwnd()` on Windows) as `*mut c_void`; the `platform::…(handle)` signatures stay.
+- `local_tm()` wraps `localtime_r` / `localtime_s` (Windows has no `localtime_r`).
+- `NATIVE_MATERIAL` is `cfg!(target_os = "macos")`: Windows uses the opaque cards with the CSS shadow margin the frontend already had (`data-material="opaque"`). Later: `Acrylic` (card) and `Mica` (settings). The card-frame test exists for both layouts.
+- Tray: the macOS template image is black; Windows shows the app icon until there are light/dark variants with the status dot (step 4).
+- `crate-type = ["rlib"]`: the template's `staticlib`/`cdylib` are for mobile, and the `cdylib` does not link with GNU `ld` ("export ordinal too large").
+- `build.rs` embeds the Common Controls v6 manifest (`src-tauri/windows/`) into every binary via `embed-resource`: tauri-build only links it into the app, and test binaries then die with `STATUS_ENTRYPOINT_NOT_FOUND` (`TaskDialogIndirect`).
 
-Done when `npm run tauri dev` starts on Windows (settings window, tray icon; no field monitoring yet) and the tests pass.
+Seen while running: the settings window still shows macOS wording ("macOS requires permission…", "Open Accessibility Settings"); the General page needs Windows texts once the adapter reports its state.
 
 ## 3. Measure Office on the new machine (before writing the Word code)
 
