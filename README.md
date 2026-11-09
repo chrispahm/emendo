@@ -166,7 +166,7 @@ The Terminal output intentionally logs only roles, character counts, coordinates
 
 Follow the native log with `tail -f ~/Library/Logs/Emendo/dev.log`.
 
-The default backend is `http://localhost:8000/v1/` (the default port of vLLM and SGLang). With the model ID left empty, Emendo uses the first model the server lists under `/v1/models`.
+The default backend is `http://localhost:8000/v1/` (the default port of vLLM and SGLang). With the model ID left empty, Emendo uses the first model the server lists under `/v1/models`. Emendo connects to the language model and LanguageTool directly and ignores proxy settings (`HTTP_PROXY`/`HTTPS_PROXY`, the system proxy): the servers are expected in the organisation's own network, which a proxy configured for the internet often cannot reach.
 
 Both are editable in the app. The app sends a debounced OpenAI-compatible `POST /chat/completions` request and expects a JSON issue list where each issue quotes the `original` text span (with a little context) and its `replacement`. LLMs cannot count characters reliably — the model's own offsets were 3–6 characters off — so `resolve_issues()` in `lib.rs` locates each `original` in the text itself and drops issues it cannot find instead of applying them at a wrong position. Requests send `chat_template_kwargs: {"enable_thinking": false}` (vLLM/SGLang): with thinking enabled, Qwen3-style models spent the whole token budget reasoning on longer texts, returned no JSON and were ~5× slower.
 

@@ -80,6 +80,11 @@ Order from the spec, section 5:
 
 Keep the pure parts (offset correction, paragraph table, the line merging) free of COM so they can be unit-tested with `cargo test` like the macOS helpers.
 
+## Notes for testing
+
+- 2026-11-09, with the in-house servers (vLLM model, LanguageTool) in `%APPDATA%\org.emendo.app\settings.json`: in the Edge textarea LanguageTool found "Fehlre", the verification kept it, and `set-underlines` got the right range (37–43). Drawing it is step 4.2.
+- **Proxy (fixed):** reqwest used `HTTP_PROXY`/`HTTPS_PROXY` from the environment (and, on macOS, the system proxy), without the exceptions Windows' PAC file makes for in-house addresses. With the institute proxy set, the servers timed out ("Sprachserver nicht erreichbar"), on this machine and on a colleague's Mac. Since then `http_client()` in `lib.rs` always connects directly (`no_proxy()`); verified with the proxy variables set. Someone who can only reach their server through a proxy would need a setting for it (not built).
+
 ## Notes for the tools
 
 - PowerShell's built-in `System.Windows.Automation` uses its own proxies and showed Win32 fields as `Pane` without patterns; the probe uses the native COM API instead, through an interop DLL it generates into `%TEMP%\emendo-uia-probe` (no SDK, Python or Rust needed).

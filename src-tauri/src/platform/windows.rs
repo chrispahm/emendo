@@ -486,12 +486,19 @@ fn snapshot(element: &IUIAutomationElement) -> Option<(IUIAutomationTextPattern,
         let all = range_text(&document)?;
         let length = all.encode_utf16().count();
         let selected = first_selection(&pattern);
+        // While the focus moves, Chromium can answer with the selection of
+        // the next field (seen: caret 70 in a 52-unit textarea): an offset
+        // beyond the text is not this field's.
+        let within = |offset: &usize| *offset <= length;
         let caret = selected
             .as_ref()
-            .and_then(|range| offset_of(&document, range, TextPatternRangeEndpoint_Start));
+            .and_then(|range| offset_of(&document, range, TextPatternRangeEndpoint_Start))
+            .filter(within);
         let selection_end = selected
             .as_ref()
-            .and_then(|range| offset_of(&document, range, TextPatternRangeEndpoint_End));
+            .and_then(|range| offset_of(&document, range, TextPatternRangeEndpoint_End))
+            .filter(within);
+        let selected = selected.filter(|_| caret.is_some());
         let selection = caret
             .zip(selection_end)
             .filter(|(start, end)| end > start)

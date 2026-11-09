@@ -40,7 +40,7 @@ fn eval_requests() {
     let requests: Vec<EvalRequest> = serde_json::from_str(&std::fs::read_to_string(input).unwrap()).unwrap();
     let state = AppState {
         config: Mutex::new(config.clone()),
-        client: Client::builder().timeout(std::time::Duration::from_secs(180)).build().unwrap(),
+        client: http_client(),
         overlay: Mutex::new(OverlayLayout::default()),
         underlines: Mutex::new(Underlines::default()),
         detected_model: Mutex::new(None),

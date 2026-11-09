@@ -2925,18 +2925,31 @@ fn start_status_watch(app: AppHandle) {
     });
 }
 
+/// The client for the language model and LanguageTool.
+///
+/// Always a direct connection, never through a proxy: the servers are the
+/// organisation's own (an address in the user's network), and reqwest would
+/// otherwise take `HTTP(S)_PROXY` from the environment and, on macOS, the
+/// proxy from the system settings, without the exceptions a PAC file makes
+/// for in-house addresses. Through the proxy those servers time out
+/// ("server not reachable") although the browser reaches them.
+fn http_client() -> Client {
+    Client::builder()
+        .no_proxy()
+        // Without timeouts an unreachable server (dropped packets) would
+        // leave checks hanging forever instead of reporting an error.
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .expect("HTTP client")
+}
+
 pub fn run() {
     log_panics();
     tauri::Builder::default()
         .manage(AppState {
             config: Mutex::new(AppConfig::default()),
-            // Without timeouts an unreachable server (dropped packets) would
-            // leave checks hanging forever instead of reporting an error.
-            client: Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .timeout(std::time::Duration::from_secs(180))
-                .build()
-                .expect("HTTP client"),
+            client: http_client(),
             overlay: Mutex::new(OverlayLayout::default()),
             underlines: Mutex::new(Underlines::default()),
             detected_model: Mutex::new(None),
