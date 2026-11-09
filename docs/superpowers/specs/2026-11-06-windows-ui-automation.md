@@ -1,6 +1,6 @@
 # Windows adapter: UI Automation
 
-**Status:** research done, design proposed, not implemented
+**Status:** research done, design proposed; step 1 of section 5 implemented (`platform/windows.rs`, see the plan in `docs/superpowers/plans/2026-11-09-windows-adapter.md`)
 **Date:** 2026-11-06
 
 ## Goal

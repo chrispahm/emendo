@@ -10,7 +10,8 @@
 
 - **Done:** research on a Windows 11 ARM64 machine without Rust/Node: UIA measured in Notepad, Edge, Electron (Claude app), Win32 `EDIT`/RichEdit, WinForms, and Word 16.0.17928 (unlicensed; a generated `.docx` and a real 69-page document in Protected View). Results and design: the spec above. Probe tools: `scripts/uia-probe/`.
 - **Done (step 0, second machine, Windows 11 x64, non-elevated):** the project builds and runs on Windows with the GNU toolchain (see section 2): `npm test` (52) and `cargo test` (44, 1 ignored) pass; `npm run tauri dev` opens the settings window and creates the tray icon.
-- **Not done:** no Windows adapter. `platform/windows.rs` does not exist; Windows falls back to the `unsupported` module in `platform/mod.rs`. Not yet built with MSVC.
+- **Done (step 4.1):** `platform/windows.rs` monitors the focused field and sends `field-update`/`field-cleared` like macOS; checks run in Notepad and Edge. Details and what was verified: section 4.
+- **Not done:** underlines and cards (4.2), applying suggestions (4.3), hooks/tray dot/accent (4.4), Word (left alone until its paragraph model exists), WinForms fields. Not yet built with MSVC. **The macOS build is unverified since the shared helpers moved** (`platform/text.rs`, `platform/apps.rs`; a cross-check from Windows fails on Objective-C build scripts): run `cargo test` on a Mac.
 - **Key decisions so far** (details in the spec):
   - UTF-16 offsets stay the contract; UIA ranges are translated by measuring text length and correcting (`Character` units differ per provider: UTF-16 in RichEdit, code points in Chromium, Word and the Win32 `EDIT` proxy).
   - Word gets its own model (`UiaParagraphs`): its `GetText` caps at 65,000 units and can cut multi-paragraph ranges at fields, so Word is read one paragraph at a time with a paragraph table of start offsets.
@@ -65,7 +66,13 @@ Use **copies** of real documents. `probe.ps1` only reads unless it gets `-Select
 
 Order from the spec, section 5:
 
-1. `platform/windows.rs` behind `cfg(windows)` (dependency: the `windows` crate, features listed in the spec), monitor thread (MTA, UIA timeouts), `FieldSnapshot` for `Uia` fields → checks run in Notepad and Edge.
+1. **Done.** `platform/windows.rs` behind `cfg(windows)` (`windows` 0.60, the version Tauri already uses), monitor thread (MTA, UIA timeouts), `FieldSnapshot` for `Uia` fields → checks run in Notepad and Edge.
+   - All UIA objects live on the monitor thread; other threads run jobs there through `with_uia()` (used by `read_target_text`, and by everything in steps 2–3).
+   - Text is read whole (`GetText(-1)`) on every poll, offsets of the selection and the visible ranges by measuring the text up to them. Fine for Notepad; for long Chromium documents this costs ≈35 ms per offset (spec, section 2), to be replaced by anchors in step 2.
+   - Shared, unit-tested on both platforms: `platform/text.rs` (paragraph helpers, login labels, `nearest_occurrence`) and `platform/apps.rs` (excluded/snoozed apps; on Windows the id is the lower-case executable name, the name the file description, e.g. "Microsoft Edge").
+   - Implemented besides the monitor: `frontmost_pid`, `cursor_position`, `display_bounds` (work area), `preferred_languages`, `copy_text`, `read_target_text` (untested: needs the tray's "check document"). `accessibility_status` is always true.
+   - Verified 2026-11-09 (x64, non-elevated) with `Hallo Welt 😀 Test.⏎Zweite Zeile mit Fehlre und äöü.`: Notepad (Document, length 53 with `\r`), Edge `<textarea>` (Edit, 52) and `contenteditable` (Group, 52): length, caret paragraph, visible range, caret bounds, and selecting line 2 gave `(20, 52)` everywhere (after the emoji, which Chromium counts as one character). Login field (`aria-label` "E-Mail-Adresse") and password field are not read. A 130,227-unit Notepad document takes the large-field path (caret paragraph, visible paragraphs) correctly.
+   - Word documents (`_WwG`) are skipped until the paragraph model exists.
 2. Offset mapping with anchors and the `UiaParagraphs` model for Word, `span_rects`, `probe_rect`, overlay window styles (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) → underlines and cards.
 3. `replace_range` (typed keys / `EM_REPLACESEL`), caret restore → suggestions apply.
 4. Mouse hook (`WH_MOUSE_LL`), foreground hook, tray dot as icon variants, accent colour, window materials → parity with macOS.

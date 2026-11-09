@@ -110,12 +110,24 @@ pub enum StatusDot {
     Red,
 }
 
+#[cfg(any(target_os = "macos", windows))]
+mod apps;
+#[cfg(any(target_os = "macos", windows))]
+pub use apps::{set_excluded_apps, snooze_app, unsnooze_app};
+#[cfg(any(target_os = "macos", windows))]
+mod text;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use self::windows::*;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod unsupported {
     use super::*;
     use tauri::AppHandle;
@@ -202,5 +214,5 @@ mod unsupported {
         Err("Reading text is not implemented for this platform yet".into())
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub use unsupported::*;

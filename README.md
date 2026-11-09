@@ -4,7 +4,7 @@
 
 Emendo is for organisations where cloud writing assistants such as Grammarly are not allowed for data-protection reasons, but an on-premise LLM with an OpenAI-compatible API (vLLM, SGLang, Ollama, …) is available — companies, public authorities, research institutes. It is an early prototype and meant to become open source.
 
-The shell is Tauri; the shared frontend owns settings, the checking logic and the floating suggestion card (one module per window: `settings.js`, `monitor.js`, `overlay.js`, `rewrite-card.js`), while each OS supplies an accessibility adapter behind the Rust platform boundary. macOS is implemented; Windows is planned.
+The shell is Tauri; the shared frontend owns settings, the checking logic and the floating suggestion card (one module per window: `settings.js`, `monitor.js`, `overlay.js`, `rewrite-card.js`), while each OS supplies an accessibility adapter behind the Rust platform boundary. macOS is implemented; Windows is in progress.
 
 ## Run the macOS MVP
 
@@ -205,7 +205,7 @@ docker run -d --name languagetool --restart unless-stopped -p 8010:8010 \
 - configurable endpoint, model, API key, debounce, and temperature
 - shared Tauri shell ready for the Windows UI Automation adapter
 
-Windows builds and starts (`npm run tauri dev`: settings window and tray icon; tested with the GNU toolchain) but has no adapter yet: it falls back to the unsupported platform module, which monitors nothing. Where the Windows work stands and what comes next: `docs/superpowers/plans/2026-11-09-windows-adapter.md`. The next platform implementation belongs in `src-tauri/src/platform/windows.rs`, using UI Automation `TextPattern`/`ValuePattern` while keeping the frontend event and command contract unchanged. How Windows exposes text, what was measured in Notepad, Word, Edge, Electron and Win32 controls, and the proposed adapter are in `docs/superpowers/specs/2026-11-06-windows-ui-automation.md`; `scripts/uia-probe/probe.ps1` shows what any field exposes (`powershell -File scripts\uia-probe\probe.ps1` with the field focused).
+Windows builds and starts (`npm run tauri dev`; tested with the GNU toolchain). Its adapter (`src-tauri/src/platform/windows.rs`, UI Automation) so far only monitors the focused field, so checks run (verified in Notepad and Edge), but there are no underlines or cards yet and suggestions cannot be applied; Word documents are skipped. Where the Windows work stands and what comes next: `docs/superpowers/plans/2026-11-09-windows-adapter.md`. The adapter keeps the frontend event and command contract unchanged; the pure text and app helpers both adapters share are in `src-tauri/src/platform/text.rs` and `apps.rs`. How Windows exposes text, what was measured in Notepad, Word, Edge, Electron and Win32 controls, and the proposed adapter are in `docs/superpowers/specs/2026-11-06-windows-ui-automation.md`; `scripts/uia-probe/probe.ps1` shows what any field exposes (`powershell -File scripts\uia-probe\probe.ps1` with the field focused).
 
 ## Validation
 

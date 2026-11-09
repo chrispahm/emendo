@@ -682,6 +682,7 @@ dependencies = [
  "tauri-codegen",
  "tauri-macros",
  "tauri-utils",
+ "windows",
 ]
 
 [[package]]

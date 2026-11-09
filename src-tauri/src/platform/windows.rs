@@ -1,0 +1,800 @@
+//! Windows adapter: UI Automation (UIA). How Windows exposes text, what was
+//! measured and why it is done this way:
+//! `docs/superpowers/specs/2026-11-06-windows-ui-automation.md`.
+//!
+//! All UIA objects live on one thread (the monitor, in the COM multithreaded
+//! apartment): Microsoft's guidance is that a UIA client must not call UIA
+//! from a thread that owns windows it may query. Other threads hand that
+//! thread a job (`with_uia`) and wait for the answer.
+//!
+//! Coordinates are physical pixels in virtual-screen space (what UIA
+//! reports); converting them for mixed-DPI setups is still to do (plan, step 5).
+
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    sync::{
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        mpsc, OnceLock,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use tauri::{AppHandle, Emitter};
+use windows::{
+    core::{Interface, BSTR, PCWSTR, PWSTR},
+    Win32::{
+        Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, POINT, RECT},
+        Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+        Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
+        System::{
+            Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY},
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+            Ole::{
+                SafeArrayAccessData, SafeArrayDestroy, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData,
+                CF_UNICODETEXT,
+            },
+            Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
+            Variant::{VariantClear, VARIANT, VT_BOOL},
+        },
+        UI::{
+            Accessibility::{
+                CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+                IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, IUIAutomationTextRange,
+                IUIAutomationValuePattern, TextPatternRangeEndpoint, TextPatternRangeEndpoint_End,
+                TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_IsReadOnlyAttributeId,
+                UIA_LegacyIAccessiblePatternId, UIA_TextPatternId, UIA_ValuePatternId,
+            },
+            WindowsAndMessaging::{GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, GA_ROOT},
+        },
+    },
+};
+
+use super::apps::{app_status, is_blocked};
+use super::text::{login_label, paragraph_around, utf16_slice, whole_paragraphs, FULL_TEXT_LIMIT, VISIBLE_LIMIT, VISIBLE_MARGIN};
+use super::{AppStatus, FieldSnapshot, Rect, Segment, StatusDot, TextRange, SELECTION_LIMIT};
+use crate::i18n::t;
+
+/// How often the focused element is polled.
+const POLL: Duration = Duration::from_millis(250);
+/// UIA gives up on an app that does not answer within this time (a hung app
+/// must not stall the monitor).
+const UIA_TIMEOUT_MS: u32 = 500;
+/// How long another thread waits for a job on the UIA thread.
+const JOB_TIMEOUT: Duration = Duration::from_secs(3);
+/// MSAA `STATE_SYSTEM_READONLY`.
+const STATE_SYSTEM_READONLY: u32 = 0x40;
+
+/// The UIA client and what the monitor remembers. Lives on the UIA thread.
+struct Uia {
+    automation: IUIAutomation,
+    /// The last focused text field in another app. Clicking the overlay can
+    /// move the focus to Emendo, so actions target this field instead of
+    /// whatever is focused at click time.
+    target: Option<Field>,
+}
+
+struct Field {
+    element: IUIAutomationElement,
+    text: IUIAutomationTextPattern,
+}
+
+thread_local! {
+    static UIA: RefCell<Option<Uia>> = const { RefCell::new(None) };
+}
+
+type Job = Box<dyn FnOnce(&mut Uia) + Send>;
+
+static JOBS: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+static UIA_THREAD: OnceLock<thread::ThreadId> = OnceLock::new();
+
+/// Runs `job` on the UIA thread and returns its answer; `None` when the
+/// monitor is not running or the thread did not answer in time.
+fn with_uia<T: Send + 'static>(job: impl FnOnce(&mut Uia) -> T + Send + 'static) -> Option<T> {
+    if UIA_THREAD.get() == Some(&thread::current().id()) {
+        // Called from the monitor itself (one of its callbacks).
+        return UIA.with(|uia| Some(job(uia.try_borrow_mut().ok()?.as_mut()?)));
+    }
+    let (reply, answer) = mpsc::sync_channel(1);
+    JOBS.get()?
+        .send(Box::new(move |uia| {
+            let _ = reply.send(job(uia));
+        }))
+        .ok()?;
+    answer.recv_timeout(JOB_TIMEOUT).ok()
+}
+
+/// Process of the remembered field, readable without the UIA thread.
+static TARGET_PID: AtomicI32 = AtomicI32::new(0);
+
+/// Process id of the app whose field is remembered.
+pub fn target_pid() -> Option<i32> {
+    Some(TARGET_PID.load(Ordering::Relaxed)).filter(|pid| *pid != 0)
+}
+
+/// Set by `resend_focused_field` to make the monitor emit the current field
+/// again, e.g. after the frontend (re)loaded and lost its state.
+static RESEND: AtomicBool = AtomicBool::new(false);
+
+pub fn resend_focused_field() {
+    RESEND.store(true, Ordering::Relaxed);
+}
+
+// ---------------------------------------------------------------------------
+// Small conversions
+
+fn rect_from(rect: RECT) -> Rect {
+    Rect {
+        x: rect.left as f64,
+        y: rect.top as f64,
+        width: (rect.right - rect.left) as f64,
+        height: (rect.bottom - rect.top) as f64,
+    }
+}
+
+fn to_wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+fn bstr_text(value: windows::core::Result<BSTR>) -> String {
+    value.map(|text| text.to_string()).unwrap_or_default()
+}
+
+/// Rectangles from `GetBoundingRectangles`: left, top, width, height, one
+/// group of four per line.
+fn rects_from_doubles(values: &[f64]) -> Vec<Rect> {
+    values
+        .chunks_exact(4)
+        .map(|v| Rect { x: v[0], y: v[1], width: v[2], height: v[3] })
+        .filter(|rect| rect.width >= 0.0 && rect.height > 0.0)
+        .collect()
+}
+
+/// The doubles of a one-dimensional SAFEARRAY, which is destroyed.
+unsafe fn take_doubles(array: *mut SAFEARRAY) -> Vec<f64> {
+    if array.is_null() {
+        return Vec::new();
+    }
+    let mut values = Vec::new();
+    if let (Ok(lower), Ok(upper)) = (SafeArrayGetLBound(array, 1), SafeArrayGetUBound(array, 1)) {
+        let mut data: *mut c_void = std::ptr::null_mut();
+        if upper >= lower && SafeArrayAccessData(array, &mut data).is_ok() {
+            let count = (upper - lower + 1) as usize;
+            values.extend_from_slice(std::slice::from_raw_parts(data as *const f64, count));
+            let _ = SafeArrayUnaccessData(array);
+        }
+    }
+    let _ = SafeArrayDestroy(array);
+    values
+}
+
+/// Whether a VARIANT is the boolean `true`; clears it.
+unsafe fn take_bool(mut value: VARIANT) -> bool {
+    let inner = &value.Anonymous.Anonymous;
+    let result = inner.vt == VT_BOOL && inner.Anonymous.boolVal.0 != 0;
+    let _ = VariantClear(&mut value);
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Apps and windows
+
+/// Process id of the window in front.
+pub fn frontmost_pid() -> Option<i32> {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
+    (pid != 0).then_some(pid as i32)
+}
+
+/// Full path of a process's executable, NUL-terminated.
+fn process_path(pid: i32) -> Option<Vec<u16>> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid as u32).ok()?;
+        let mut buffer = vec![0u16; 1024];
+        let mut size = buffer.len() as u32;
+        let result = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut size);
+        let _ = CloseHandle(process);
+        result.ok()?;
+        buffer.truncate(size as usize);
+        buffer.push(0);
+        Some(buffer)
+    }
+}
+
+/// The "FileDescription" of an executable's version resource ("Microsoft
+/// Edge" for msedge.exe), the name Windows shows for it.
+fn file_description(path: &[u16]) -> Option<String> {
+    unsafe {
+        let size = GetFileVersionInfoSizeW(PCWSTR(path.as_ptr()), None);
+        if size == 0 {
+            return None;
+        }
+        // u16 elements keep the block aligned for the reads below.
+        let mut data = vec![0u16; size as usize / 2 + 1];
+        GetFileVersionInfoW(PCWSTR(path.as_ptr()), None, size, data.as_mut_ptr().cast()).ok()?;
+        let mut value: *mut c_void = std::ptr::null_mut();
+        let mut length = 0u32;
+        let translation = to_wide("\\VarFileInfo\\Translation");
+        if !VerQueryValueW(data.as_ptr().cast(), PCWSTR(translation.as_ptr()), &mut value, &mut length).as_bool()
+            || length < 4
+        {
+            return None;
+        }
+        let language = std::ptr::read_unaligned(value as *const u16);
+        let code_page = std::ptr::read_unaligned((value as *const u16).add(1));
+        let key = to_wide(&format!("\\StringFileInfo\\{language:04x}{code_page:04x}\\FileDescription"));
+        if !VerQueryValueW(data.as_ptr().cast(), PCWSTR(key.as_ptr()), &mut value, &mut length).as_bool() || length == 0 {
+            return None;
+        }
+        let units = std::slice::from_raw_parts(value as *const u16, length as usize);
+        let name = String::from_utf16_lossy(units).trim_end_matches('\0').trim().to_string();
+        (!name.is_empty()).then_some(name)
+    }
+}
+
+/// Id (lower-case executable name, e.g. `notepad.exe`) and display name of
+/// the app a process belongs to.
+fn app_info(pid: i32) -> Option<(String, String)> {
+    let path = process_path(pid)?;
+    let full = String::from_utf16_lossy(&path[..path.len() - 1]);
+    let file = full.rsplit(['\\', '/']).next()?.to_string();
+    let name = file_description(&path).unwrap_or_else(|| file.trim_end_matches(".exe").to_string());
+    Some((file.to_lowercase(), name))
+}
+
+/// Whether Emendo is off in the app with `pid` (excluded or snoozed). Text of
+/// such apps is never read.
+fn app_blocked(pid: i32) -> bool {
+    app_info(pid).is_some_and(|(id, name)| is_blocked(&id, &name))
+}
+
+fn window_rect(window: HWND) -> Option<Rect> {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(window, &mut rect) }.ok()?;
+    Some(rect_from(rect))
+}
+
+/// Global cursor position (physical pixels).
+pub fn cursor_position() -> Option<(f64, f64)> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.ok()?;
+    Some((point.x as f64, point.y as f64))
+}
+
+/// Work area (screen without the taskbar) of the monitor showing `rect`.
+pub fn display_bounds(rect: &Rect) -> Rect {
+    let area = RECT {
+        left: rect.x as i32,
+        top: rect.y as i32,
+        right: rect.right() as i32,
+        bottom: rect.bottom() as i32,
+    };
+    unsafe {
+        let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return rect_from(info.rcWork);
+        }
+    }
+    Rect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 }
+}
+
+/// The user's preferred UI languages, most preferred first (e.g. "de-DE").
+pub fn preferred_languages() -> Vec<String> {
+    unsafe {
+        let mut count = 0u32;
+        let mut length = 0u32;
+        if GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, None, &mut length).is_err() || length == 0 {
+            return Vec::new();
+        }
+        let mut buffer = vec![0u16; length as usize];
+        if GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, Some(PWSTR(buffer.as_mut_ptr())), &mut length)
+            .is_err()
+        {
+            return Vec::new();
+        }
+        String::from_utf16_lossy(&buffer)
+            .split('\0')
+            .filter(|language| !language.is_empty())
+            .map(String::from)
+            .collect()
+    }
+}
+
+pub fn copy_text(text: &str) -> Result<(), String> {
+    let units = to_wide(text);
+    unsafe {
+        OpenClipboard(None).map_err(|error| error.to_string())?;
+        let result = (|| -> windows::core::Result<()> {
+            EmptyClipboard()?;
+            let memory = GlobalAlloc(GMEM_MOVEABLE, units.len() * 2)?;
+            let target = GlobalLock(memory) as *mut u16;
+            if target.is_null() {
+                let _ = GlobalFree(Some(memory));
+                return Err(windows::core::Error::from_win32());
+            }
+            std::ptr::copy_nonoverlapping(units.as_ptr(), target, units.len());
+            let _ = GlobalUnlock(memory);
+            // The clipboard owns the memory once this succeeds.
+            if let Err(error) = SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(memory.0))) {
+                let _ = GlobalFree(Some(memory));
+                return Err(error);
+            }
+            Ok(())
+        })();
+        let _ = CloseClipboard();
+        result.map_err(|error| error.to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading a field
+
+/// Text of a range as UTF-16-correct `String`.
+fn range_text(range: &IUIAutomationTextRange) -> Option<String> {
+    let text = unsafe { range.GetText(-1) }.ok()?;
+    Some(String::from_utf16_lossy(&text))
+}
+
+/// UTF-16 offset of an endpoint of `range`: the length of the text from the
+/// document start up to it. Exact whatever a provider counts as a
+/// "character" (spec, section 3).
+fn offset_of(
+    document: &IUIAutomationTextRange,
+    range: &IUIAutomationTextRange,
+    endpoint: TextPatternRangeEndpoint,
+) -> Option<usize> {
+    unsafe {
+        let prefix = document.Clone().ok()?;
+        prefix.MoveEndpointByRange(TextPatternRangeEndpoint_End, range, endpoint).ok()?;
+        Some(prefix.GetText(-1).ok()?.len())
+    }
+}
+
+fn range_rects(range: &IUIAutomationTextRange) -> Vec<Rect> {
+    let Ok(array) = (unsafe { range.GetBoundingRectangles() }) else {
+        return Vec::new();
+    };
+    rects_from_doubles(&unsafe { take_doubles(array) })
+}
+
+/// The caret's rectangle: the collapsed range at the selection start (Chromium
+/// draws it 1 px wide), else the character after it.
+fn caret_bounds(selection: &IUIAutomationTextRange) -> Option<Rect> {
+    unsafe {
+        let caret = selection.Clone().ok()?;
+        caret.MoveEndpointByRange(TextPatternRangeEndpoint_End, &caret, TextPatternRangeEndpoint_Start).ok()?;
+        if let Some(rect) = range_rects(&caret).into_iter().next() {
+            return Some(rect);
+        }
+        caret.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 1).ok()?;
+        range_rects(&caret).into_iter().next()
+    }
+}
+
+fn first_selection(pattern: &IUIAutomationTextPattern) -> Option<IUIAutomationTextRange> {
+    unsafe {
+        let ranges = pattern.GetSelection().ok()?;
+        (ranges.Length().ok()? > 0).then(|| ranges.GetElement(0).ok()).flatten()
+    }
+}
+
+/// Visible text as UTF-16 offsets: from the start of the first visible range
+/// to the end of the last (Chromium returns one range per line).
+fn visible_range(document: &IUIAutomationTextRange, pattern: &IUIAutomationTextPattern) -> Option<TextRange> {
+    unsafe {
+        let ranges = pattern.GetVisibleRanges().ok()?;
+        let count = ranges.Length().ok()?;
+        if count == 0 {
+            return None;
+        }
+        let start = offset_of(document, &ranges.GetElement(0).ok()?, TextPatternRangeEndpoint_Start)?;
+        let end = offset_of(document, &ranges.GetElement(count - 1).ok()?, TextPatternRangeEndpoint_End)?;
+        (start <= end).then_some(TextRange { start, end })
+    }
+}
+
+/// Text that cannot be edited, though it may look like a field: a read-only
+/// value, Word's Protected View (text attribute `IsReadOnly`), a Chromium
+/// page itself (MSAA read-only state).
+fn is_read_only(element: &IUIAutomationElement, document: &IUIAutomationTextRange) -> bool {
+    unsafe {
+        let value = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok();
+        if let Some(value) = &value {
+            if value.CurrentIsReadOnly().is_ok_and(|read_only| read_only.as_bool()) {
+                return true;
+            }
+        }
+        if document.GetAttributeValue(UIA_IsReadOnlyAttributeId).is_ok_and(|attribute| take_bool(attribute)) {
+            return true;
+        }
+        value.is_none()
+            && element
+                .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
+                .and_then(|legacy| legacy.CurrentState())
+                .is_ok_and(|state| state & STATE_SYSTEM_READONLY != 0)
+    }
+}
+
+/// UIA control type ids.
+const EDIT: i32 = 50004;
+const COMBO_BOX: i32 = 50003;
+
+fn role_name(control_type: i32) -> String {
+    match control_type {
+        50003 => "ComboBox".into(),
+        50004 => "Edit".into(),
+        50025 => "Custom".into(),
+        50026 => "Group".into(),
+        50030 => "Document".into(),
+        50033 => "Pane".into(),
+        other => format!("ControlType{other}"),
+    }
+}
+
+/// Single-line fields for logging in (user name, e-mail, one-time code). Their
+/// text is private and never prose worth checking, so it is not even read.
+fn is_login_field(element: &IUIAutomationElement, control_type: i32) -> bool {
+    if !matches!(control_type, EDIT | COMBO_BOX) {
+        return false;
+    }
+    unsafe {
+        [element.CurrentName(), element.CurrentAutomationId(), element.CurrentHelpText()]
+            .into_iter()
+            .map(bstr_text)
+            .any(|label| login_label(&label))
+    }
+}
+
+/// The top-level window of an element (Chromium's elements have no window
+/// handle of their own; they belong to the window in front).
+fn root_window(element: &IUIAutomationElement) -> HWND {
+    unsafe {
+        match element.CurrentNativeWindowHandle() {
+            Ok(window) if !window.is_invalid() => GetAncestor(window, GA_ROOT),
+            _ => GetForegroundWindow(),
+        }
+    }
+}
+
+fn snapshot(element: &IUIAutomationElement) -> Option<(IUIAutomationTextPattern, FieldSnapshot)> {
+    unsafe {
+        if element.CurrentIsPassword().ok()?.as_bool() {
+            return None;
+        }
+        let control_type = element.CurrentControlType().ok()?.0;
+        // Word reads in one paragraph at a time (its GetText is capped and can
+        // be cut at fields): the paragraph model is step 2 of the plan, until
+        // then Word documents are left alone.
+        if bstr_text(element.CurrentClassName()) == "_WwG" {
+            return None;
+        }
+        // Fields without a TextPattern (WinForms) come with the EditMessages
+        // model (plan, step 5).
+        let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+        let document = pattern.DocumentRange().ok()?;
+        if is_read_only(element, &document) || is_login_field(element, control_type) {
+            return None;
+        }
+        let pid = element.CurrentProcessId().ok()?;
+        let all = range_text(&document)?;
+        let length = all.encode_utf16().count();
+        let selected = first_selection(&pattern);
+        let caret = selected
+            .as_ref()
+            .and_then(|range| offset_of(&document, range, TextPatternRangeEndpoint_Start));
+        let selection_end = selected
+            .as_ref()
+            .and_then(|range| offset_of(&document, range, TextPatternRangeEndpoint_End));
+        let selection = caret
+            .zip(selection_end)
+            .filter(|(start, end)| end > start)
+            .map(|(start, end)| TextRange { start, end });
+        let selected_text = selection
+            .filter(|range| range.end - range.start <= SELECTION_LIMIT)
+            .and_then(|range| utf16_slice(&all, range.start, range.end - range.start));
+        let visible = visible_range(&document, &pattern);
+        let window = root_window(element);
+        let element_rect = rect_from(element.CurrentBoundingRectangle().ok()?);
+        // Chromium's element rectangles cover the whole content, however long.
+        let bounds = window_rect(window)
+            .and_then(|window| element_rect.intersect(&window))
+            .unwrap_or(element_rect);
+        let (text, paragraph, visible_text) = if length <= FULL_TEXT_LIMIT {
+            let paragraph = caret.map(|caret| paragraph_around(&all, 0, caret));
+            (Some(all), paragraph, None)
+        } else {
+            let paragraph = caret.map(|caret| paragraph_around(&all, 0, caret));
+            let visible_text = visible.and_then(|visible| {
+                let start = visible.start.saturating_sub(VISIBLE_MARGIN);
+                let end = (visible.end + VISIBLE_MARGIN).min(length).min(start + VISIBLE_LIMIT);
+                let window = utf16_slice(&all, start, end.checked_sub(start)?)?;
+                whole_paragraphs(&window, start, length)
+            });
+            (None, paragraph, visible_text)
+        };
+        let snapshot = FieldSnapshot {
+            pid,
+            window: window.0 as u64,
+            role: role_name(control_type),
+            secure: false,
+            own_process: pid == std::process::id() as i32,
+            bounds,
+            caret_bounds: selected.as_ref().and_then(caret_bounds),
+            length,
+            text,
+            caret,
+            selection,
+            selected_text,
+            paragraph,
+            visible,
+            visible_text,
+        };
+        Some((pattern, snapshot))
+    }
+}
+
+/// What one poll of the focused element found.
+enum Focus {
+    /// No text field (or one Emendo must not read).
+    None,
+    /// Focus is in one of Emendo's own windows (usually a click on the overlay).
+    Own,
+    Field(FieldSnapshot),
+}
+
+fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
+    let Ok(element) = (unsafe { uia.automation.GetFocusedElement() }) else {
+        return Focus::None;
+    };
+    let Ok(pid) = (unsafe { element.CurrentProcessId() }) else {
+        return Focus::None;
+    };
+    if pid == own_pid {
+        return Focus::Own;
+    }
+    if app_blocked(pid) {
+        return Focus::None;
+    }
+    match snapshot(&element) {
+        Some((text, snapshot)) => {
+            TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
+            uia.target = Some(Field { element, text });
+            Focus::Field(snapshot)
+        }
+        None => Focus::None,
+    }
+}
+
+fn create_automation() -> windows::core::Result<IUIAutomation> {
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let automation: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+        if let Ok(automation) = automation.cast::<IUIAutomation2>() {
+            let _ = automation.SetConnectionTimeout(UIA_TIMEOUT_MS);
+            let _ = automation.SetTransactionTimeout(UIA_TIMEOUT_MS);
+        }
+        Ok(automation)
+    }
+}
+
+fn rounded(rect: &Rect) -> [i64; 4] {
+    [rect.x, rect.y, rect.width, rect.height].map(|v| v.round() as i64)
+}
+
+/// Polls the focused element. Text changes are emitted as `field-update` (the
+/// frontend debounces and re-checks); pure geometry changes — scrolling,
+/// moving or resizing the window — only call `on_geometry` so the overlay can
+/// follow the field without another language check.
+pub fn start_monitor(
+    app: AppHandle,
+    on_geometry: impl Fn(&FieldSnapshot) + Send + 'static,
+    on_app: impl Fn(Option<AppStatus>) + Send + 'static,
+) {
+    thread::spawn(move || {
+        let automation = match create_automation() {
+            Ok(automation) => automation,
+            Err(error) => {
+                log!("[emendo] uia-unavailable error={error}");
+                return;
+            }
+        };
+        UIA.with(|uia| *uia.borrow_mut() = Some(Uia { automation, target: None }));
+        let (sender, jobs) = mpsc::channel::<Job>();
+        let _ = UIA_THREAD.set(thread::current().id());
+        let _ = JOBS.set(sender);
+        log!("[emendo] uia-monitor started");
+
+        let own_pid = std::process::id() as i32;
+        let mut last_app: Option<AppStatus> = None;
+        // See the macOS monitor: what a change means for the checker.
+        type TextKey = (i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>, Option<TextRange>);
+        let mut last_text: Option<TextKey> = None;
+        let mut last_geometry: Option<[i64; 4]> = None;
+        let mut had_field = false;
+        let mut misses = 0;
+        loop {
+            let next_poll = Instant::now() + POLL;
+            let front = frontmost_pid();
+            // The app in front (not Emendo itself: opening the tray menu
+            // keeps the user's app in front) drives the menu entries.
+            if let Some(pid) = front.filter(|pid| *pid != own_pid) {
+                let status = app_info(pid).map(|(id, name)| app_status(&id, &name));
+                if status != last_app {
+                    last_app = status.clone();
+                    on_app(status);
+                }
+            }
+            if front != Some(own_pid) {
+                if RESEND.swap(false, Ordering::Relaxed) {
+                    last_text = None;
+                }
+                let focus = UIA.with(|uia| match uia.borrow_mut().as_mut() {
+                    Some(uia) => poll_focus(uia, own_pid),
+                    None => Focus::None,
+                });
+                match focus {
+                    Focus::Own => {}
+                    Focus::Field(snapshot) => {
+                        had_field = true;
+                        misses = 0;
+                        let text_key = (
+                            snapshot.pid,
+                            snapshot.role.clone(),
+                            snapshot.length,
+                            snapshot.text.clone(),
+                            snapshot.paragraph.clone(),
+                            snapshot.visible,
+                            snapshot.selection,
+                        );
+                        let geometry = rounded(&snapshot.bounds);
+                        if last_text.as_ref() != Some(&text_key) {
+                            last_text = Some(text_key);
+                            last_geometry = Some(geometry);
+                            log!(
+                                "[emendo] field-update role={} length={} full={} paragraph={:?} visible={:?} visible-text={:?} bounds=({},{} {}x{}) caret={:?} caret-bounds={}",
+                                snapshot.role,
+                                snapshot.length,
+                                snapshot.text.is_some(),
+                                snapshot.paragraph.as_ref().map(|p| (p.start, p.text.encode_utf16().count())),
+                                snapshot.visible.map(|v| (v.start, v.end)),
+                                snapshot.visible_text.as_ref().map(|p| (p.start, p.text.encode_utf16().count())),
+                                snapshot.bounds.x,
+                                snapshot.bounds.y,
+                                snapshot.bounds.width,
+                                snapshot.bounds.height,
+                                snapshot.caret,
+                                snapshot.caret_bounds.is_some()
+                            );
+                            if let Err(error) = app.emit("field-update", snapshot) {
+                                log!("[emendo] field-update-emit-failed error={error}");
+                            }
+                        } else if last_geometry != Some(geometry) {
+                            last_geometry = Some(geometry);
+                            on_geometry(&snapshot);
+                        }
+                    }
+                    // A busy app sometimes fails a single query; only repeated
+                    // misses count as focus loss.
+                    Focus::None if had_field && misses < 2 => misses += 1,
+                    Focus::None => {
+                        last_text = None;
+                        last_geometry = None;
+                        if had_field {
+                            had_field = false;
+                            log!("[emendo] field-cleared");
+                            if let Err(error) = app.emit("field-cleared", true) {
+                                log!("[emendo] field-cleared-emit-failed error={error}");
+                            }
+                        }
+                    }
+                }
+            }
+            // Windows needs no permission for UI Automation.
+            if let Err(error) = app.emit("accessibility-status", true) {
+                log!("[emendo] accessibility-status-emit-failed error={error}");
+            }
+            // Jobs from other threads until the next poll.
+            loop {
+                let now = Instant::now();
+                if now >= next_poll {
+                    break;
+                }
+                match jobs.recv_timeout(next_poll - now) {
+                    Ok(job) => UIA.with(|uia| {
+                        if let Some(uia) = uia.borrow_mut().as_mut() {
+                            job(uia);
+                        }
+                    }),
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        }
+    });
+}
+
+/// Reads the whole text of the remembered field (for "check whole document").
+pub fn read_target_text() -> Result<String, String> {
+    with_uia(|uia| {
+        let field = uia.target.as_ref().ok_or_else(|| t("fix.no_field"))?;
+        // The element must still be there (its window may have closed).
+        unsafe { field.element.CurrentProcessId() }.map_err(|_| t("fix.field_gone"))?;
+        let document = unsafe { field.text.DocumentRange() }.map_err(|_| t("fix.field_gone"))?;
+        range_text(&document).ok_or_else(|| t("fix.unreadable"))
+    })
+    .unwrap_or_else(|| Err(t("fix.unreadable")))
+}
+
+// ---------------------------------------------------------------------------
+// Not implemented yet (plan, steps 2–4).
+
+/// UI Automation needs no permission on Windows.
+pub fn accessibility_status() -> bool {
+    true
+}
+pub fn open_accessibility_settings() -> Result<(), String> {
+    Ok(())
+}
+pub fn make_overlay_panel(_window: *mut c_void) {}
+pub fn set_overlay_keyable(_window: *mut c_void, _keyable: bool) {}
+pub fn set_window_shadow(_window: *mut c_void) {}
+pub fn raise_panel_level(_window: *mut c_void) {}
+pub fn overlay_panel_state(_window: *mut c_void) -> String {
+    String::new()
+}
+pub fn set_status_dot(_dot: Option<StatusDot>) {}
+pub fn replace_range(
+    _segment_start: usize,
+    _segment_text: &str,
+    _start: usize,
+    _end: usize,
+    _replacement: &str,
+) -> Result<(), String> {
+    Err("Text replacement is not implemented on Windows yet".into())
+}
+pub fn span_rects(_spans: &[(usize, usize, &str)], _clip: &Rect) -> Vec<Vec<Rect>> {
+    Vec::new()
+}
+pub fn probe_rect(_start: usize, _end: usize) -> Option<Rect> {
+    None
+}
+pub fn start_scroll_watch() {}
+pub fn set_click_target(_rect: Option<Rect>) {}
+pub fn take_handle_click() -> bool {
+    false
+}
+pub fn millis_since_scroll_in(_area: &Rect, _except: Option<&Rect>) -> Option<u64> {
+    None
+}
+pub fn watch_app_activation(_on_activate: impl Fn(i32) + Send + Sync + 'static) {}
+pub fn accent_color() -> Option<(f64, f64, f64)> {
+    None
+}
+pub fn watch_appearance(_on_change: impl Fn() + Send + Sync + 'static) {}
+
+#[cfg(test)]
+mod tests {
+    use super::{rects_from_doubles, Rect};
+
+    #[test]
+    fn reads_one_rectangle_per_four_doubles() {
+        let values = [10.0, 20.0, 30.0, 12.0, 10.0, 34.0, 8.0, 12.0, 99.0];
+        assert_eq!(
+            rects_from_doubles(&values),
+            vec![
+                Rect { x: 10.0, y: 20.0, width: 30.0, height: 12.0 },
+                Rect { x: 10.0, y: 34.0, width: 8.0, height: 12.0 },
+            ]
+        );
+        // A caret is a rectangle of width 0 (or 1); empty lines have no height.
+        assert_eq!(rects_from_doubles(&[5.0, 6.0, 0.0, 14.0]).len(), 1);
+        assert!(rects_from_doubles(&[5.0, 6.0, 0.0, 0.0]).is_empty());
+    }
+}
