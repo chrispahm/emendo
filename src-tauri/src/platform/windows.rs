@@ -395,16 +395,30 @@ fn range_rects(range: &IUIAutomationTextRange) -> Vec<Rect> {
 }
 
 /// The caret's rectangle: the collapsed range at the selection start (Chromium
-/// draws it 1 px wide), else the character after it.
+/// draws it 1 px wide), else the character after it, else (at the end of the
+/// text, where Chrome and Webex give the collapsed range no rectangle) the
+/// right edge of the character before it. Rectangles lower than a line are
+/// ignored: past its last character Chrome has one more, invisible character
+/// with a 1×1 rectangle outside the field.
 fn caret_bounds(selection: &IUIAutomationTextRange) -> Option<Rect> {
+    let line_high = |rects: Vec<Rect>| rects.into_iter().find(|rect| rect.height >= 2.0);
     unsafe {
         let caret = selection.Clone().ok()?;
         caret.MoveEndpointByRange(TextPatternRangeEndpoint_End, &caret, TextPatternRangeEndpoint_Start).ok()?;
-        if let Some(rect) = range_rects(&caret).into_iter().next() {
+        if let Some(rect) = line_high(range_rects(&caret)) {
             return Some(rect);
         }
-        caret.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 1).ok()?;
-        range_rects(&caret).into_iter().next()
+        let next = caret.Clone().ok()?;
+        if next.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 1).ok()? != 0 {
+            if let Some(rect) = line_high(range_rects(&next)) {
+                return Some(rect);
+            }
+        }
+        if caret.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character, -1).ok()? == 0 {
+            return None;
+        }
+        let previous = range_rects(&caret).into_iter().filter(|rect| rect.height >= 2.0).last()?;
+        Some(Rect { x: previous.right(), width: 1.0, ..previous })
     }
 }
 
