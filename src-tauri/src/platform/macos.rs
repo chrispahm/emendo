@@ -29,8 +29,8 @@ use crate::i18n::{t, tf};
 
 use super::apps::{app_status, is_blocked};
 use super::text::{
-    login_label, nearest_occurrence, paragraph_around, utf16_slice, whole_paragraphs, FULL_TEXT_LIMIT, VISIBLE_LIMIT,
-    VISIBLE_MARGIN,
+    login_label, nearest_occurrence, paragraph_around, utf16_slice, whole_paragraphs, FULL_TEXT_LIMIT, RELOCATE_WINDOW,
+    VISIBLE_LIMIT, VISIBLE_MARGIN,
 };
 use super::{AppStatus, FieldSnapshot, Rect, Segment, StatusDot, TextRange, SELECTION_LIMIT};
 
@@ -1926,9 +1926,6 @@ fn line_rects(element: &AxElement, model: TextModel, start: usize, end: usize) -
     lines
 }
 
-/// How far around its expected position a suggestion's text is searched for
-/// when the field's text moved (UTF-16 units).
-const RELOCATE_WINDOW: usize = 600;
 
 /// Where `text` actually is: at `start` if it still reads so, else the
 /// nearest occurrence around it. Underlines must never land on other text.

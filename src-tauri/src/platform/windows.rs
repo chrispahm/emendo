@@ -7,8 +7,16 @@
 //! from a thread that owns windows it may query. Other threads hand that
 //! thread a job (`with_uia`) and wait for the answer.
 //!
-//! Coordinates are physical pixels in virtual-screen space (what UIA
-//! reports); converting them for mixed-DPI setups is still to do (plan, step 5).
+//! Coordinates: UIA and the cursor are in physical pixels, `lib.rs` places
+//! windows in logical units. The adapter converts with the system's scale
+//! factor, which is right on one monitor at any scaling; mixed-DPI setups
+//! (monitors with different scaling) are still to do (plan, step 5).
+
+mod panels;
+mod ranges;
+
+pub use panels::{make_overlay_panel, overlay_panel_state, raise_panel_level, set_overlay_keyable, set_window_shadow};
+use ranges::{nearest, range_between, start_point, Anchor};
 
 use std::{
     cell::RefCell,
@@ -41,6 +49,7 @@ use windows::{
             Variant::{VariantClear, VARIANT, VT_BOOL},
         },
         UI::{
+            HiDpi::GetDpiForSystem,
             Accessibility::{
                 CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
                 IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, IUIAutomationTextRange,
@@ -54,7 +63,9 @@ use windows::{
 };
 
 use super::apps::{app_status, is_blocked};
-use super::text::{login_label, paragraph_around, utf16_slice, whole_paragraphs, FULL_TEXT_LIMIT, VISIBLE_LIMIT, VISIBLE_MARGIN};
+use super::text::{
+    login_label, paragraph_around, relocate, utf16_slice, whole_paragraphs, FULL_TEXT_LIMIT, VISIBLE_LIMIT, VISIBLE_MARGIN,
+};
 use super::{AppStatus, FieldSnapshot, Rect, Segment, StatusDot, TextRange, SELECTION_LIMIT};
 use crate::i18n::t;
 
@@ -75,6 +86,9 @@ struct Uia {
     /// move the focus to Emendo, so actions target this field instead of
     /// whatever is focused at click time.
     target: Option<Field>,
+    /// The span `probe_rect` watches (start, end) and the range of its first
+    /// character: asked every 50 ms, so it is located once, not every time.
+    probe: Option<((usize, usize), IUIAutomationTextRange)>,
 }
 
 struct Field {
@@ -125,6 +139,20 @@ pub fn resend_focused_field() {
 
 // ---------------------------------------------------------------------------
 // Small conversions
+
+/// Physical pixels per logical unit.
+fn scale() -> f64 {
+    static SCALE: OnceLock<f64> = OnceLock::new();
+    *SCALE.get_or_init(|| match unsafe { GetDpiForSystem() } {
+        0 => 1.0,
+        dpi => dpi as f64 / 96.0,
+    })
+}
+
+fn logical(rect: Rect) -> Rect {
+    let s = scale();
+    Rect { x: rect.x / s, y: rect.y / s, width: rect.width / s, height: rect.height / s }
+}
 
 fn rect_from(rect: RECT) -> Rect {
     Rect {
@@ -257,20 +285,22 @@ fn window_rect(window: HWND) -> Option<Rect> {
     Some(rect_from(rect))
 }
 
-/// Global cursor position (physical pixels).
+/// Global cursor position (logical units).
 pub fn cursor_position() -> Option<(f64, f64)> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.ok()?;
-    Some((point.x as f64, point.y as f64))
+    Some((point.x as f64 / scale(), point.y as f64 / scale()))
 }
 
-/// Work area (screen without the taskbar) of the monitor showing `rect`.
+/// Work area (screen without the taskbar) of the monitor showing `rect`, all
+/// in logical units.
 pub fn display_bounds(rect: &Rect) -> Rect {
+    let s = scale();
     let area = RECT {
-        left: rect.x as i32,
-        top: rect.y as i32,
-        right: rect.right() as i32,
-        bottom: rect.bottom() as i32,
+        left: (rect.x * s) as i32,
+        top: (rect.y * s) as i32,
+        right: (rect.right() * s) as i32,
+        bottom: (rect.bottom() * s) as i32,
     };
     unsafe {
         let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
@@ -279,7 +309,7 @@ pub fn display_bounds(rect: &Rect) -> Rect {
             ..Default::default()
         };
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return rect_from(info.rcWork);
+            return logical(rect_from(info.rcWork));
         }
     }
     Rect { x: 0.0, y: 0.0, width: 1920.0, height: 1080.0 }
@@ -532,8 +562,8 @@ fn snapshot(element: &IUIAutomationElement) -> Option<(IUIAutomationTextPattern,
             role: role_name(control_type),
             secure: false,
             own_process: pid == std::process::id() as i32,
-            bounds,
-            caret_bounds: selected.as_ref().and_then(caret_bounds),
+            bounds: logical(bounds),
+            caret_bounds: selected.as_ref().and_then(caret_bounds).map(logical),
             length,
             text,
             caret,
@@ -572,6 +602,14 @@ fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
     match snapshot(&element) {
         Some((text, snapshot)) => {
             TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
+            panels::set_target_window(HWND(snapshot.window as *mut c_void));
+            // A cached probe belongs to the field it was located in.
+            let same_field = uia.target.as_ref().is_some_and(|old| {
+                unsafe { uia.automation.CompareElements(&old.element, &element) }.is_ok_and(|same| same.as_bool())
+            });
+            if !same_field {
+                uia.probe = None;
+            }
             uia.target = Some(Field { element, text });
             Focus::Field(snapshot)
         }
@@ -612,7 +650,7 @@ pub fn start_monitor(
                 return;
             }
         };
-        UIA.with(|uia| *uia.borrow_mut() = Some(Uia { automation, target: None }));
+        UIA.with(|uia| *uia.borrow_mut() = Some(Uia { automation, target: None, probe: None }));
         let (sender, jobs) = mpsc::channel::<Job>();
         let _ = UIA_THREAD.set(thread::current().id());
         let _ = JOBS.set(sender);
@@ -740,7 +778,108 @@ pub fn read_target_text() -> Result<String, String> {
 }
 
 // ---------------------------------------------------------------------------
-// Not implemented yet (plan, steps 2–4).
+// Underlines
+
+/// Texts longer than this (UTF-16) also get an anchor at the start of the
+/// visible text, so ranges on screen are reached by short moves.
+const VISIBLE_ANCHOR_FROM: usize = 5_000;
+
+/// Points of known offset to move from: the start of the text and, for long
+/// texts, the start of what is on screen (where the underlines are).
+fn anchors(document: &IUIAutomationTextRange, pattern: &IUIAutomationTextPattern, length: usize) -> Vec<Anchor> {
+    let mut anchors: Vec<Anchor> = start_point(document).map(|point| Anchor { offset: 0, point }).into_iter().collect();
+    if length > VISIBLE_ANCHOR_FROM {
+        let visible = unsafe { pattern.GetVisibleRanges() }
+            .ok()
+            .filter(|ranges| unsafe { ranges.Length() }.is_ok_and(|count| count > 0))
+            .and_then(|ranges| unsafe { ranges.GetElement(0) }.ok());
+        if let Some(first) = visible {
+            let offset = offset_of(document, &first, TextPatternRangeEndpoint_Start);
+            if let (Some(offset), Some(point)) = (offset, start_point(&first)) {
+                anchors.push(Anchor { offset, point });
+            }
+        }
+    }
+    anchors
+}
+
+/// The range of the first character of `range`.
+fn first_character(range: &IUIAutomationTextRange) -> Option<IUIAutomationTextRange> {
+    let character = start_point(range)?;
+    unsafe { character.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Character, 1) }.ok()?;
+    Some(character)
+}
+
+fn locate_spans(uia: &mut Uia, spans: &[(usize, usize, String)], clip: &Rect) -> Vec<Vec<Rect>> {
+    let empty = || vec![Vec::new(); spans.len()];
+    let Some(field) = &uia.target else { return empty() };
+    let Ok(document) = (unsafe { field.text.DocumentRange() }) else { return empty() };
+    let Some(all) = range_text(&document) else { return empty() };
+    let units: Vec<u16> = all.encode_utf16().collect();
+    let anchors = anchors(&document, &field.text, units.len());
+    let mut probe = None;
+    let rects = spans
+        .iter()
+        .map(|(start, end, text)| {
+            if end <= start {
+                return Vec::new();
+            }
+            let Some(found) = relocate(&units, *start, text) else { return Vec::new() };
+            let length = text.encode_utf16().count();
+            let Some(range) = nearest(&anchors, found).and_then(|anchor| range_between(anchor, found, found + length))
+            else {
+                return Vec::new();
+            };
+            // Only a range that reads the expected text is used (spec, section 3).
+            if range_text(&range).as_deref() != Some(text.as_str()) {
+                return Vec::new();
+            }
+            let lines: Vec<Rect> = range_rects(&range).into_iter().map(logical).filter_map(|r| r.intersect(clip)).collect();
+            if probe.is_none() && !lines.is_empty() {
+                probe = first_character(&range).map(|character| ((*start, *end), character));
+            }
+            lines
+        })
+        .collect();
+    if probe.is_some() {
+        uia.probe = probe;
+    }
+    rects
+}
+
+/// Rectangles (one per line) for each `(start, end, expected text)` span of
+/// the remembered field, limited to what is visible inside `clip`.
+pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>> {
+    let owned: Vec<(usize, usize, String)> = spans.iter().map(|&(start, end, text)| (start, end, text.to_string())).collect();
+    let clip = *clip;
+    with_uia(move |uia| locate_spans(uia, &owned, &clip)).unwrap_or_else(|| vec![Vec::new(); spans.len()])
+}
+
+/// Cheap motion probe: the screen rectangle of the first character of a span,
+/// used to notice scrolling and window moves quickly. The range is located
+/// once and then only asked for its rectangle.
+pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
+    with_uia(move |uia| {
+        let cached = uia.probe.as_ref().filter(|(key, _)| *key == (start, end)).map(|(_, range)| range.clone());
+        let range = match cached {
+            Some(range) => range,
+            None => {
+                let field = uia.target.as_ref()?;
+                let document = unsafe { field.text.DocumentRange() }.ok()?;
+                let length = unsafe { document.GetText(-1) }.ok()?.len();
+                let anchors = anchors(&document, &field.text, length);
+                let range = first_character(&ranges::point_at(nearest(&anchors, start)?, start)?)?;
+                uia.probe = Some(((start, end), range.clone()));
+                range
+            }
+        };
+        range_rects(&range).into_iter().next().map(logical)
+    })
+    .flatten()
+}
+
+// ---------------------------------------------------------------------------
+// Not implemented yet (plan, steps 3–4).
 
 /// UI Automation needs no permission on Windows.
 pub fn accessibility_status() -> bool {
@@ -748,13 +887,6 @@ pub fn accessibility_status() -> bool {
 }
 pub fn open_accessibility_settings() -> Result<(), String> {
     Ok(())
-}
-pub fn make_overlay_panel(_window: *mut c_void) {}
-pub fn set_overlay_keyable(_window: *mut c_void, _keyable: bool) {}
-pub fn set_window_shadow(_window: *mut c_void) {}
-pub fn raise_panel_level(_window: *mut c_void) {}
-pub fn overlay_panel_state(_window: *mut c_void) -> String {
-    String::new()
 }
 pub fn set_status_dot(_dot: Option<StatusDot>) {}
 pub fn replace_range(
@@ -765,12 +897,6 @@ pub fn replace_range(
     _replacement: &str,
 ) -> Result<(), String> {
     Err("Text replacement is not implemented on Windows yet".into())
-}
-pub fn span_rects(_spans: &[(usize, usize, &str)], _clip: &Rect) -> Vec<Vec<Rect>> {
-    Vec::new()
-}
-pub fn probe_rect(_start: usize, _end: usize) -> Option<Rect> {
-    None
 }
 pub fn start_scroll_watch() {}
 pub fn set_click_target(_rect: Option<Rect>) {}

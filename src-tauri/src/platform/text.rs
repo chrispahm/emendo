@@ -64,9 +64,12 @@ pub fn whole_paragraphs(window: &str, window_start: usize, field_length: usize) 
     })
 }
 
+/// How far around its expected position a suggestion's text is searched for
+/// when the field's text moved (UTF-16 units).
+pub const RELOCATE_WINDOW: usize = 600;
+
 /// Offset of the occurrence of `needle` in `window` (which starts at
 /// `window_start`) closest to `expected`, in UTF-16 units.
-#[cfg_attr(windows, allow(dead_code))] // Windows underlines: plan, step 2.
 pub fn nearest_occurrence(window: &str, window_start: usize, needle: &str, expected: usize) -> Option<usize> {
     if needle.is_empty() {
         return None;
@@ -75,6 +78,26 @@ pub fn nearest_occurrence(window: &str, window_start: usize, needle: &str, expec
         .match_indices(needle)
         .map(|(byte, _)| window_start + window[..byte].encode_utf16().count())
         .min_by_key(|start| start.abs_diff(expected))
+}
+
+/// Where `text` actually is in the field (`units`, its whole text): at
+/// `start` if it still reads so, else the nearest occurrence around it.
+/// Underlines must never land on other text.
+#[cfg_attr(not(windows), allow(dead_code))] // macOS reads ranges instead (`locate`).
+pub fn relocate(units: &[u16], start: usize, text: &str) -> Option<usize> {
+    let needle: Vec<u16> = text.encode_utf16().collect();
+    if needle.is_empty() {
+        return None;
+    }
+    if units.get(start..start + needle.len()) == Some(&needle[..]) {
+        return Some(start);
+    }
+    let from = start.saturating_sub(RELOCATE_WINDOW).min(units.len());
+    let to = (start + needle.len() + RELOCATE_WINDOW).min(units.len());
+    // A window edge inside an emoji becomes one U+FFFD: still one unit, so
+    // the offsets stay right.
+    let window = String::from_utf16_lossy(&units[from..to]);
+    nearest_occurrence(&window, from, text, start)
 }
 
 /// Whether a field label, placeholder or id names a user name, e-mail address,
@@ -93,7 +116,21 @@ pub fn login_label(label: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{login_label, nearest_occurrence, paragraph_around, utf16_slice, whole_paragraphs};
+    use super::{login_label, nearest_occurrence, paragraph_around, relocate, utf16_slice, whole_paragraphs};
+
+    #[test]
+    fn relocates_a_span_whose_text_moved() {
+        let units: Vec<u16> = "Ein 😀 Fehlre hier, noch ein Fehlre.".encode_utf16().collect();
+        // Still where it was.
+        assert_eq!(relocate(&units, 7, "Fehlre"), Some(7));
+        // Two units inserted before it: found again nearby.
+        assert_eq!(relocate(&units, 5, "Fehlre"), Some(7));
+        // The nearest of two occurrences.
+        assert_eq!(relocate(&units, 27, "Fehlre"), Some(29));
+        assert_eq!(relocate(&units, 7, "fehlt"), None);
+        assert_eq!(relocate(&units, 100, "Fehlre"), Some(29));
+        assert_eq!(relocate(&units, 7, ""), None);
+    }
 
     #[test]
     fn relocates_to_the_nearest_occurrence() {
