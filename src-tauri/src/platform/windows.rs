@@ -15,6 +15,7 @@
 mod panels;
 mod paragraphs;
 mod ranges;
+mod replace;
 mod word;
 
 pub use panels::{make_overlay_panel, overlay_panel_state, raise_panel_level, set_overlay_keyable, set_window_shadow};
@@ -100,6 +101,8 @@ struct Field {
     text: IUIAutomationTextPattern,
     /// Word: the document's window, which names its paragraph table.
     word: Option<isize>,
+    /// Its top-level window (Chromium's elements have none of their own).
+    window: isize,
 }
 
 impl Uia {
@@ -617,7 +620,7 @@ fn snapshot(element: &IUIAutomationElement, documents: &mut word::Documents) -> 
             visible: reading.visible,
             visible_text: reading.visible_text,
         };
-        Some((Field { element: element.clone(), text: pattern, word: word_window }, snapshot))
+        Some((Field { element: element.clone(), text: pattern, word: word_window, window: window.0 as isize }, snapshot))
     }
 }
 
@@ -950,7 +953,29 @@ pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
 }
 
 // ---------------------------------------------------------------------------
-// Not implemented yet (plan, steps 3–4).
+// Applying suggestions
+
+/// Replaces `start..end` (UTF-16, relative to the segment) inside the segment
+/// `segment_text`, which must currently sit at `segment_start` in the
+/// remembered field. Nothing is written unless the segment is still exactly
+/// as checked (`replace.rs`).
+pub fn replace_range(
+    segment_start: usize,
+    segment_text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> Result<(), String> {
+    let segment: Vec<u16> = segment_text.encode_utf16().collect();
+    if start > end || end > segment.len() {
+        return Err(t("fix.invalid_range"));
+    }
+    let edit = replace::Edit { segment_start, segment, start, end, replacement: replacement.to_string() };
+    with_uia(move |uia| replace::replace(uia, &edit)).unwrap_or_else(|| Err(t("fix.field_gone")))
+}
+
+// ---------------------------------------------------------------------------
+// Not implemented yet (plan, step 4.4).
 
 /// UI Automation needs no permission on Windows.
 pub fn accessibility_status() -> bool {
@@ -960,15 +985,6 @@ pub fn open_accessibility_settings() -> Result<(), String> {
     Ok(())
 }
 pub fn set_status_dot(_dot: Option<StatusDot>) {}
-pub fn replace_range(
-    _segment_start: usize,
-    _segment_text: &str,
-    _start: usize,
-    _end: usize,
-    _replacement: &str,
-) -> Result<(), String> {
-    Err("Text replacement is not implemented on Windows yet".into())
-}
 pub fn start_scroll_watch() {}
 pub fn set_click_target(_rect: Option<Rect>) {}
 pub fn take_handle_click() -> bool {

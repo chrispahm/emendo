@@ -112,7 +112,7 @@ impl Documents {
 }
 
 /// The point at the end of `range`.
-fn end_point(range: &IUIAutomationTextRange) -> Option<IUIAutomationTextRange> {
+pub fn end_point(range: &IUIAutomationTextRange) -> Option<IUIAutomationTextRange> {
     unsafe {
         let point = range.Clone().ok()?;
         point.MoveEndpointByRange(TextPatternRangeEndpoint_Start, &point, TextPatternRangeEndpoint_End).ok()?;
