@@ -12,6 +12,7 @@ use windows::Win32::UI::Accessibility::{
 };
 
 /// A point in the text (a degenerate range) at a known UTF-16 offset.
+#[derive(Clone)]
 pub struct Anchor {
     pub offset: usize,
     pub point: IUIAutomationTextRange,

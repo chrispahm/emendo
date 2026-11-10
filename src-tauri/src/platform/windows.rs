@@ -13,7 +13,9 @@
 //! (monitors with different scaling) are still to do (plan, step 5).
 
 mod panels;
+mod paragraphs;
 mod ranges;
+mod word;
 
 pub use panels::{make_overlay_panel, overlay_panel_state, raise_panel_level, set_overlay_keyable, set_window_shadow};
 use ranges::{nearest, range_between, start_point, Anchor};
@@ -89,11 +91,22 @@ struct Uia {
     /// The span `probe_rect` watches (start, end) and the range of its first
     /// character: asked every 50 ms, so it is located once, not every time.
     probe: Option<((usize, usize), IUIAutomationTextRange)>,
+    /// Paragraph tables of Word documents.
+    documents: word::Documents,
 }
 
 struct Field {
     element: IUIAutomationElement,
     text: IUIAutomationTextPattern,
+    /// Word: the document's window, which names its paragraph table.
+    word: Option<isize>,
+}
+
+impl Uia {
+    /// The remembered field's paragraph table, when it is a Word document.
+    fn word_table(&self, field: &Field) -> Option<&paragraphs::Paragraphs<IUIAutomationTextRange>> {
+        self.documents.table(field.word?)
+    }
 }
 
 thread_local! {
@@ -507,18 +520,61 @@ fn root_window(element: &IUIAutomationElement) -> HWND {
     }
 }
 
-fn snapshot(element: &IUIAutomationElement) -> Option<(IUIAutomationTextPattern, FieldSnapshot)> {
+/// The parts of a `FieldSnapshot` that come from reading the text.
+struct Reading {
+    length: usize,
+    text: Option<String>,
+    caret: Option<usize>,
+    selection: Option<TextRange>,
+    selected_text: Option<String>,
+    paragraph: Option<Segment>,
+    visible: Option<TextRange>,
+    visible_text: Option<Segment>,
+}
+
+/// Reads a field whose whole text `GetText` returns; offsets per spec, section 3.
+fn read_whole(
+    document: &IUIAutomationTextRange,
+    pattern: &IUIAutomationTextPattern,
+    selected: Option<&IUIAutomationTextRange>,
+) -> Option<Reading> {
+    let all = range_text(document)?;
+    let length = all.encode_utf16().count();
+    // While the focus moves, Chromium can answer with the selection of
+    // the next field (seen: caret 70 in a 52-unit textarea): an offset
+    // beyond the text is not this field's.
+    let within = |offset: &usize| *offset <= length;
+    let caret = selected.and_then(|range| offset_of(document, range, TextPatternRangeEndpoint_Start)).filter(within);
+    let selection_end = selected.and_then(|range| offset_of(document, range, TextPatternRangeEndpoint_End)).filter(within);
+    let selection = caret
+        .zip(selection_end)
+        .filter(|(start, end)| end > start)
+        .map(|(start, end)| TextRange { start, end });
+    let selected_text = selection
+        .filter(|range| range.end - range.start <= SELECTION_LIMIT)
+        .and_then(|range| utf16_slice(&all, range.start, range.end - range.start));
+    let visible = visible_range(document, pattern);
+    let paragraph = caret.map(|caret| paragraph_around(&all, 0, caret));
+    let (text, visible_text) = if length <= FULL_TEXT_LIMIT {
+        (Some(all), None)
+    } else {
+        let visible_text = visible.and_then(|visible| {
+            let start = visible.start.saturating_sub(VISIBLE_MARGIN);
+            let end = (visible.end + VISIBLE_MARGIN).min(length).min(start + VISIBLE_LIMIT);
+            let window = utf16_slice(&all, start, end.checked_sub(start)?)?;
+            whole_paragraphs(&window, start, length)
+        });
+        (None, visible_text)
+    };
+    Some(Reading { length, text, caret, selection, selected_text, paragraph, visible, visible_text })
+}
+
+fn snapshot(element: &IUIAutomationElement, documents: &mut word::Documents) -> Option<(Field, FieldSnapshot)> {
     unsafe {
         if element.CurrentIsPassword().ok()?.as_bool() {
             return None;
         }
         let control_type = element.CurrentControlType().ok()?.0;
-        // Word reads in one paragraph at a time (its GetText is capped and can
-        // be cut at fields): the paragraph model is step 2 of the plan, until
-        // then Word documents are left alone.
-        if bstr_text(element.CurrentClassName()) == "_WwG" {
-            return None;
-        }
         // Fields without a TextPattern (WinForms) come with the EditMessages
         // model (plan, step 5).
         let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
@@ -527,49 +583,23 @@ fn snapshot(element: &IUIAutomationElement) -> Option<(IUIAutomationTextPattern,
             return None;
         }
         let pid = element.CurrentProcessId().ok()?;
-        let all = range_text(&document)?;
-        let length = all.encode_utf16().count();
         let selected = first_selection(&pattern);
-        // While the focus moves, Chromium can answer with the selection of
-        // the next field (seen: caret 70 in a 52-unit textarea): an offset
-        // beyond the text is not this field's.
-        let within = |offset: &usize| *offset <= length;
-        let caret = selected
-            .as_ref()
-            .and_then(|range| offset_of(&document, range, TextPatternRangeEndpoint_Start))
-            .filter(within);
-        let selection_end = selected
-            .as_ref()
-            .and_then(|range| offset_of(&document, range, TextPatternRangeEndpoint_End))
-            .filter(within);
-        let selected = selected.filter(|_| caret.is_some());
-        let selection = caret
-            .zip(selection_end)
-            .filter(|(start, end)| end > start)
-            .map(|(start, end)| TextRange { start, end });
-        let selected_text = selection
-            .filter(|range| range.end - range.start <= SELECTION_LIMIT)
-            .and_then(|range| utf16_slice(&all, range.start, range.end - range.start));
-        let visible = visible_range(&document, &pattern);
+        // Word (and Outlook's editor) is read one paragraph at a time: its
+        // GetText is capped and can be cut at fields (spec, finding 14).
+        let word_window = (bstr_text(element.CurrentClassName()) == "_WwG")
+            .then(|| element.CurrentNativeWindowHandle().ok())
+            .flatten()
+            .map(|window| window.0 as isize);
+        let reading = match word_window {
+            Some(window) => word::read(window, &pattern, &document, documents, selected.as_ref())?,
+            None => read_whole(&document, &pattern, selected.as_ref())?,
+        };
         let window = root_window(element);
         let element_rect = rect_from(element.CurrentBoundingRectangle().ok()?);
         // Chromium's element rectangles cover the whole content, however long.
         let bounds = window_rect(window)
             .and_then(|window| element_rect.intersect(&window))
             .unwrap_or(element_rect);
-        let (text, paragraph, visible_text) = if length <= FULL_TEXT_LIMIT {
-            let paragraph = caret.map(|caret| paragraph_around(&all, 0, caret));
-            (Some(all), paragraph, None)
-        } else {
-            let paragraph = caret.map(|caret| paragraph_around(&all, 0, caret));
-            let visible_text = visible.and_then(|visible| {
-                let start = visible.start.saturating_sub(VISIBLE_MARGIN);
-                let end = (visible.end + VISIBLE_MARGIN).min(length).min(start + VISIBLE_LIMIT);
-                let window = utf16_slice(&all, start, end.checked_sub(start)?)?;
-                whole_paragraphs(&window, start, length)
-            });
-            (None, paragraph, visible_text)
-        };
         let snapshot = FieldSnapshot {
             pid,
             window: window.0 as u64,
@@ -577,17 +607,17 @@ fn snapshot(element: &IUIAutomationElement) -> Option<(IUIAutomationTextPattern,
             secure: false,
             own_process: pid == std::process::id() as i32,
             bounds: logical(bounds),
-            caret_bounds: selected.as_ref().and_then(caret_bounds).map(logical),
-            length,
-            text,
-            caret,
-            selection,
-            selected_text,
-            paragraph,
-            visible,
-            visible_text,
+            caret_bounds: selected.as_ref().filter(|_| reading.caret.is_some()).and_then(caret_bounds).map(logical),
+            length: reading.length,
+            text: reading.text,
+            caret: reading.caret,
+            selection: reading.selection,
+            selected_text: reading.selected_text,
+            paragraph: reading.paragraph,
+            visible: reading.visible,
+            visible_text: reading.visible_text,
         };
-        Some((pattern, snapshot))
+        Some((Field { element: element.clone(), text: pattern, word: word_window }, snapshot))
     }
 }
 
@@ -613,8 +643,8 @@ fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
     if app_blocked(pid) {
         return Focus::None;
     }
-    match snapshot(&element) {
-        Some((text, snapshot)) => {
+    match snapshot(&element, &mut uia.documents) {
+        Some((field, snapshot)) => {
             TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
             panels::set_target_window(HWND(snapshot.window as *mut c_void));
             // A cached probe belongs to the field it was located in.
@@ -624,7 +654,7 @@ fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
             if !same_field {
                 uia.probe = None;
             }
-            uia.target = Some(Field { element, text });
+            uia.target = Some(field);
             Focus::Field(snapshot)
         }
         None => Focus::None,
@@ -664,7 +694,7 @@ pub fn start_monitor(
                 return;
             }
         };
-        UIA.with(|uia| *uia.borrow_mut() = Some(Uia { automation, target: None, probe: None }));
+        UIA.with(|uia| *uia.borrow_mut() = Some(Uia { automation, target: None, probe: None, documents: word::Documents::default() }));
         let (sender, jobs) = mpsc::channel::<Job>();
         let _ = UIA_THREAD.set(thread::current().id());
         let _ = JOBS.set(sender);
@@ -785,6 +815,10 @@ pub fn read_target_text() -> Result<String, String> {
         let field = uia.target.as_ref().ok_or_else(|| t("fix.no_field"))?;
         // The element must still be there (its window may have closed).
         unsafe { field.element.CurrentProcessId() }.map_err(|_| t("fix.field_gone"))?;
+        if field.word.is_some() {
+            let table = uia.word_table(field).ok_or_else(|| t("fix.unreadable"))?;
+            return Ok(String::from_utf16_lossy(&table.units()));
+        }
         let document = unsafe { field.text.DocumentRange() }.map_err(|_| t("fix.field_gone"))?;
         range_text(&document).ok_or_else(|| t("fix.unreadable"))
     })
@@ -817,6 +851,34 @@ fn anchors(document: &IUIAutomationTextRange, pattern: &IUIAutomationTextPattern
     anchors
 }
 
+/// The text of the remembered field and points of known offset in it.
+struct Located<'a> {
+    units: Vec<u16>,
+    anchors: Vec<Anchor>,
+    /// Word: anchors come from the paragraph table.
+    table: Option<&'a paragraphs::Paragraphs<IUIAutomationTextRange>>,
+}
+
+impl Located<'_> {
+    fn new<'a>(uia: &'a Uia, field: &Field) -> Option<Located<'a>> {
+        if field.word.is_some() {
+            let table = uia.word_table(field)?;
+            return Some(Located { units: table.units(), anchors: Vec::new(), table: Some(table) });
+        }
+        let document = unsafe { field.text.DocumentRange() }.ok()?;
+        let units: Vec<u16> = range_text(&document)?.encode_utf16().collect();
+        let anchors = anchors(&document, &field.text, units.len());
+        Some(Located { units, anchors, table: None })
+    }
+
+    fn anchor(&self, offset: usize) -> Option<Anchor> {
+        match self.table {
+            Some(table) => word::anchor(table, offset),
+            None => nearest(&self.anchors, offset).cloned(),
+        }
+    }
+}
+
 /// The range of the first character of `range`.
 fn first_character(range: &IUIAutomationTextRange) -> Option<IUIAutomationTextRange> {
     let character = start_point(range)?;
@@ -827,10 +889,7 @@ fn first_character(range: &IUIAutomationTextRange) -> Option<IUIAutomationTextRa
 fn locate_spans(uia: &mut Uia, spans: &[(usize, usize, String)], clip: &Rect) -> Vec<Vec<Rect>> {
     let empty = || vec![Vec::new(); spans.len()];
     let Some(field) = &uia.target else { return empty() };
-    let Ok(document) = (unsafe { field.text.DocumentRange() }) else { return empty() };
-    let Some(all) = range_text(&document) else { return empty() };
-    let units: Vec<u16> = all.encode_utf16().collect();
-    let anchors = anchors(&document, &field.text, units.len());
+    let Some(located) = Located::new(uia, field) else { return empty() };
     let mut probe = None;
     let rects = spans
         .iter()
@@ -838,9 +897,9 @@ fn locate_spans(uia: &mut Uia, spans: &[(usize, usize, String)], clip: &Rect) ->
             if end <= start {
                 return Vec::new();
             }
-            let Some(found) = relocate(&units, *start, text) else { return Vec::new() };
+            let Some(found) = relocate(&located.units, *start, text) else { return Vec::new() };
             let length = text.encode_utf16().count();
-            let Some(range) = nearest(&anchors, found).and_then(|anchor| range_between(anchor, found, found + length))
+            let Some(range) = located.anchor(found).and_then(|anchor| range_between(&anchor, found, found + length))
             else {
                 return Vec::new();
             };
@@ -879,10 +938,8 @@ pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
             Some(range) => range,
             None => {
                 let field = uia.target.as_ref()?;
-                let document = unsafe { field.text.DocumentRange() }.ok()?;
-                let length = unsafe { document.GetText(-1) }.ok()?.len();
-                let anchors = anchors(&document, &field.text, length);
-                let range = first_character(&ranges::point_at(nearest(&anchors, start)?, start)?)?;
+                let anchor = Located::new(uia, field)?.anchor(start)?;
+                let range = first_character(&ranges::point_at(&anchor, start)?)?;
                 uia.probe = Some(((start, end), range.clone()));
                 range
             }
