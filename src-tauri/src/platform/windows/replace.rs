@@ -1,6 +1,12 @@
 //! Applying a suggestion (plan, step 4.3; spec, section 5 and finding 11).
 //!
-//! The span is selected through UIA and checked to read the original text.
+//! Only what changes is written: the original and the replacement are
+//! compared word by word, and each changed part (a hunk) is replaced on its
+//! own, from the last to the first, so the offsets of the earlier ones stay
+//! valid. Retyping a whole rewritten paragraph would take Word seconds and
+//! lose the formatting, footnote marks and fields inside it.
+//!
+//! Each hunk is selected through UIA and checked to read the original text.
 //! Then classic edit controls (Win32 `Edit`, RichEdit: Notepad) get
 //! `EM_REPLACESEL`, which the system marshals across processes and which
 //! is undoable; everything else (Word, Chromium, Firefox, Qt) gets the
@@ -22,10 +28,10 @@ use windows::{
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
         UI::{
-            Accessibility::IUIAutomationTextRange,
+            Accessibility::{IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start},
             Input::KeyboardAndMouse::{
-                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY,
-                VK_DELETE, VK_RETURN, VK_TAB,
+                SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+                KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_DELETE, VK_RETURN, VK_TAB,
             },
             WindowsAndMessaging::{
                 GetClassNameW, GetForegroundWindow, IsWindow, SendMessageTimeoutW, SetForegroundWindow,
@@ -35,17 +41,19 @@ use windows::{
     },
 };
 
-use super::ranges::{point_at, range_between, start_point};
+use super::ranges::start_point;
 use super::word::{self, WordText};
 use super::{first_selection, offset_of, range_text, to_wide, Field, Located, Uia};
 use crate::i18n::t;
 use crate::platform::text::utf16_slice;
-use windows::Win32::UI::Accessibility::{TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start};
 
 /// `EM_REPLACESEL`.
 const EM_REPLACESEL: u32 = 0x00C2;
 /// Pause between checks while waiting for the app.
 const STEP: Duration = Duration::from_millis(25);
+/// Longest texts (in tokens) compared word by word; longer ones only lose
+/// their common start and end.
+const DIFF_LIMIT: usize = 2_000;
 
 /// One suggestion: in the segment `segment` (UTF-16) at `segment_start`,
 /// replace `start..end` (relative to the segment) by `replacement`.
@@ -57,22 +65,127 @@ pub struct Edit {
     pub replacement: String,
 }
 
+/// One changed part: `start..end` of the text (UTF-16) becomes `text`.
+#[derive(Debug, PartialEq)]
+pub struct Hunk {
+    pub start: usize,
+    pub end: usize,
+    pub text: Vec<u16>,
+}
+
 impl Edit {
-    fn span(&self) -> (usize, usize) {
-        (self.segment_start + self.start, self.segment_start + self.end)
+    /// The changed parts as absolute offsets in the field, first to last.
+    fn hunks(&self) -> Vec<Hunk> {
+        let replacement: Vec<u16> = self.replacement.encode_utf16().collect();
+        let offset = self.segment_start + self.start;
+        hunks(&self.segment[self.start..self.end], &replacement)
+            .into_iter()
+            .map(|hunk| Hunk { start: hunk.start + offset, end: hunk.end + offset, ..hunk })
+            .collect()
     }
-    fn original(&self) -> String {
-        String::from_utf16_lossy(&self.segment[self.start..self.end])
+}
+
+/// How a character counts for the word-by-word comparison.
+#[derive(PartialEq)]
+enum Class {
+    Word,
+    Space,
+    Other,
+}
+
+fn class(unit: u16) -> Class {
+    match char::from_u32(unit as u32) {
+        _ if (0xD800..0xE000).contains(&unit) => Class::Word,
+        Some(ch) if ch.is_alphanumeric() || ch == '\'' || ch == '’' || ch == '-' => Class::Word,
+        Some(' ' | '\t' | '\u{a0}' | '\u{202f}') => Class::Space,
+        _ => Class::Other,
     }
-    fn inserted(&self) -> usize {
-        self.replacement.encode_utf16().count()
+}
+
+/// Words, runs of spaces and single other characters (punctuation,
+/// paragraph marks), as UTF-16 ranges.
+fn tokens(text: &[u16]) -> Vec<(usize, usize)> {
+    let mut tokens: Vec<(usize, usize)> = Vec::new();
+    for (index, &unit) in text.iter().enumerate() {
+        let kind = class(unit);
+        match tokens.last_mut() {
+            Some(last) if kind != Class::Other && class(text[last.0]) == kind => last.1 = index + 1,
+            _ => tokens.push((index, index + 1)),
+        }
     }
-    fn new_segment(&self) -> String {
-        let mut next = self.segment[..self.start].to_vec();
-        next.extend(self.replacement.encode_utf16());
-        next.extend_from_slice(&self.segment[self.end..]);
-        String::from_utf16_lossy(&next)
+    tokens
+}
+
+/// Shrinks a hunk by what its old and new text have in common at the start
+/// and the end ("alles" → "Alles" writes only "A"), without splitting a
+/// surrogate pair.
+fn trimmed(old: &[u16], start: usize, end: usize, new: &[u16]) -> Hunk {
+    let (from, to) = (&old[start..end], new);
+    let mut prefix = from.iter().zip(to).take_while(|(a, b)| a == b).count();
+    while prefix > 0 && (0xD800..0xDC00).contains(&from[prefix - 1]) {
+        prefix -= 1;
     }
+    let mut suffix =
+        from[prefix..].iter().rev().zip(to[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    while suffix > 0 && (0xDC00..0xE000).contains(&from[from.len() - suffix]) {
+        suffix -= 1;
+    }
+    Hunk { start: start + prefix, end: end - suffix, text: to[prefix..to.len() - suffix].to_vec() }
+}
+
+/// The changed parts that turn `old` into `new`, first to last, with offsets
+/// in `old`: a longest common subsequence of tokens, each run of changed
+/// tokens one hunk.
+pub fn hunks(old: &[u16], new: &[u16]) -> Vec<Hunk> {
+    if old == new {
+        return Vec::new();
+    }
+    let (a, b) = (tokens(old), tokens(new));
+    let token = |text: &[u16], (start, end): (usize, usize)| text[start..end].to_vec();
+    let (a_text, b_text): (Vec<Vec<u16>>, Vec<Vec<u16>>) =
+        (a.iter().map(|t| token(old, *t)).collect(), b.iter().map(|t| token(new, *t)).collect());
+    if a.len() > DIFF_LIMIT || b.len() > DIFF_LIMIT {
+        return vec![trimmed(old, 0, old.len(), new)];
+    }
+    // lengths[i][j]: common subsequence of a[i..] and b[j..].
+    let width = b.len() + 1;
+    let mut lengths = vec![0u16; (a.len() + 1) * width];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lengths[i * width + j] = if a_text[i] == b_text[j] {
+                lengths[(i + 1) * width + j + 1] + 1
+            } else {
+                lengths[(i + 1) * width + j].max(lengths[i * width + j + 1])
+            };
+        }
+    }
+    let position = |tokens: &[(usize, usize)], index: usize, length: usize| tokens.get(index).map_or(length, |t| t.0);
+    let mut result = Vec::new();
+    let (mut i, mut j) = (0, 0);
+    let mut open: Option<(usize, usize)> = None;
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a_text[i] == b_text[j] {
+            if let Some((from_a, from_b)) = open.take() {
+                let (start, end) = (position(&a, from_a, old.len()), position(&a, i, old.len()));
+                let text = &new[position(&b, from_b, new.len())..position(&b, j, new.len())];
+                result.push(trimmed(old, start, end, text));
+            }
+            i += 1;
+            j += 1;
+            continue;
+        }
+        open.get_or_insert((i, j));
+        if j < b.len() && (i == a.len() || lengths[i * width + j + 1] >= lengths[(i + 1) * width + j]) {
+            j += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if let Some((from_a, from_b)) = open {
+        let start = position(&a, from_a, old.len());
+        result.push(trimmed(old, start, old.len(), &new[position(&b, from_b, new.len())..]));
+    }
+    result
 }
 
 /// Tries `check` up to `attempts` times, `STEP` apart.
@@ -83,6 +196,17 @@ fn soon(attempts: usize, mut check: impl FnMut() -> bool) -> bool {
         }
         check()
     })
+}
+
+/// How long the app may take to show typed text: Word needs about a
+/// millisecond per character.
+fn typing_attempts(units: usize) -> usize {
+    40 + units / 8
+}
+
+/// How long `replace` may take for a replacement of `units` UTF-16 units.
+pub fn job_timeout(units: usize) -> Duration {
+    Duration::from_secs(3) + STEP * typing_attempts(units) as u32
 }
 
 /// Where a selection ends up after `span` (start, end) was replaced by
@@ -100,14 +224,15 @@ pub fn shift_selection(selection: (usize, usize), span: (usize, usize), inserted
 }
 
 /// `start..start + length` of the remembered field, read now (not from the
-/// last poll). Word: from the start of the paragraph that contains `start`,
-/// which no edit at or after `start` moves.
+/// last poll). Word: the visible text (without tracked deletions) of the
+/// paragraphs as they are now, from the one that holds `start`, which no edit
+/// at or after `start` moves.
 fn read_span(uia: &Uia, field: &Field, start: usize, length: usize) -> Option<String> {
-    if field.word.is_some() {
-        let anchor = word::anchor(uia.word_table(field)?, start)?;
-        return range_text(&range_between(&anchor, start, start + length)?);
-    }
     let document = unsafe { field.text.DocumentRange() }.ok()?;
+    if field.word.is_some() {
+        let provider = WordText { document: &document };
+        return word::read_fresh(uia.word_table(field)?, &provider, start, length);
+    }
     utf16_slice(&range_text(&document)?, start, length)
 }
 
@@ -128,32 +253,20 @@ fn selection_offsets(uia: &Uia, field: &Field) -> Option<(usize, usize)> {
     ))
 }
 
-/// The point at `offset` after the edit. Word's table still has the offsets
-/// from before it: a paragraph start after the replaced span has moved by the
-/// length difference (its range followed the edit).
-fn point_after(uia: &Uia, field: &Field, offset: usize, edit: &Edit) -> Option<IUIAutomationTextRange> {
-    let (span_start, span_end) = edit.span();
+/// The point at `offset` after the edit. Word's table still has the text from
+/// before it: before the segment it is right, from the segment's paragraph on
+/// the paragraphs are read as they are now.
+fn point_after(uia: &Uia, field: &Field, offset: usize, segment_start: usize) -> Option<IUIAutomationTextRange> {
     if field.word.is_none() {
-        return point_at(&Located::new(uia, field)?.anchor(offset)?, offset);
+        return Located::new(uia, field)?.point(offset);
     }
     let table = uia.word_table(field)?;
-    let inserted = edit.inserted();
-    let before = if offset <= span_start {
-        offset
-    } else if offset >= span_start + inserted {
-        offset + (span_end - span_start) - inserted
-    } else {
-        span_start
-    };
-    let mut anchor = word::anchor(table, before)?;
-    if anchor.offset > span_start {
-        if anchor.offset >= span_end {
-            anchor.offset = anchor.offset + inserted - (span_end - span_start);
-        } else {
-            anchor = word::anchor(table, span_start)?;
-        }
+    let index = table.index_at(segment_start)?;
+    if offset < table.start(index) {
+        return word::point(table, offset);
     }
-    point_at(&anchor, offset)
+    let document = unsafe { field.text.DocumentRange() }.ok()?;
+    word::point_fresh(table, &WordText { document: &document }, segment_start, offset)
 }
 
 /// The window handle of a classic edit control (Win32 `Edit`, RichEdit).
@@ -165,7 +278,7 @@ fn edit_window(field: &Field) -> Option<HWND> {
     (class == "edit" || class.starts_with("richedit")).then_some(window)
 }
 
-fn key(virtual_key: VIRTUAL_KEY, scan: u16, flags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS) -> INPUT {
+fn key(virtual_key: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: virtual_key, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
@@ -175,9 +288,7 @@ fn key(virtual_key: VIRTUAL_KEY, scan: u16, flags: windows::Win32::UI::Input::Ke
 /// The key events that type `text` over the selection: Delete for nothing,
 /// Enter and Tab as keys, everything else as Unicode characters.
 pub fn key_events(text: &str) -> Vec<INPUT> {
-    let press = |virtual_key: VIRTUAL_KEY| {
-        [key(virtual_key, 0, Default::default()), key(virtual_key, 0, KEYEVENTF_KEYUP)]
-    };
+    let press = |virtual_key: VIRTUAL_KEY| [key(virtual_key, 0, Default::default()), key(virtual_key, 0, KEYEVENTF_KEYUP)];
     if text.is_empty() {
         return press(VK_DELETE).to_vec();
     }
@@ -219,6 +330,76 @@ fn focus_field(uia: &Uia, field: &Field) -> bool {
     })
 }
 
+/// Replaces one hunk, whose text is `original`, and waits until the segment
+/// reads `expected` (the segment with this hunk and the later ones applied).
+/// Returns how.
+fn apply_hunk(
+    uia: &Uia,
+    field: &Field,
+    segment_start: usize,
+    hunk: &Hunk,
+    original: &str,
+    expected: &[u16],
+) -> Result<&'static str, String> {
+    let located = Located::new(uia, field).ok_or_else(|| t("fix.not_found"))?;
+    // Word: the texts compared leave out tracked deletions.
+    let range = located
+        .range(hunk.start, hunk.end)
+        .filter(|range| located.text(range).as_deref() == Some(original))
+        .ok_or_else(|| t("fix.not_found"))?;
+    let selected = unsafe { range.Select() }.is_ok()
+        && soon(8, || {
+            first_selection(&field.text).and_then(|selection| located.text(&selection)).as_deref() == Some(original)
+        });
+    if !selected {
+        return Err(t("fix.no_selection"));
+    }
+    let text = String::from_utf16_lossy(&hunk.text);
+    let expected = String::from_utf16_lossy(expected);
+    let expected_length = expected.encode_utf16().count();
+    let arrived = |attempts| {
+        soon(attempts, || read_span(uia, field, segment_start, expected_length).as_deref() == Some(expected.as_str()))
+    };
+    if let Some(window) = edit_window(field) {
+        let wide = to_wide(&text);
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                window,
+                EM_REPLACESEL,
+                WPARAM(1),
+                LPARAM(PCWSTR(wide.as_ptr()).0 as isize),
+                SMTO_ABORTIFHUNG,
+                1000,
+                None,
+            )
+        };
+        if sent.0 != 0 && arrived(8) {
+            return Ok("message");
+        }
+        if read_span(uia, field, hunk.start, hunk.end - hunk.start).as_deref() != Some(original) {
+            return Err(t("fix.changed_during"));
+        }
+    }
+    // The app handles the typed keys asynchronously.
+    let typed = type_text(&text);
+    if typed && arrived(typing_attempts(hunk.text.len())) {
+        return Ok("typed");
+    }
+    // What the app made of it, around the first difference (local log only).
+    let read = read_span(uia, field, segment_start, expected_length + 40).unwrap_or_default();
+    let (want, got): (Vec<char>, Vec<char>) = (expected.chars().collect(), read.chars().collect());
+    let first = want.iter().zip(&got).take_while(|(a, b)| a == b).count();
+    let excerpt = |chars: &[char]| chars[first.saturating_sub(20).min(chars.len())..(first + 20).min(chars.len())].iter().collect::<String>();
+    log!(
+        "[emendo] replace-mismatch typed={typed} part={:?}→{:?} at={first} expected={:?} read={:?}",
+        original,
+        text,
+        excerpt(&want),
+        excerpt(&got)
+    );
+    Err(t("fix.rejected"))
+}
+
 pub fn replace(uia: &mut Uia, edit: &Edit) -> Result<(), String> {
     let started = Instant::now();
     let field = uia.target.as_ref().ok_or_else(|| t("fix.no_field"))?;
@@ -229,64 +410,31 @@ pub fn replace(uia: &mut Uia, edit: &Edit) -> Result<(), String> {
     if !soon(12, || read_span(uia, field, edit.segment_start, edit.segment.len()).as_deref() == Some(&segment_text)) {
         return Err(t("fix.changed_before"));
     }
+    let hunks = edit.hunks();
+    if hunks.is_empty() {
+        return Ok(());
+    }
     if !focus_field(uia, field) {
         return Err(t("fix.click_back"));
     }
     let caret = selection_offsets(uia, field);
-    let (span_start, span_end) = edit.span();
-    let original = edit.original();
-    let span = Located::new(uia, field)
-        .and_then(|located| range_between(&located.anchor(span_start)?, span_start, span_end))
-        .filter(|range| range_text(range).as_deref() == Some(original.as_str()))
-        .ok_or_else(|| t("fix.not_found"))?;
-    let selected = unsafe { span.Select() }.is_ok()
-        && soon(8, || {
-            first_selection(&field.text).and_then(|selection| range_text(&selection)).as_deref() == Some(original.as_str())
-        });
-    if !selected {
-        return Err(t("fix.no_selection"));
+    let mut expected = edit.segment.clone();
+    let mut how = "";
+    for hunk in hunks.iter().rev() {
+        let (start, end) = (hunk.start - edit.segment_start, hunk.end - edit.segment_start);
+        // Later hunks are applied already; this part still reads as checked.
+        let original = String::from_utf16_lossy(&edit.segment[start..end]);
+        expected.splice(start..end, hunk.text.iter().copied());
+        how = apply_hunk(uia, field, edit.segment_start, hunk, &original, &expected)?;
     }
-
-    let new_segment = edit.new_segment();
-    let new_length = new_segment.encode_utf16().count();
-    let arrived = |attempts| {
-        soon(attempts, || read_span(uia, field, edit.segment_start, new_length).as_deref() == Some(new_segment.as_str()))
-    };
-    let mut how = "typed";
-    let mut done = false;
-    if let Some(window) = edit_window(field) {
-        let text = to_wide(&edit.replacement);
-        let sent = unsafe {
-            SendMessageTimeoutW(
-                window,
-                EM_REPLACESEL,
-                WPARAM(1),
-                LPARAM(PCWSTR(text.as_ptr()).0 as isize),
-                SMTO_ABORTIFHUNG,
-                1000,
-                None,
-            )
-        };
-        done = sent.0 != 0 && arrived(8);
-        how = "message";
-    }
-    if !done {
-        if how == "message" && read_span(uia, field, edit.segment_start, edit.segment.len()).as_deref() != Some(&segment_text) {
-            return Err(t("fix.changed_during"));
+    // Put the caret back where the user was (shifted by the length changes)
+    // instead of after the last replaced part.
+    if let Some(mut caret) = caret {
+        for hunk in hunks.iter().rev() {
+            caret = shift_selection(caret, (hunk.start, hunk.end), hunk.text.len());
         }
-        // The app handles the typed keys asynchronously.
-        done = type_text(&edit.replacement) && arrived(40);
-        how = "typed";
-    }
-    if !done {
-        return Err(t("fix.rejected"));
-    }
-    // Put the caret back where the user was (shifted by the length change)
-    // instead of after the replaced span.
-    if let Some(caret) = caret {
-        let (start, end) = shift_selection(caret, (span_start, span_end), edit.inserted());
-        let restored = point_after(uia, field, start, edit).and_then(|from| {
-            let to = point_after(uia, field, end, edit)?;
+        let restored = point_after(uia, field, caret.0, edit.segment_start).and_then(|from| {
+            let to = point_after(uia, field, caret.1, edit.segment_start)?;
             unsafe { from.MoveEndpointByRange(TextPatternRangeEndpoint_End, &to, TextPatternRangeEndpoint_Start) }.ok()?;
             unsafe { from.Select() }.ok()
         });
@@ -294,13 +442,103 @@ pub fn replace(uia: &mut Uia, edit: &Edit) -> Result<(), String> {
             log!("[emendo] replace caret-not-restored");
         }
     }
-    log!("[emendo] replace-{how} verified after {:?}", started.elapsed());
+    let written: usize = hunks.iter().map(|hunk| hunk.text.len()).sum();
+    log!(
+        "[emendo] replace-{how} verified after {:?} parts={} written={written} of {}",
+        started.elapsed(),
+        hunks.len(),
+        edit.replacement.encode_utf16().count()
+    );
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    /// Applies hunks (last first) to `old`.
+    fn apply(old: &str, hunks: &[Hunk]) -> String {
+        let mut text = units(old);
+        for hunk in hunks.iter().rev() {
+            text.splice(hunk.start..hunk.end, hunk.text.iter().copied());
+        }
+        String::from_utf16_lossy(&text)
+    }
+
+    fn check(old: &str, new: &str) -> Vec<(String, String)> {
+        let found = hunks(&units(old), &units(new));
+        assert_eq!(apply(old, &found), new, "hunks of {old:?} → {new:?}");
+        let old = units(old);
+        found
+            .iter()
+            .map(|hunk| (String::from_utf16_lossy(&old[hunk.start..hunk.end]), String::from_utf16_lossy(&hunk.text)))
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn writes_only_what_changes() {
+        assert_eq!(check("alles", "Alles"), pairs(&[("a", "A")]));
+        // One hunk: the comma is right after the changed word.
+        assert_eq!(check("moin alles klar bei dir?", "Moin, alles klar bei dir?"), pairs(&[("moin", "Moin,")]));
+        assert_eq!(check("Das ist ein Tset.", "Das ist ein Test."), pairs(&[("se", "es")]));
+        assert!(check("gleich", "gleich").is_empty());
+    }
+
+    #[test]
+    fn rewritten_paragraphs_keep_their_unchanged_parts() {
+        let old = "Der Anteil stieg in 2021 deutlich.\rIm Jahr 2024 sank er wieder, weil die Preise stiegen.";
+        let new = "Der Anteil stieg 2021 deutlich.\rIm Jahr 2024 sank er wieder, da die Preise stiegen.";
+        let found = check(old, new);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], ("in ".to_string(), "".to_string()));
+        assert_eq!(found[1], ("weil".to_string(), "da".to_string()));
+    }
+
+    #[test]
+    fn insertions_deletions_and_whole_replacements() {
+        assert_eq!(check("ab", ""), pairs(&[("ab", "")]));
+        assert_eq!(check("", "neu"), pairs(&[("", "neu")]));
+        assert_eq!(check("eins drei", "eins zwei drei"), pairs(&[("", "zwei ")]));
+        check("ganz anders", "völlig verschieden geschrieben");
+    }
+
+    #[test]
+    fn study_paragraph() {
+        let old = "Nach Angaben der AMI lag der Import-Anteil bei Öko-Eier in 2023/24 bei lediglich 13 Prozent. \
+Ökologisch gehaltene Hennen halten an allen deutschen Legehennen einen Anteil von annähernd 14 Prozent (AMI 2025a).\r";
+        let new = "Nach Angaben der AMI lag der Import-Anteil bei Öko-Eiern 2023/24 bei lediglich 13 Prozent. \
+Ökologisch gehaltene Hennen haben an allen deutschen Legehennen einen Anteil von annähernd 14 Prozent (AMI 2025a).\r";
+        assert_eq!(check(old, new), pairs(&[("", "n"), ("in ", ""), ("lt", "b")]));
+    }
+
+    #[test]
+    fn surrogate_pairs_stay_whole() {
+        // 😀 and 😃 share their first unit: it must not be left behind alone.
+        let found = hunks(&units("ja 😀"), &units("ja 😃"));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].end - found[0].start, 2);
+        assert_eq!(apply("ja 😀", &found), "ja 😃");
+    }
+
+    #[test]
+    fn edit_hunks_are_absolute() {
+        let edit = Edit {
+            segment_start: 100,
+            segment: units("Das ist ein Tset."),
+            start: 12,
+            end: 16,
+            replacement: "Test".into(),
+        };
+        assert_eq!(edit.hunks(), vec![Hunk { start: 113, end: 115, text: units("es") }]);
+    }
 
     #[test]
     fn selection_moves_with_the_edit() {
@@ -313,7 +551,7 @@ mod tests {
         assert_eq!(shift_selection((6, 9), (5, 8), 2), (7, 7));
     }
 
-    fn units(events: &[INPUT]) -> Vec<(u16, u16, bool)> {
+    fn events(events: &[INPUT]) -> Vec<(u16, u16, bool)> {
         events
             .iter()
             .map(|event| unsafe {
@@ -325,27 +563,13 @@ mod tests {
 
     #[test]
     fn types_characters_and_keys() {
-        assert_eq!(units(&key_events("")), [(VK_DELETE.0, 0, false), (VK_DELETE.0, 0, true)]);
-        assert_eq!(units(&key_events("ä")), [(0, 0xE4, false), (0, 0xE4, true)]);
+        assert_eq!(events(&key_events("")), [(VK_DELETE.0, 0, false), (VK_DELETE.0, 0, true)]);
+        assert_eq!(events(&key_events("ä")), [(0, 0xE4, false), (0, 0xE4, true)]);
         // A surrogate pair is two Unicode events, Enter a key.
-        let events = units(&key_events("😀\r\n"));
-        assert_eq!(events.len(), 6);
-        assert_eq!(events[0], (0, 0xD83D, false));
-        assert_eq!(events[2], (0, 0xDE00, false));
-        assert_eq!(events[4], (VK_RETURN.0, 0, false));
-    }
-
-    #[test]
-    fn edit_builds_the_new_segment() {
-        let edit = Edit {
-            segment_start: 100,
-            segment: "Das ist ein Tset.".encode_utf16().collect(),
-            start: 12,
-            end: 16,
-            replacement: "Test".into(),
-        };
-        assert_eq!(edit.span(), (112, 116));
-        assert_eq!(edit.original(), "Tset");
-        assert_eq!(edit.new_segment(), "Das ist ein Test.");
+        let typed = events(&key_events("😀\r\n"));
+        assert_eq!(typed.len(), 6);
+        assert_eq!(typed[0], (0, 0xD83D, false));
+        assert_eq!(typed[2], (0, 0xDE00, false));
+        assert_eq!(typed[4], (VK_RETURN.0, 0, false));
     }
 }

@@ -6,17 +6,30 @@
 //! pages). Until it is complete the document is not reported. Each poll then
 //! re-reads the caret's paragraph and the paragraphs on screen, and a few more
 //! in turn (`SWEEP_BUDGET`), and patches the table where they changed.
+//!
+//! Tracked deletions: `AnnotationTypes` of a whole paragraph lists every
+//! annotation in it (0.6 ms); only a paragraph that contains a
+//! `DeletionChange` is gone through by format runs (about 3 ms per run), which
+//! separate the deleted text exactly (2026-11-11, 17 of 705 paragraphs).
 
 use std::cmp::Ordering;
+use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use windows::Win32::UI::Accessibility::{
-    IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
-    TextUnit_Paragraph,
+use windows::Win32::{
+    System::{
+        Com::SAFEARRAY,
+        Ole::{SafeArrayAccessData, SafeArrayGetLBound, SafeArrayGetUBound, SafeArrayUnaccessData},
+        Variant::{VariantClear, VT_ARRAY, VT_EMPTY, VT_I4},
+    },
+    UI::Accessibility::{
+        IUIAutomationTextPattern, IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start,
+        TextUnit_Format, TextUnit_Paragraph, UIA_AnnotationTypesAttributeId,
+    },
 };
 
-use super::paragraphs::{Paragraphs, Provider};
-use super::ranges::{start_point, Anchor};
+use super::paragraphs::{Paragraphs, Provider, Text};
+use super::ranges::{point_at, range_between, start_point, Anchor};
 use super::Reading;
 use crate::platform::text::{paragraph_around, whole_paragraphs, FULL_TEXT_LIMIT, VISIBLE_LIMIT, VISIBLE_MARGIN};
 use crate::platform::{TextRange, SELECTION_LIMIT};
@@ -28,8 +41,111 @@ const SWEEP_BUDGET: Duration = Duration::from_millis(5);
 /// Tables kept for documents that lost the focus, so switching between
 /// documents does not rebuild them.
 const KEPT_DOCUMENTS: usize = 4;
+/// UIA's `AnnotationType_DeletionChange`: a tracked deletion.
+const DELETION_CHANGE: i32 = 60012;
+/// Format runs gone through in one paragraph at most.
+const RUN_LIMIT: usize = 2_000;
+/// Paragraphs read after an edit to find a text or a point at most.
+const FRESH_LIMIT: usize = 50;
 
-type Table = Paragraphs<IUIAutomationTextRange>;
+pub type Table = Paragraphs<IUIAutomationTextRange>;
+
+/// The ints of a one-dimensional SAFEARRAY (owned by its VARIANT).
+unsafe fn ints(array: *mut SAFEARRAY) -> Vec<i32> {
+    let mut values = Vec::new();
+    if array.is_null() {
+        return values;
+    }
+    if let (Ok(lower), Ok(upper)) = (SafeArrayGetLBound(array, 1), SafeArrayGetUBound(array, 1)) {
+        let mut data: *mut c_void = std::ptr::null_mut();
+        if upper >= lower && SafeArrayAccessData(array, &mut data).is_ok() {
+            values.extend_from_slice(std::slice::from_raw_parts(data as *const i32, (upper - lower + 1) as usize));
+            let _ = SafeArrayUnaccessData(array);
+        }
+    }
+    values
+}
+
+/// The annotation types of `range`; `None` when they vary across it (or
+/// cannot be read).
+fn annotation_types(range: &IUIAutomationTextRange) -> Option<Vec<i32>> {
+    unsafe {
+        let mut value = range.GetAttributeValue(UIA_AnnotationTypesAttributeId).ok()?;
+        let inner = &value.Anonymous.Anonymous;
+        let types = if inner.vt == VT_EMPTY {
+            Some(Vec::new())
+        } else if inner.vt.0 == VT_ARRAY.0 | VT_I4.0 {
+            Some(ints(inner.Anonymous.parray))
+        } else {
+            None
+        };
+        let _ = VariantClear(&mut value);
+        types
+    }
+}
+
+/// The tracked deletions in `range` (raw offsets), found by format runs.
+/// `None` when the runs do not add up to the text.
+fn deleted_runs(range: &IUIAutomationTextRange, length: usize) -> Option<Vec<(usize, usize)>> {
+    let mut point = start_point(range)?;
+    let mut at = 0;
+    let mut deleted: Vec<(usize, usize)> = Vec::new();
+    for _ in 0..RUN_LIMIT {
+        unsafe {
+            if point.CompareEndpoints(TextPatternRangeEndpoint_Start, range, TextPatternRangeEndpoint_End).ok()? >= 0 {
+                break;
+            }
+            let run = point.Clone().ok()?;
+            if run.MoveEndpointByUnit(TextPatternRangeEndpoint_End, TextUnit_Format, 1).ok()? == 0 {
+                break;
+            }
+            if run.CompareEndpoints(TextPatternRangeEndpoint_End, range, TextPatternRangeEndpoint_End).ok()? > 0 {
+                run.MoveEndpointByRange(TextPatternRangeEndpoint_End, range, TextPatternRangeEndpoint_End).ok()?;
+            }
+            // A run must move on; it may have no text (a footnote mark is a
+            // run of its own whose GetText is empty, 2026-11-11).
+            if run.CompareEndpoints(TextPatternRangeEndpoint_End, &point, TextPatternRangeEndpoint_Start).ok()? <= 0 {
+                break;
+            }
+            let run_length = run.GetText(-1).ok()?.len();
+            if run_length > 0 && annotation_types(&run).is_some_and(|types| types.contains(&DELETION_CHANGE)) {
+                match deleted.last_mut() {
+                    Some(last) if last.1 == at => last.1 = at + run_length,
+                    _ => deleted.push((at, at + run_length)),
+                }
+            }
+            at += run_length;
+            point = end_point(&run)?;
+        }
+    }
+    (at == length).then_some(deleted)
+}
+
+/// The text of `range` with its tracked deletions. `previous`: see
+/// `Provider::read`.
+pub fn read_text(range: &IUIAutomationTextRange, previous: Option<&Text>) -> Option<Text> {
+    let raw = unsafe { range.GetText(-1) }.ok()?.to_vec();
+    let types = annotation_types(range);
+    // Mixed types get a mark of their own, so a change to them is noticed.
+    let has_deletion = types.as_ref().is_none_or(|types| types.contains(&DELETION_CHANGE));
+    let marks = types.unwrap_or_else(|| vec![-1]);
+    if !has_deletion {
+        return Some(Text::new(raw, marks, Vec::new()));
+    }
+    if let Some(previous) = previous.filter(|previous| previous.raw == raw && previous.marks == marks) {
+        return Some(previous.clone());
+    }
+    let deleted = deleted_runs(range, raw.len()).unwrap_or_else(|| {
+        log!("[emendo] word-deletions runs do not add up to the text");
+        Vec::new()
+    });
+    Some(Text::new(raw, marks, deleted))
+}
+
+/// The text of `range` without its tracked deletions.
+pub fn visible_text(range: &IUIAutomationTextRange) -> Option<String> {
+    Some(String::from_utf16_lossy(&read_text(range, None)?.visible))
+}
 
 /// The UIA side of the paragraph table.
 pub struct WordText<'a> {
@@ -60,8 +176,8 @@ impl Provider for WordText<'_> {
         (self.compare_starts(&next, paragraph)? == Ordering::Greater).then_some(next)
     }
 
-    fn read(&self, range: &IUIAutomationTextRange) -> Option<Vec<u16>> {
-        Some(unsafe { range.GetText(-1) }.ok()?.to_vec())
+    fn read(&self, range: &IUIAutomationTextRange, previous: Option<&Text>) -> Option<Text> {
+        read_text(range, previous)
     }
 
     fn compare_starts(&self, a: &IUIAutomationTextRange, b: &IUIAutomationTextRange) -> Option<Ordering> {
@@ -212,7 +328,7 @@ fn snapshot_parts(
         .map(|range| text_of(&table.slice(range.start, range.end)));
     let paragraph = caret.and_then(|caret| {
         let index = table.index_at(caret)?;
-        Some(paragraph_around(&text_of(&table.entry(index).text), table.start(index), caret))
+        Some(paragraph_around(&text_of(&table.entry(index).text.visible), table.start(index), caret))
     });
     let visible = (|| {
         let first = visible_ranges.first()?;
@@ -233,8 +349,75 @@ fn snapshot_parts(
     Reading { length, text, caret, selection, selected_text, paragraph, visible, visible_text }
 }
 
-/// A point of known offset near `offset`: the start of its paragraph.
-pub fn anchor(table: &Table, offset: usize) -> Option<Anchor> {
+/// The range of visible offsets `start..end`: translated into raw offsets
+/// from the start of the paragraph that holds `start` (tracked deletions at
+/// the start are skipped, at the end left out) and moved to from there.
+pub fn range(table: &Table, start: usize, end: usize) -> Option<IUIAutomationTextRange> {
+    let first = table.index_at(start)?;
+    let mut last = table.index_at(end)?;
+    if end > start && last > first && table.start(last) == end {
+        last -= 1;
+    }
+    let raw_start = table.entry(first).text.to_raw(start - table.start(first), true);
+    let before_last: usize = (first..last).map(|index| table.entry(index).text.raw.len()).sum();
+    let raw_end = before_last + table.entry(last).text.to_raw(end - table.start(last), false);
+    let anchor = Anchor { offset: 0, point: start_point(&table.entry(first).range)? };
+    range_between(&anchor, raw_start, raw_end.max(raw_start))
+}
+
+/// The point at visible offset `offset` (after tracked deletions there).
+pub fn point(table: &Table, offset: usize) -> Option<IUIAutomationTextRange> {
     let index = table.index_at(offset)?;
-    Some(Anchor { offset: table.start(index), point: start_point(&table.entry(index).range)? })
+    let raw = table.entry(index).text.to_raw(offset - table.start(index), true);
+    point_at(&Anchor { offset: 0, point: start_point(&table.entry(index).range)? }, raw)
+}
+
+/// Walks the paragraphs as they are now, from the one that held `from`
+/// before an edit (its start and everything before it unchanged), and calls
+/// `visit` with each paragraph, its text and its visible offset until it
+/// answers.
+fn walk_fresh<T>(
+    table: &Table,
+    provider: &WordText,
+    from: usize,
+    mut visit: impl FnMut(&IUIAutomationTextRange, &Text, usize) -> Option<T>,
+) -> Option<T> {
+    let index = table.index_at(from)?;
+    let mut position = table.start(index);
+    let mut paragraph = provider.paragraph(&table.entry(index).range)?;
+    for _ in 0..FRESH_LIMIT {
+        let text = provider.read(&paragraph, None)?;
+        if let Some(found) = visit(&paragraph, &text, position) {
+            return Some(found);
+        }
+        position += text.len();
+        paragraph = provider.next(&paragraph)?;
+    }
+    None
+}
+
+/// The visible text `start..start + length` as it is now, after edits at or
+/// after `start` that the table has not seen yet.
+pub fn read_fresh(table: &Table, provider: &WordText, start: usize, length: usize) -> Option<String> {
+    let end = start + length;
+    let mut units = Vec::with_capacity(length);
+    walk_fresh(table, provider, start, |_, text, position| {
+        let from = start.saturating_sub(position).min(text.len());
+        let to = end.saturating_sub(position).min(text.len());
+        units.extend_from_slice(&text.visible[from..to.max(from)]);
+        (position + text.len() >= end).then_some(())
+    })?;
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// The point at visible offset `offset` as the text is now, after edits at
+/// or after `from` that the table has not seen yet.
+pub fn point_fresh(table: &Table, provider: &WordText, from: usize, offset: usize) -> Option<IUIAutomationTextRange> {
+    walk_fresh(table, provider, from, |paragraph, text, position| {
+        if offset > position + text.len() {
+            return None;
+        }
+        let raw = text.to_raw(offset.saturating_sub(position), true);
+        Some(point_at(&Anchor { offset: 0, point: start_point(paragraph)? }, raw))
+    })?
 }

@@ -67,6 +67,35 @@ fn timestamp() -> String {
     )
 }
 
+/// The local date and time for the model, e.g. `Wednesday, 11 November 2026, 09:15`.
+fn now_for_model() -> Option<String> {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let tm = local_tm(seconds)?;
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+    ];
+    Some(format!(
+        "{}, {} {} {}, {:02}:{:02}",
+        DAYS.get(tm.tm_wday as usize)?,
+        tm.tm_mday,
+        MONTHS.get(tm.tm_mon as usize)?,
+        tm.tm_year + 1900,
+        tm.tm_hour,
+        tm.tm_min
+    ))
+}
+
+/// `message` with today's date and the time in front. Without it models judge
+/// tenses by their own idea of the present: in November 2026 a deadline "zum
+/// 31. Dezember 2025 endete" was "corrected" to "endet", as if in the future.
+fn dated(message: String, now: Option<&str>) -> String {
+    match now {
+        Some(now) => format!("Today is {now} (for dates and tenses; not part of the text).\n\n{message}"),
+        None => message,
+    }
+}
+
 /// Panics go to the log in one timestamped line (with a backtrace when
 /// RUST_BACKTRACE is set) instead of the default untimed message.
 fn log_panics() {
@@ -244,8 +273,14 @@ The message may first list problems a spell checker already reported; do not rep
 It may also give the document around the text, with the text to check marked ⟦like this⟧: use the document to judge \
 the text (the form of address and names used there, lists and sentences that go on across lines), but report nothing outside the marks. \
 Check only the text after \"Text:\"; where it does not fit its context (e.g. \"du\" where the context says \"Sie\"), that is a problem of the text. \
+The message starts with today's date. Your knowledge ends earlier: judge whether a date is in the past or the future \
+only against today's date, never against what you know, and do not report a tense that fits it (a deadline before today \
+\"endete\", one after today \"endet\"). \
 Letter conventions are not errors: in German, the text after a salutation ending in a comma (\"Hallo Vera,\") goes on in lower case, \
-list items may start in lower case and end with a comma, and closings such as \"Viele Grüße\" take no punctuation.",
+list items may start in lower case and end with a comma, and closings such as \"Viele Grüße\" take no punctuation. \
+Do not assume a sentence break the text does not mark: a word needs a capital as a sentence start only at the start of the text \
+or after a full stop, question mark or exclamation mark. A greeting or thanks run into the sentence without punctuation \
+(\"moin alles klar bei dir?\") lacks a comma after it (\"moin, alles klar\"), not a capital on the next word.",
     );
     prompt
 }
@@ -1717,11 +1752,14 @@ async fn check_text(
         state.requests.lock().map_err(|_| "request mutex poisoned")?.insert(id, abort);
     }
     let system = system_prompt(&config.categories);
-    let message = check_message(
-        &text,
-        known.as_deref().unwrap_or_default(),
-        before.as_deref().unwrap_or_default(),
-        after.as_deref().unwrap_or_default(),
+    let message = dated(
+        check_message(
+            &text,
+            known.as_deref().unwrap_or_default(),
+            before.as_deref().unwrap_or_default(),
+            after.as_deref().unwrap_or_default(),
+        ),
+        now_for_model().as_deref(),
     );
     let reported = std::sync::atomic::AtomicUsize::new(0);
     let on_partial = |content: &str| {
@@ -1844,7 +1882,7 @@ async fn rewrite_text(
         let partial = PartialRewrite { request_id, text: clean_rewrite(content, &text) };
         let _ = app.emit_to("overlay", "rewrite-partial", partial);
     };
-    let message = rewrite_message(&text, &instruction);
+    let message = dated(rewrite_message(&text, &instruction), now_for_model().as_deref());
     // A translation can be longer than the text; tokens are fewer than chars.
     let max_tokens = (256 + 2 * text.chars().count() as u32).min(8192);
     let request = chat_json(&state, &config, REWRITE_SYSTEM, &message, serde_json::Value::Null, max_tokens, Some(&on_partial));
@@ -2040,7 +2078,7 @@ fn languagetool_fingerprint(state: State<'_, AppState>) -> Result<String, String
 }
 
 /// Bump when the request format changes in a way that changes results.
-const PROMPT_VERSION: &str = "3";
+const PROMPT_VERSION: &str = "5";
 
 /// FNV-1a: a stable hash (unlike std's DefaultHasher) for persisted keys.
 fn fnv1a(text: &str) -> u64 {
@@ -2248,7 +2286,7 @@ async fn verify_findings(
         "additionalProperties": false
     });
     let started = std::time::Instant::now();
-    let message = verify_message(&text, &findings);
+    let message = dated(verify_message(&text, &findings), now_for_model().as_deref());
     let max_tokens = 40 + 40 * findings.len() as u32;
     let content = chat_json(&state, &config, VERIFY_PROMPT, &message, schema, max_tokens, None).await?;
     let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
@@ -2995,6 +3033,13 @@ pub fn run() {
             i18n::set_language(i18n::resolve(""));
             let config = load_config(&app.handle());
             i18n::set_language(i18n::resolve(&config.language));
+            log!(
+                "[emendo] config language={} system={:?} modes={} languagetool={}",
+                i18n::language(),
+                platform::preferred_languages(),
+                config.rewrite_modes.iter().map(|mode| mode.name.as_str()).collect::<Vec<_>>().join(","),
+                config.languagetool_enabled && !config.languagetool_url.trim().is_empty()
+            );
             apply_excluded_apps(&config);
             *app.state::<AppState>()
                 .config
@@ -3495,6 +3540,17 @@ mod tests {
         // Quotes the input had are the user's.
         assert_eq!(clean_rewrite("\"Kurz.\"", "\"Lang.\""), "\"Kurz.\"");
         assert_eq!(clean_rewrite("Er sagte \"ja\".", "x"), "Er sagte \"ja\".");
+    }
+
+    #[test]
+    fn messages_start_with_today() {
+        assert_eq!(
+            dated("Text:\nendete".into(), Some("Wednesday, 11 November 2026, 09:15")),
+            "Today is Wednesday, 11 November 2026, 09:15 (for dates and tenses; not part of the text).\n\nText:\nendete"
+        );
+        assert_eq!(dated("Text:\nx".into(), None), "Text:\nx");
+        let now = now_for_model().expect("local time");
+        assert!(now.contains(" 20") && now.contains(", ") && now.contains(':'), "{now}");
     }
 
     #[test]

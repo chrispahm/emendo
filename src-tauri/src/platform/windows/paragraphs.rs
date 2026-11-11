@@ -1,4 +1,4 @@
-//! Word's paragraph table (spec, section 3 and findings 14 and 17).
+//! Word's paragraph table (spec, section 3 and findings 14, 17 and 18).
 //!
 //! Word cannot be read as one text: `GetText` stops at 65,000 units and a
 //! range over several paragraphs can end early (at fields) without an error.
@@ -6,6 +6,11 @@
 //! document is kept as a table of its paragraphs: each entry holds the
 //! paragraph's range and its text, and an entry's offset is the sum of the
 //! lengths before it.
+//!
+//! Tracked deletions ("Änderungen nachverfolgen") stay in Word's text, struck
+//! through. They are not part of the text that is checked: each paragraph's
+//! `Text` knows its deleted parts, offsets count only the visible text, and
+//! `to_raw`/`to_visible` translate within a paragraph.
 //!
 //! The table is generic over the provider (`Provider`), so its logic is tested
 //! here against a fake document; `word.rs` implements it with UIA ranges.
@@ -25,6 +30,75 @@ use crate::platform::text::is_paragraph_separator;
 /// rebuilds the table): the edit was not local.
 const REWALK_LIMIT: usize = 200;
 
+/// A paragraph's text as Word has it, and what of it is shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Text {
+    /// The text as `GetText` returns it, tracked deletions included.
+    pub raw: Vec<u16>,
+    /// The annotation types Word reports for the paragraph: while they and
+    /// `raw` stay the same, so do the deletions.
+    pub marks: Vec<i32>,
+    /// Tracked deletions: ranges of `raw`, in order.
+    pub deleted: Vec<(usize, usize)>,
+    /// `raw` without the deletions: the text that is checked.
+    pub visible: Vec<u16>,
+}
+
+impl Text {
+    pub fn new(raw: Vec<u16>, marks: Vec<i32>, deleted: Vec<(usize, usize)>) -> Self {
+        let mut kept: Vec<(usize, usize)> = Vec::new();
+        for (start, end) in deleted {
+            let from = kept.last().map_or(0, |last| last.1);
+            if start >= from && start < end && end <= raw.len() {
+                kept.push((start, end));
+            }
+        }
+        let mut visible = Vec::with_capacity(raw.len());
+        let mut at = 0;
+        for &(start, end) in &kept {
+            visible.extend_from_slice(&raw[at..start]);
+            at = end;
+        }
+        visible.extend_from_slice(&raw[at..]);
+        Self { raw, marks, deleted: kept, visible }
+    }
+
+    /// A text without tracked changes.
+    #[cfg(test)]
+    pub fn plain(raw: Vec<u16>) -> Self {
+        Self::new(raw, Vec::new(), Vec::new())
+    }
+
+    /// Length of the visible text.
+    pub fn len(&self) -> usize {
+        self.visible.len()
+    }
+
+    /// The visible offset of raw offset `raw` (inside a deletion: where the
+    /// deletion is).
+    pub fn to_visible(&self, raw: usize) -> usize {
+        let raw = raw.min(self.raw.len());
+        let hidden: usize = self.deleted.iter().map(|&(start, end)| raw.clamp(start, end) - start).sum();
+        raw - hidden
+    }
+
+    /// The raw offset of visible offset `visible`. Where a deletion sits at
+    /// that point, the offset before it, or after it with `skip_deleted` (the
+    /// start of a span skips deleted text, its end stops before it).
+    pub fn to_raw(&self, visible: usize, skip_deleted: bool) -> usize {
+        let (mut raw_at, mut shown) = (0, 0);
+        for &(start, end) in &self.deleted {
+            let before = start - raw_at;
+            if visible < shown + before || (visible == shown + before && !skip_deleted) {
+                return raw_at + (visible - shown);
+            }
+            shown += before;
+            raw_at = end;
+        }
+        (raw_at + visible.saturating_sub(shown)).min(self.raw.len())
+    }
+}
+
 /// What the table needs from a text provider.
 pub trait Provider {
     type Range: Clone;
@@ -34,17 +108,18 @@ pub trait Provider {
     fn paragraph(&self, at: &Self::Range) -> Option<Self::Range>;
     /// The paragraph after `paragraph`; `None` at the end of the document.
     fn next(&self, paragraph: &Self::Range) -> Option<Self::Range>;
-    /// The text of `range` in UTF-16 units.
-    fn read(&self, range: &Self::Range) -> Option<Vec<u16>>;
+    /// The text of `range`. `previous` is what was read there before: when
+    /// the raw text and the marks are unchanged, its deletions can be reused.
+    fn read(&self, range: &Self::Range, previous: Option<&Text>) -> Option<Text>;
     /// The order of the start of `a` and the start of `b`.
     fn compare_starts(&self, a: &Self::Range, b: &Self::Range) -> Option<Ordering>;
-    /// Number of UTF-16 units from the start of `paragraph` to the start of `point`.
+    /// Number of raw UTF-16 units from the start of `paragraph` to the start of `point`.
     fn prefix_len(&self, paragraph: &Self::Range, point: &Self::Range) -> Option<usize>;
 }
 
 pub struct Entry<R> {
     pub range: R,
-    pub text: Vec<u16>,
+    pub text: Text,
 }
 
 pub struct Paragraphs<R> {
@@ -76,7 +151,7 @@ impl<R: Clone> Paragraphs<R> {
     /// Returns whether the table is complete; `None` when a read failed.
     pub fn build<P: Provider<Range = R>>(&mut self, provider: &P, deadline: Instant) -> Option<bool> {
         while let Some(paragraph) = self.next.take() {
-            let text = provider.read(&paragraph)?;
+            let text = provider.read(&paragraph, None)?;
             self.next = provider.next(&paragraph);
             self.starts.push(self.total() + text.len());
             self.entries.push(Entry { range: paragraph, text });
@@ -133,11 +208,11 @@ impl<R: Clone> Paragraphs<R> {
         low.checked_sub(1)
     }
 
-    /// UTF-16 offset of the start of `point`.
+    /// UTF-16 offset (in the visible text) of the start of `point`.
     pub fn offset_of<P: Provider<Range = R>>(&self, provider: &P, point: &R) -> Option<usize> {
         let index = self.index_of(provider, point)?;
         let local = provider.prefix_len(&self.entries[index].range, point)?;
-        Some(self.starts[index] + local.min(self.entries[index].text.len()))
+        Some(self.starts[index] + self.entries[index].text.to_visible(local))
     }
 
     /// The text from `start` to `end` (UTF-16 offsets).
@@ -147,7 +222,7 @@ impl<R: Clone> Paragraphs<R> {
         };
         let mut units = Vec::with_capacity(end.saturating_sub(start));
         for index in first..=last {
-            let text = &self.entries[index].text;
+            let text = &self.entries[index].text.visible;
             let from = start.saturating_sub(self.starts[index]).min(text.len());
             let to = end.saturating_sub(self.starts[index]).min(text.len());
             units.extend_from_slice(&text[from..to.max(from)]);
@@ -172,11 +247,21 @@ impl<R: Clone> Paragraphs<R> {
     /// Returns whether anything changed; `None` when the table can no longer
     /// be trusted (rebuild it).
     pub fn refresh<P: Provider<Range = R>>(&mut self, provider: &P, index: usize) -> Option<bool> {
-        let text = provider.read(&self.entries.get(index)?.range)?;
-        if text == self.entries[index].text {
+        self.refresh_entry(provider, index, true)
+    }
+
+    /// `refresh`; `reuse` lets the provider keep the deletions it found
+    /// before when the raw text and the marks are unchanged. That misses a
+    /// deletion that moved within the paragraph ("endete" with the last "e"
+    /// deleted, then the middle one instead): the caret's paragraph, where
+    /// such edits happen, is read without it.
+    fn refresh_entry<P: Provider<Range = R>>(&mut self, provider: &P, index: usize, reuse: bool) -> Option<bool> {
+        let entry = self.entries.get(index)?;
+        let text = provider.read(&entry.range, reuse.then_some(&entry.text))?;
+        if text == entry.text {
             return Some(false);
         }
-        if same_shape(&self.entries[index].text, &text) {
+        if same_shape(&entry.text.raw, &text.raw) {
             self.entries[index].text = text;
             self.recount(index);
         } else {
@@ -198,7 +283,7 @@ impl<R: Clone> Paragraphs<R> {
             return Some(true);
         }
         self.entries[index].range = paragraph;
-        self.refresh(provider, index)
+        self.refresh_entry(provider, index, false)
     }
 
     /// Reads the paragraphs again from entry `from` until the walk reaches
@@ -215,7 +300,7 @@ impl<R: Clone> Paragraphs<R> {
         let mut fresh = Vec::new();
         let mut passed = from;
         loop {
-            let text = provider.read(&paragraph)?;
+            let text = provider.read(&paragraph, None)?;
             let next = provider.next(&paragraph);
             fresh.push(Entry { range: paragraph, text });
             let Some(next) = next else {
@@ -279,6 +364,8 @@ mod tests {
     struct Fake {
         text: RefCell<Vec<u16>>,
         markers: RefCell<Vec<usize>>,
+        /// Reads without a previous text to reuse.
+        fresh_reads: std::cell::Cell<usize>,
     }
 
     #[derive(Clone, Debug)]
@@ -286,7 +373,7 @@ mod tests {
 
     impl Fake {
         fn new(text: &str) -> Self {
-            Self { text: RefCell::new(text.encode_utf16().collect()), markers: RefCell::new(Vec::new()) }
+            Self { text: RefCell::new(text.encode_utf16().collect()), markers: RefCell::new(Vec::new()), fresh_reads: Default::default() }
         }
         fn mark(&self, at: usize) -> usize {
             self.markers.borrow_mut().push(at);
@@ -338,9 +425,24 @@ mod tests {
             let end = self.at(paragraph.1);
             (end < self.text.borrow().len()).then(|| self.paragraph(&self.point(end))).flatten()
         }
-        fn read(&self, range: &Span) -> Option<Vec<u16>> {
+        /// `~` stands for a tracked deletion: one deleted unit each.
+        fn read(&self, range: &Span, previous: Option<&Text>) -> Option<Text> {
+            if previous.is_none() {
+                self.fresh_reads.set(self.fresh_reads.get() + 1);
+            }
             let (start, end) = (self.at(range.0), self.at(range.1));
-            Some(self.text.borrow()[start..end.max(start)].to_vec())
+            let raw = self.text.borrow()[start..end.max(start)].to_vec();
+            let mut deleted: Vec<(usize, usize)> = Vec::new();
+            for (index, unit) in raw.iter().enumerate() {
+                if *unit == u16::from(b'~') {
+                    match deleted.last_mut() {
+                        Some(last) if last.1 == index => last.1 = index + 1,
+                        _ => deleted.push((index, index + 1)),
+                    }
+                }
+            }
+            let marks = if deleted.is_empty() { Vec::new() } else { vec![60012] };
+            Some(Text::new(raw, marks, deleted))
         }
         fn compare_starts(&self, a: &Span, b: &Span) -> Option<Ordering> {
             Some(self.at(a.0).cmp(&self.at(b.0)))
@@ -361,15 +463,67 @@ mod tests {
     }
 
     fn texts(table: &Paragraphs<Span>) -> Vec<String> {
-        (0..table.count()).map(|i| String::from_utf16_lossy(&table.entry(i).text)).collect()
+        (0..table.count()).map(|i| String::from_utf16_lossy(&table.entry(i).text.raw)).collect()
     }
 
-    /// Every entry's start is right and the table reads like the document.
+    /// Every entry's start is right and the table reads like the document
+    /// without its deletions.
     fn assert_consistent(fake: &Fake, table: &Paragraphs<Span>) {
-        assert_eq!(String::from_utf16_lossy(&table.units()), String::from_utf16_lossy(&fake.text.borrow()));
+        let shown = |text: &[u16]| String::from_utf16_lossy(text).replace('~', "");
+        assert_eq!(String::from_utf16_lossy(&table.units()), shown(&fake.text.borrow()));
         for index in 0..table.count() {
-            assert_eq!(fake.at(table.entry(index).range.0), table.start(index), "start of entry {index}");
+            let raw_start = fake.at(table.entry(index).range.0);
+            assert_eq!(shown(&fake.text.borrow()[..raw_start]).encode_utf16().count(), table.start(index), "start of entry {index}");
         }
+    }
+
+    #[test]
+    fn the_caret_paragraph_is_read_afresh() {
+        // A deletion can move within a paragraph without changing its raw
+        // text or its marks: the caret's paragraph must not reuse old ones.
+        let fake = Fake::new("Eins.\rZwei.\r");
+        let mut table = built(&fake);
+        let before = fake.fresh_reads.get();
+        assert_eq!(table.refresh(&fake, 1), Some(false));
+        assert_eq!(fake.fresh_reads.get(), before, "elsewhere the old deletions may be reused");
+        assert_eq!(table.refresh_at(&fake, &fake.point(8)), Some(false));
+        assert_eq!(fake.fresh_reads.get(), before + 1);
+    }
+
+    #[test]
+    fn tracked_deletions_are_not_counted() {
+        let fake = Fake::new("Eins ~~~zwei.\rDrei~~.\r");
+        let table = built(&fake);
+        assert_eq!(texts(&table), ["Eins ~~~zwei.\r", "Drei~~.\r"]);
+        assert_eq!(String::from_utf16_lossy(&table.units()), "Eins zwei.\rDrei.\r");
+        assert_eq!(table.start(1), 11);
+        assert_consistent(&fake, &table);
+        // A point after the deletion: raw 9 is visible 6.
+        assert_eq!(table.offset_of(&fake, &fake.point(9)), Some(6));
+        // Inside the deletion: where the deletion is.
+        assert_eq!(table.offset_of(&fake, &fake.point(6)), Some(5));
+    }
+
+    #[test]
+    fn text_translates_between_raw_and_visible() {
+        let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        // "ab[cd]ef[g]h": c, d and g are deleted.
+        let text = Text::new(units("abcdefgh"), vec![60012], vec![(2, 4), (6, 7)]);
+        assert_eq!(String::from_utf16_lossy(&text.visible), "abefh");
+        assert_eq!(text.len(), 5);
+        assert_eq!((0..=8).map(|raw| text.to_visible(raw)).collect::<Vec<_>>(), [0, 1, 2, 2, 2, 3, 4, 4, 5]);
+        // At a deletion: before it, or after it when skipping.
+        assert_eq!(text.to_raw(2, false), 2);
+        assert_eq!(text.to_raw(2, true), 4);
+        assert_eq!(text.to_raw(3, true), 5);
+        assert_eq!(text.to_raw(4, false), 6);
+        assert_eq!(text.to_raw(4, true), 7);
+        assert_eq!(text.to_raw(5, false), 8);
+        // Without deletions both are the same.
+        let plain = Text::plain(units("abc"));
+        assert_eq!((plain.to_raw(2, true), plain.to_visible(2)), (2, 2));
+        // Overlapping or out-of-range deletions are dropped.
+        assert_eq!(Text::new(units("abc"), vec![], vec![(1, 2), (1, 3), (2, 9)]).deleted, [(1, 2)]);
     }
 
     #[test]

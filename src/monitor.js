@@ -25,6 +25,12 @@ export async function refreshFingerprint() {
   state.fingerprints = { prompt, languagetool };
   checker.setFingerprint(prompt);
   checker.setLanguageToolFingerprint(languagetool);
+  // Once seen on Windows (2026-11-11): LanguageTool not asked and the rewrite
+  // modes in English for one session; this shows which side had what.
+  console.info("[emendo] fingerprints", {
+    languagetool: Boolean(languagetool),
+    modes: (state.config?.rewrite_modes || []).map((mode) => mode.name).join(","),
+  });
 }
 
 /** Coalesces checker updates into one overlay update per animation-ish tick. */

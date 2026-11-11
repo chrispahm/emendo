@@ -124,6 +124,11 @@ static UIA_THREAD: OnceLock<thread::ThreadId> = OnceLock::new();
 /// Runs `job` on the UIA thread and returns its answer; `None` when the
 /// monitor is not running or the thread did not answer in time.
 fn with_uia<T: Send + 'static>(job: impl FnOnce(&mut Uia) -> T + Send + 'static) -> Option<T> {
+    with_uia_within(JOB_TIMEOUT, job)
+}
+
+/// `with_uia` for jobs that may take longer than `JOB_TIMEOUT`.
+fn with_uia_within<T: Send + 'static>(timeout: Duration, job: impl FnOnce(&mut Uia) -> T + Send + 'static) -> Option<T> {
     if UIA_THREAD.get() == Some(&thread::current().id()) {
         // Called from the monitor itself (one of its callbacks).
         return UIA.with(|uia| Some(job(uia.try_borrow_mut().ok()?.as_mut()?)));
@@ -134,7 +139,7 @@ fn with_uia<T: Send + 'static>(job: impl FnOnce(&mut Uia) -> T + Send + 'static)
             let _ = reply.send(job(uia));
         }))
         .ok()?;
-    answer.recv_timeout(JOB_TIMEOUT).ok()
+    answer.recv_timeout(timeout).ok()
 }
 
 /// Process of the remembered field, readable without the UIA thread.
@@ -874,10 +879,28 @@ impl Located<'_> {
         Some(Located { units, anchors, table: None })
     }
 
-    fn anchor(&self, offset: usize) -> Option<Anchor> {
+    /// The range of `start..end`. Word: through the paragraph table, whose
+    /// offsets leave out tracked deletions.
+    fn range(&self, start: usize, end: usize) -> Option<IUIAutomationTextRange> {
         match self.table {
-            Some(table) => word::anchor(table, offset),
-            None => nearest(&self.anchors, offset).cloned(),
+            Some(table) => word::range(table, start, end),
+            None => range_between(nearest(&self.anchors, start)?, start, end),
+        }
+    }
+
+    /// The point at `offset`.
+    fn point(&self, offset: usize) -> Option<IUIAutomationTextRange> {
+        match self.table {
+            Some(table) => word::point(table, offset),
+            None => ranges::point_at(nearest(&self.anchors, offset)?, offset),
+        }
+    }
+
+    /// The text of `range` as offsets count it (Word: without tracked deletions).
+    fn text(&self, range: &IUIAutomationTextRange) -> Option<String> {
+        match self.table {
+            Some(_) => word::visible_text(range),
+            None => range_text(range),
         }
     }
 }
@@ -902,12 +925,11 @@ fn locate_spans(uia: &mut Uia, spans: &[(usize, usize, String)], clip: &Rect) ->
             }
             let Some(found) = relocate(&located.units, *start, text) else { return Vec::new() };
             let length = text.encode_utf16().count();
-            let Some(range) = located.anchor(found).and_then(|anchor| range_between(&anchor, found, found + length))
-            else {
+            let Some(range) = located.range(found, found + length) else {
                 return Vec::new();
             };
             // Only a range that reads the expected text is used (spec, section 3).
-            if range_text(&range).as_deref() != Some(text.as_str()) {
+            if located.text(&range).as_deref() != Some(text.as_str()) {
                 return Vec::new();
             }
             let lines: Vec<Rect> = range_rects(&range).into_iter().map(logical).filter_map(|r| r.intersect(clip)).collect();
@@ -941,8 +963,7 @@ pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
             Some(range) => range,
             None => {
                 let field = uia.target.as_ref()?;
-                let anchor = Located::new(uia, field)?.anchor(start)?;
-                let range = first_character(&ranges::point_at(&anchor, start)?)?;
+                let range = first_character(&Located::new(uia, field)?.point(start)?)?;
                 uia.probe = Some(((start, end), range.clone()));
                 range
             }
@@ -971,7 +992,8 @@ pub fn replace_range(
         return Err(t("fix.invalid_range"));
     }
     let edit = replace::Edit { segment_start, segment, start, end, replacement: replacement.to_string() };
-    with_uia(move |uia| replace::replace(uia, &edit)).unwrap_or_else(|| Err(t("fix.field_gone")))
+    let timeout = replace::job_timeout(replacement.encode_utf16().count());
+    with_uia_within(timeout, move |uia| replace::replace(uia, &edit)).unwrap_or_else(|| Err(t("fix.field_gone")))
 }
 
 // ---------------------------------------------------------------------------

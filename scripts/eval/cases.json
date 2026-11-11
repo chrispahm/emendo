@@ -1,0 +1,10 @@
+[
+ { "id": "chat-moin/solo/0", "text": "moin alles klar bei dir?", "known": [{ "original": "moin", "replacement": "Moin" }] },
+ { "id": "chat-hi/solo/0", "text": "hi wie gehts dir", "known": [{ "original": "hi", "replacement": "Hi" }, { "original": "gehts", "replacement": "geht's" }] },
+ { "id": "chat-hallo/solo/0", "text": "hallo zusammen ich bin morgen nicht da", "known": [{ "original": "hallo", "replacement": "Hallo" }] },
+ { "id": "chat-danke/solo/0", "text": "danke dir das hilft mir sehr", "known": [{ "original": "danke", "replacement": "Danke" }] },
+ { "id": "chat-period/solo/0", "text": "Das passt. wir sehen uns morgen.", "known": [] },
+ { "id": "date-past/solo/0", "text": "Für die Kleingruppenkäfighaltung wurde eine Übergangsfrist eingeräumt, die zum 31. Dezember 2025 endete (BMLEH 2025).", "known": [] },
+ { "id": "date-future/solo/0", "text": "Für die Kleingruppenkäfighaltung gilt eine Übergangsfrist, die zum 31. Dezember 2027 endet.", "known": [] },
+ { "id": "date-wrong/solo/0", "text": "Für die Kleingruppenkäfighaltung gilt eine Übergangsfrist, die erst zum 31. Dezember 2027 endete.", "known": [] }
+]
