@@ -84,6 +84,7 @@ export function renderSettings() {
               <label class="row-text" for="language-select"><span class="row-label" data-i18n="interface.language"></span></label>
               <select id="language-select"></select>
             </div>
+            <label class="row"><span class="row-text"><span class="row-label" data-i18n="general.start_at_login"></span><span class="row-desc" data-i18n="general.start_at_login.hint"></span></span><input name="start_at_login" type="checkbox" role="switch" /></label>
           </div>
         </section>
 
@@ -168,6 +169,7 @@ export function renderSettings() {
   form.elements.debounce_ms.value = state.config.debounce_ms;
   form.elements.temperature.value = state.config.temperature;
   form.elements.languagetool_enabled.checked = Boolean(state.config.languagetool_enabled);
+  form.elements.start_at_login.checked = state.config.start_at_login !== false;
   form.elements.languagetool_url.value = state.config.languagetool_url || "";
   renderDictionary();
   renderCategories(state.config.categories || []);
@@ -557,6 +559,7 @@ function readConfig(form) {
     temperature: Number(field("temperature")),
     languagetool_enabled: languagetoolEnabled,
     languagetool_url: languagetoolUrl,
+    start_at_login: form.elements.start_at_login.checked,
     dictionary: mergeWords(form.elements.dictionary.value.split("\n"), addedWords),
     categories: readList(form, "category"),
     rewrite_modes: readList(form, "mode"),

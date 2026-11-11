@@ -1,13 +1,17 @@
 //! Windows' colours: the accent colour and whether the taskbar is light,
-//! both from the user's registry, and a watch for changes to either.
+//! both from the user's registry, and a watch for changes to either. Also
+//! the registry entry that starts Emendo at login.
 
 use std::{sync::Arc, thread};
 
 use windows::{
     core::{w, PCWSTR},
-    Win32::System::Registry::{
-        RegCloseKey, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, KEY_NOTIFY,
-        REG_NOTIFY_CHANGE_LAST_SET, RRF_RT_REG_DWORD,
+    Win32::{
+        Foundation::ERROR_FILE_NOT_FOUND,
+        System::Registry::{
+            RegCloseKey, RegDeleteKeyValueW, RegGetValueW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegSetKeyValueW, HKEY,
+            HKEY_CURRENT_USER, KEY_NOTIFY, REG_NOTIFY_CHANGE_LAST_SET, REG_SZ, RRF_RT_REG_DWORD,
+        },
     },
 };
 
@@ -71,6 +75,32 @@ pub fn watch_appearance(on_change: impl Fn() + Send + Sync + 'static) {
         });
     }
     log!("[emendo] appearance watch started");
+}
+
+const RUN: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_VALUE: PCWSTR = w!("Emendo");
+
+/// Starts the running executable at login (the user's `Run` key), or no
+/// longer. The uninstaller removes the value too.
+pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
+    unsafe {
+        if !enabled {
+            let result = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, RUN_VALUE);
+            return if result.is_ok() || result == ERROR_FILE_NOT_FOUND { Ok(()) } else { Err(format!("{result:?}")) };
+        }
+        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let command: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain([0]).collect();
+        let bytes = std::slice::from_raw_parts(command.as_ptr().cast::<u8>(), command.len() * 2);
+        let result = RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            RUN,
+            RUN_VALUE,
+            REG_SZ.0,
+            Some(bytes.as_ptr().cast()),
+            bytes.len() as u32,
+        );
+        if result.is_ok() { Ok(()) } else { Err(format!("{result:?}")) }
+    }
 }
 
 #[cfg(test)]

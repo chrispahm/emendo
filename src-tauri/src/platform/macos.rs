@@ -417,6 +417,35 @@ unsafe fn status_dot_view() -> Option<&'static AnyObject> {
     Some(view)
 }
 
+/// Starts the running app at login through a LaunchAgent in the user's
+/// library, or no longer (untested: written on Windows).
+pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let agent = std::path::Path::new(&home).join("Library/LaunchAgents/org.emendo.app.plist");
+    if !enabled {
+        return match std::fs::remove_file(&agent) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(()),
+        };
+    }
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let escaped = exe.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         \t<key>Label</key>\n\t<string>org.emendo.app</string>\n\
+         \t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{escaped}</string>\n\t</array>\n\
+         \t<key>RunAtLoad</key>\n\t<true/>\n\
+         \t<key>ProcessType</key>\n\t<string>Interactive</string>\n\
+         </dict>\n</plist>\n"
+    );
+    if let Some(dir) = agent.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(&agent, plist).map_err(|error| error.to_string())
+}
+
 /// The menu bar tints the template icon itself, and the dot is a view over
 /// it (`set_status_dot`).
 pub fn tray_icon(_template: &[u8], _template_size: u32, _dot: Option<StatusDot>) -> Option<(Vec<u8>, u32)> {

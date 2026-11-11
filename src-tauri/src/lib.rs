@@ -154,6 +154,10 @@ pub struct AppConfig {
     /// "en-US"); empty picks one from the selected text.
     #[serde(default)]
     pub translate_language: String,
+    /// Start Emendo when the user logs in (on by default: it lives in the
+    /// tray and is of no use when it is not running).
+    #[serde(default = "default_true")]
+    pub start_at_login: bool,
 }
 
 /// A way to rewrite the selected text, e.g. "shorten". `prompt` tells the
@@ -323,6 +327,7 @@ impl Default for AppConfig {
             rewrite_modes: default_rewrite_modes(),
             default_action: default_action(),
             translate_language: String::new(),
+            start_at_login: true,
         }
     }
 }
@@ -1184,11 +1189,28 @@ fn save_config(
     if previous.language != config.language {
         apply_language(&app, &config.language);
     }
+    if previous.start_at_login != config.start_at_login {
+        apply_start_at_login(config.start_at_login);
+    }
     // Other servers, perhaps: the menu-bar status asks them anew.
     if let Ok(mut health) = state.health.lock() {
         *health = Health::default();
     }
     Ok(config)
+}
+
+/// Registers Emendo to start at login, or removes it. Also run at every start,
+/// so the entry follows the app when it moves or is updated. Not for dev
+/// builds, whose binary would then start at every login.
+fn apply_start_at_login(enabled: bool) {
+    if cfg!(debug_assertions) {
+        log!("[emendo] start-at-login={enabled} skipped (dev build)");
+        return;
+    }
+    match platform::set_start_at_login(enabled) {
+        Ok(()) => log!("[emendo] start-at-login={enabled}"),
+        Err(error) => log!("[emendo] start-at-login={enabled} failed error={error}"),
+    }
 }
 
 /// The default action if it still names Improve or an enabled mode, else Improve.
@@ -1288,10 +1310,19 @@ fn set_language(language: String, app: AppHandle, state: State<'_, AppState>) ->
     Ok(())
 }
 
+/// The settings window's title, which Windows shows in its title bar and in
+/// Alt+Tab (macOS hides it).
+fn title_settings_window(app: &AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_title(&t("window.settings"));
+    }
+}
+
 /// Puts the menu bar into the language for `setting` and tells the windows,
 /// which translate themselves (`language-changed`).
 fn apply_language(app: &AppHandle, setting: &str) {
     i18n::set_language(i18n::resolve(setting));
+    title_settings_window(app);
     if let Some(tray) = app.try_state::<Tray>() {
         let paused = tray.paused.lock().is_ok_and(|paused| *paused);
         let _ = tray.check_document.set_text(t("tray.check_document"));
@@ -1319,9 +1350,13 @@ fn get_process_path() -> String {
 /// Whether the cards and the settings sidebar sit on a native material
 /// (`set_effects`) with the window's own shadow. `false` falls back to opaque
 /// cards with a CSS shadow inside a transparent margin (`WINDOW_PAD`). The
-/// materials used here (popover, sidebar) are macOS ones; Windows starts with
-/// the opaque cards.
+/// materials used here (popover, sidebar) are macOS ones; Windows keeps the
+/// opaque cards: its backdrops show on active windows, and a card never is.
 const NATIVE_MATERIAL: bool = cfg!(target_os = "macos");
+
+/// Whether the settings sidebar sits on a native material: macOS's sidebar
+/// material, or Mica on Windows (as in Windows' own Settings).
+const SETTINGS_MATERIAL: bool = cfg!(any(target_os = "macos", windows));
 
 /// What the webviews need to look like the system: its accent colour and
 /// whether the windows have a native material behind them.
@@ -1338,17 +1373,18 @@ fn hex_color(r: f64, g: f64, b: f64) -> String {
     format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
 }
 
-fn appearance() -> Appearance {
+/// The appearance of the webview window `label` (the settings are "main").
+fn appearance(label: &str) -> Appearance {
     Appearance {
         accent: platform::accent_color().map(|(r, g, b)| hex_color(r, g, b)),
-        native_material: NATIVE_MATERIAL,
+        native_material: if label == "main" { SETTINGS_MATERIAL } else { NATIVE_MATERIAL },
     }
 }
 
 /// Runs on the main thread (a synchronous command), as AppKit colours must.
 #[tauri::command]
-fn get_appearance() -> Appearance {
-    appearance()
+fn get_appearance(window: tauri::WebviewWindow) -> Appearance {
+    appearance(window.label())
 }
 
 #[tauri::command]
@@ -3063,6 +3099,8 @@ pub fn run() {
             i18n::set_language(i18n::resolve(""));
             let config = load_config(&app.handle());
             i18n::set_language(i18n::resolve(&config.language));
+            title_settings_window(app.handle());
+            apply_start_at_login(config.start_at_login);
             log!(
                 "[emendo] config language={} system={:?} modes={} languagetool={}",
                 i18n::language(),
@@ -3091,9 +3129,10 @@ pub fn run() {
                     }
                 }
             }
-            if NATIVE_MATERIAL {
+            if SETTINGS_MATERIAL {
                 if let Some(main) = app.get_webview_window("main") {
-                    let effects = EffectsBuilder::new().effect(Effect::Sidebar).state(EffectState::FollowsWindowActiveState).build();
+                    let effect = if cfg!(windows) { Effect::Mica } else { Effect::Sidebar };
+                    let effects = EffectsBuilder::new().effect(effect).state(EffectState::FollowsWindowActiveState).build();
                     if let Err(error) = main.set_effects(effects) {
                         log!("[emendo] sidebar-material-failed error={error}");
                     }
@@ -3113,8 +3152,9 @@ pub fn run() {
             platform::watch_app_activation(move |pid| on_app_activated(&handle, pid));
             let handle = app.handle().clone();
             // The user picked another accent colour in System Settings.
+            // Each window asks for its own appearance (get_appearance).
             platform::watch_appearance(move || {
-                let _ = handle.emit("appearance-changed", appearance());
+                let _ = handle.emit("appearance-changed", ());
             });
             // A menu-bar app: no Dock icon, no app menu, settings via the tray.
             #[cfg(target_os = "macos")]

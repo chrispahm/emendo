@@ -20,6 +20,8 @@
   "permission.process": "Aktueller Prozess: {path}",
 
   "interface.language": "Sprache",
+  "general.start_at_login": "Beim Anmelden starten",
+  "general.start_at_login.hint": "Emendo startet nach der Anmeldung am Computer und prüft sofort.",
   "interface.system": "Systemsprache ({language})",
 
   "backend.base_url": "OpenAI-kompatible Basis-URL",
@@ -172,6 +174,7 @@
   "notify.document_unchecked": { "one": "{issues}, {count} Abschnitt konnte nicht geprüft werden", "other": "{issues}, {count} Abschnitte konnten nicht geprüft werden" },
   "notify.document_failed": "Dokument konnte nicht geprüft werden: {error}",
 
+  "window.settings": "Emendo-Einstellungen",
   "tray.starting": "Wird gestartet …",
   "tray.check_document": "Ganzes Dokument prüfen",
   "tray.pause": "Prüfung pausieren",

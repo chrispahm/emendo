@@ -20,6 +20,8 @@
   "permission.process": "Current process: {path}",
 
   "interface.language": "Language",
+  "general.start_at_login": "Start at login",
+  "general.start_at_login.hint": "Emendo starts with your computer and checks right away.",
   "interface.system": "System language ({language})",
 
   "backend.base_url": "OpenAI-compatible base URL",
@@ -172,6 +174,7 @@
   "notify.document_unchecked": { "one": "{issues}, {count} section could not be checked", "other": "{issues}, {count} sections could not be checked" },
   "notify.document_failed": "The document could not be checked: {error}",
 
+  "window.settings": "Emendo Settings",
   "tray.starting": "Starting…",
   "tray.check_document": "Check Whole Document",
   "tray.pause": "Pause Checking",

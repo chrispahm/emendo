@@ -22,7 +22,7 @@ mod tray;
 mod word;
 
 pub use mouse::{millis_since_scroll_in, set_click_target, start_scroll_watch, take_handle_click};
-pub use theme::{accent_color, watch_appearance};
+pub use theme::{accent_color, set_start_at_login, watch_appearance};
 pub use tray::tray_icon;
 
 pub use panels::{make_overlay_panel, overlay_panel_state, raise_panel_level, set_overlay_keyable, set_window_shadow};

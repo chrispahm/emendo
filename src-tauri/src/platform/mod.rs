@@ -164,6 +164,9 @@ mod unsupported {
         None
     }
     pub fn notify(_title: &str, _body: &str) {}
+    pub fn set_start_at_login(_enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
     pub fn resend_focused_field() {}
     pub fn overlay_panel_state(_ns_window: *mut std::ffi::c_void) -> String {
         String::new()
