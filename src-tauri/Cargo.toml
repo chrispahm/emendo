@@ -30,6 +30,8 @@ png = "0.17"
 futures-util = "0.3"
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tauri-plugin-updater = "=2.8.1"
+
 [target.'cfg(windows)'.dependencies]
 # The version Tauri already uses, so the bindings are compiled once.
 windows = { version = "0.60", features = [

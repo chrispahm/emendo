@@ -12,10 +12,22 @@
 # publisher until it is built with a code-signing certificate
 # (bundle.windows.certificateThumbprint or signCommand in tauri.conf.json).
 #
+# Updates: installed copies look for `latest.json` in the newest release of
+# github.com/chrispahm/emendo at every start (plugins.updater in
+# tauri.conf.json) and install what it names, if its signature verifies
+# against the public key there. This script signs the installer with the
+# private update key and writes latest.json next to it; publish both as
+# assets of a GitHub release tagged v<version>. Raise "version" in
+# tauri.conf.json first: only a newer version is installed.
+#
 # Environment (optional):
 #   EMENDO_RELEASE_DIR  build directory (default: %LOCALAPPDATA%\emendo-release;
 #                       outside the checkout, which may be on a network drive,
 #                       and not in %LOCALAPPDATA%\Emendo, where the app installs)
+#   EMENDO_UPDATER_KEY  private update key (default: %USERPROFILE%\.tauri\
+#                       emendo-updater.key, its password in
+#                       emendo-updater.password next to it). Without it the
+#                       installer is built without an update signature.
 
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
@@ -62,9 +74,20 @@ if (-not $loader) { throw "WebView2Loader.dll of webview2-com-sys $webview2 not 
 # Resource paths must be relative to src-tauri (tauri-build drops the drive
 # of an absolute one); the copy is ignored by git.
 Copy-Item $loader.FullName (Join-Path $root "src-tauri\windows\WebView2Loader.dll") -Force
+$bundle = @{ resources = @{ "windows/WebView2Loader.dll" = "WebView2Loader.dll" } }
+
+# The update signature (.sig next to the installer) needs the private key.
+$updaterKey = if ($env:EMENDO_UPDATER_KEY) { $env:EMENDO_UPDATER_KEY } else { Join-Path $env:USERPROFILE ".tauri\emendo-updater.key" }
+if (Test-Path $updaterKey) {
+    $env:TAURI_SIGNING_PRIVATE_KEY = [IO.File]::ReadAllText($updaterKey)
+    $passwordFile = [IO.Path]::ChangeExtension($updaterKey, ".password")
+    if (Test-Path $passwordFile) { $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = [IO.File]::ReadAllText($passwordFile).Trim() }
+    $bundle.createUpdaterArtifacts = $true
+} else {
+    Write-Warning "No update key at ${updaterKey}: the installer cannot be offered as an update."
+}
 $config = Join-Path ([IO.Path]::GetTempPath()) "emendo-release.json"
-@{ bundle = @{ resources = @{ "windows/WebView2Loader.dll" = "WebView2Loader.dll" } } } |
-    ConvertTo-Json -Depth 4 | Set-Content $config -Encoding ascii
+@{ bundle = $bundle } | ConvertTo-Json -Depth 4 | Set-Content $config -Encoding ascii
 
 Write-Host "> Building Emendo $version (NSIS, current user) into $env:CARGO_TARGET_DIR"
 Push-Location $root
@@ -80,4 +103,26 @@ $setup = Get-ChildItem (Join-Path $env:CARGO_TARGET_DIR "release\bundle\nsis") -
     Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if (-not $setup) { throw "No installer found under $env:CARGO_TARGET_DIR\release\bundle\nsis" }
 $signature = Get-AuthenticodeSignature $setup.FullName
-Write-Host ("> {0} ({1:N1} MB, signature: {2})" -f $setup.FullName, ($setup.Length / 1MB), $signature.Status)
+Write-Host ("> {0} ({1:N1} MB, code signature: {2})" -f $setup.FullName, ($setup.Length / 1MB), $signature.Status)
+
+# latest.json, which installed copies read. The URL is where GitHub serves
+# the installer once it is an asset of the release v<version>.
+$sig = "$($setup.FullName).sig"
+if (Test-Path $sig) {
+    $manifest = [ordered]@{
+        version   = $version
+        notes     = ""
+        pub_date  = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+        platforms = [ordered]@{
+            "windows-x86_64" = [ordered]@{
+                signature = [IO.File]::ReadAllText($sig).Trim()
+                url       = "https://github.com/chrispahm/emendo/releases/download/v$version/$($setup.Name)"
+            }
+        }
+    }
+    $latest = Join-Path $setup.DirectoryName "latest.json"
+    # Without a BOM, which JSON parsers may reject.
+    [IO.File]::WriteAllText($latest, ($manifest | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
+    Write-Host "> $latest"
+    Write-Host "> To publish: create the GitHub release v$version and attach $($setup.Name) and latest.json."
+}

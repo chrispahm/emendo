@@ -70,7 +70,7 @@ use windows::{
             },
             WindowsAndMessaging::{
                 DispatchMessageW, FindWindowExW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-                GetMessageW, GetWindowRect, GetWindowThreadProcessId, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
+                GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
                 MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
             },
         },
@@ -86,6 +86,10 @@ use crate::i18n::t;
 
 /// How often the focused element is polled.
 const POLL: Duration = Duration::from_millis(250);
+/// A slice of building a Word table between polls: jobs wait at most this.
+const BUILD_SLICE: Duration = Duration::from_millis(20);
+/// How often open Word documents are looked for (`discover_word_documents`).
+const DISCOVERY: Duration = Duration::from_secs(3);
 /// UIA gives up on an app that does not answer within this time (a hung app
 /// must not stall the monitor).
 const UIA_TIMEOUT_MS: u32 = 500;
@@ -669,6 +673,49 @@ enum Focus {
     Field(FieldSnapshot),
 }
 
+/// The `_WwG` window of each visible Word window (`OpusApp` › `_WwF` ›
+/// `_WwB` › `_WwG`).
+fn word_document_windows() -> Vec<HWND> {
+    let class = |name: &str| to_wide(name);
+    let (opus, frame, body, grid) = (class("OpusApp"), class("_WwF"), class("_WwB"), class("_WwG"));
+    let child = |parent: HWND, name: &[u16]| unsafe { FindWindowExW(Some(parent), None, PCWSTR(name.as_ptr()), PCWSTR::null()).ok() };
+    let mut windows = Vec::new();
+    let mut after = None;
+    while let Ok(top) = unsafe { FindWindowExW(None, after, PCWSTR(opus.as_ptr()), PCWSTR::null()) } {
+        after = Some(top);
+        if !unsafe { IsWindowVisible(top) }.as_bool() {
+            continue;
+        }
+        if let Some(document) = child(top, &frame).and_then(|f| child(f, &body)).and_then(|b| child(b, &grid)) {
+            windows.push(document);
+        }
+    }
+    windows
+}
+
+/// Starts the tables of Word documents that are open but not focused, so a
+/// long one is ready when the user gets to it: after Emendo starts (at login,
+/// after an update) or when a document opens behind another app.
+fn discover_word_documents(uia: &mut Uia) {
+    for window in word_document_windows() {
+        let key = window.0 as isize;
+        if uia.documents.knows(key) {
+            continue;
+        }
+        let document = unsafe {
+            uia.automation.ElementFromHandle(window).ok().and_then(|element| {
+                let pattern = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+                let range = pattern.DocumentRange().ok()?;
+                // Protected View: never reported, so not worth reading.
+                (!is_read_only(&element, &range)).then_some(range)
+            })
+        };
+        if let Some(range) = document {
+            uia.documents.adopt(key, &range);
+        }
+    }
+}
+
 fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
     let Ok(element) = (unsafe { uia.automation.GetFocusedElement() }) else {
         return Focus::None;
@@ -747,6 +794,7 @@ pub fn start_monitor(
         let mut last_geometry: Option<[i64; 4]> = None;
         let mut had_field = false;
         let mut misses = 0;
+        let mut next_discovery = Instant::now();
         loop {
             let next_poll = Instant::now() + POLL;
             let front = frontmost_pid();
@@ -830,16 +878,33 @@ pub fn start_monitor(
             if let Err(error) = app.emit("accessibility-status", true) {
                 log!("[emendo] accessibility-status-emit-failed error={error}");
             }
-            // Jobs from other threads until the next poll.
+            if Instant::now() >= next_discovery {
+                next_discovery = Instant::now() + DISCOVERY;
+                UIA.with(|uia| {
+                    if let Some(uia) = uia.borrow_mut().as_mut() {
+                        discover_word_documents(uia);
+                    }
+                });
+            }
+            // Jobs from other threads until the next poll; while a Word table
+            // is unfinished, it is built in slices in between.
             loop {
                 let now = Instant::now();
                 if now >= next_poll {
                     break;
                 }
-                match jobs.recv_timeout(next_poll - now) {
+                let building = UIA.with(|uia| uia.borrow().as_ref().is_some_and(|uia| uia.documents.building()));
+                let wait = if building { (next_poll - now).min(BUILD_SLICE) } else { next_poll - now };
+                match jobs.recv_timeout(wait) {
                     Ok(job) => UIA.with(|uia| {
                         if let Some(uia) = uia.borrow_mut().as_mut() {
                             job(uia);
+                        }
+                    }),
+                    Err(mpsc::RecvTimeoutError::Timeout) if building => UIA.with(|uia| {
+                        if let Some(uia) = uia.borrow_mut().as_mut() {
+                            let deadline = (Instant::now() + BUILD_SLICE).min(next_poll);
+                            uia.documents.build_some(deadline);
                         }
                     }),
                     Err(mpsc::RecvTimeoutError::Timeout) => break,

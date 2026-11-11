@@ -3,7 +3,9 @@
 //!
 //! The table of a document is built when it first has the focus, in steps
 //! of `BUILD_BUDGET` per poll (about 1.4 ms per paragraph: a second for 70
-//! pages). Until it is complete the document is not reported. Each poll then
+//! pages), and between polls in slices while the monitor waits, also when
+//! the document has lost the focus or was found open (`Documents::adopt`).
+//! Until it is complete the document is not reported. Each poll then
 //! re-reads the caret's paragraph and the paragraphs on screen, and a few more
 //! in turn (`SWEEP_BUDGET`), and patches the table where they changed.
 //!
@@ -202,9 +204,35 @@ struct Document {
     window: isize,
     table: Table,
     started: Instant,
+    /// The whole document, for building its table between polls.
+    range: IUIAutomationTextRange,
 }
 
-/// The tables of the most recently focused Word documents, newest first.
+impl Document {
+    fn new(window: isize, range: &IUIAutomationTextRange) -> Self {
+        let table = Paragraphs::new(&WordText { document: range });
+        Document { window, table, started: Instant::now(), range: range.clone() }
+    }
+
+    /// Builds the table until `deadline`: whether it is complete, `None` when
+    /// a read failed.
+    fn build(&mut self, deadline: Instant) -> Option<bool> {
+        let range = self.range.clone();
+        let complete = self.table.build(&WordText { document: &range }, deadline)?;
+        if complete {
+            log!(
+                "[emendo] word-table built paragraphs={} length={} ms={}",
+                self.table.count(),
+                self.table.total(),
+                self.started.elapsed().as_millis()
+            );
+        }
+        Some(complete)
+    }
+}
+
+/// The tables of the most recently focused Word documents, newest first,
+/// then those of documents found open (`adopt`).
 #[derive(Default)]
 pub struct Documents(Vec<Document>);
 
@@ -214,10 +242,43 @@ impl Documents {
         self.0.iter().find(|document| document.window == window).map(|document| &document.table).filter(|table| table.is_complete())
     }
 
-    fn take(&mut self, window: isize, provider: &WordText) -> Document {
+    pub fn knows(&self, window: isize) -> bool {
+        self.0.iter().any(|document| document.window == window)
+    }
+
+    /// Whether a table is still being built.
+    pub fn building(&self) -> bool {
+        self.0.iter().any(|document| !document.table.is_complete())
+    }
+
+    /// Builds the first unfinished table until `deadline`. Runs between polls,
+    /// so a long document is ready sooner and also while it is not in front;
+    /// one that can no longer be read is dropped.
+    pub fn build_some(&mut self, deadline: Instant) {
+        let Some(index) = self.0.iter().position(|document| !document.table.is_complete()) else { return };
+        if self.0[index].build(deadline).is_none() {
+            log!("[emendo] word-table dropped (not readable)");
+            self.0.remove(index);
+        }
+    }
+
+    /// Starts the table of a document that is open but not focused, behind
+    /// the focused ones and only while there is room for it.
+    pub fn adopt(&mut self, window: isize, range: &IUIAutomationTextRange) {
+        if !self.knows(window) && self.0.len() < KEPT_DOCUMENTS {
+            log!("[emendo] word-table adopted window={window:#x}");
+            self.0.push(Document::new(window, range));
+        }
+    }
+
+    fn take(&mut self, window: isize, range: &IUIAutomationTextRange) -> Document {
         match self.0.iter().position(|document| document.window == window) {
-            Some(index) => self.0.remove(index),
-            None => Document { window, table: Paragraphs::new(provider), started: Instant::now() },
+            Some(index) => {
+                let mut document = self.0.remove(index);
+                document.range = range.clone();
+                document
+            }
+            None => Document::new(window, range),
         }
     }
 
@@ -275,17 +336,11 @@ pub fn read(
     selected: Option<&IUIAutomationTextRange>,
 ) -> Option<Reading> {
     let provider = WordText { document: document_range };
-    let mut document = documents.take(window, &provider);
+    let mut document = documents.take(window, document_range);
     let reading = (|| {
         if !document.table.is_complete() {
-            let complete = document.table.build(&provider, Instant::now() + BUILD_BUDGET);
-            match complete {
-                Some(true) => log!(
-                    "[emendo] word-table built paragraphs={} length={} ms={}",
-                    document.table.count(),
-                    document.table.total(),
-                    document.started.elapsed().as_millis()
-                ),
+            match document.build(Instant::now() + BUILD_BUDGET) {
+                Some(true) => {}
                 Some(false) => return Some(None),
                 None => return None,
             }
@@ -303,7 +358,7 @@ pub fn read(
         None => {
             // A read failed or an edit could not be followed: start over.
             log!("[emendo] word-table rebuilt");
-            documents.put(Document { window, table: Paragraphs::new(&provider), started: Instant::now() });
+            documents.put(Document::new(window, document_range));
             None
         }
     }

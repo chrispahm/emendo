@@ -173,6 +173,7 @@
   "notify.document_checked": "Dokument geprüft: {issues}",
   "notify.document_unchecked": { "one": "{issues}, {count} Abschnitt konnte nicht geprüft werden", "other": "{issues}, {count} Abschnitte konnten nicht geprüft werden" },
   "notify.document_failed": "Dokument konnte nicht geprüft werden: {error}",
+  "notify.updating": "Emendo wird auf Version {version} aktualisiert und startet gleich neu.",
 
   "window.settings": "Emendo-Einstellungen",
   "tray.starting": "Wird gestartet …",

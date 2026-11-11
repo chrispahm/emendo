@@ -110,8 +110,10 @@ fn log_panics() {
     }));
 }
 
-/// The default port of vLLM and SGLang's OpenAI-compatible servers.
-const DEFAULT_BASE_URL: &str = "http://localhost:8000/v1/";
+/// The institute's servers, so a fresh install checks without any setup:
+/// the language model (vLLM, OpenAI-compatible) and LanguageTool.
+const DEFAULT_BASE_URL: &str = "http://134.110.30.46:49157/v1/";
+const DEFAULT_LANGUAGETOOL_URL: &str = "http://134.110.30.47:8105";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -320,8 +322,8 @@ impl Default for AppConfig {
             temperature: default_temperature(),
             categories: default_categories(),
             excluded_apps: default_excluded_apps(),
-            languagetool_enabled: false,
-            languagetool_url: String::new(),
+            languagetool_enabled: true,
+            languagetool_url: DEFAULT_LANGUAGETOOL_URL.to_string(),
             dictionary: Vec::new(),
             language: String::new(),
             rewrite_modes: default_rewrite_modes(),
@@ -1211,6 +1213,42 @@ fn apply_start_at_login(enabled: bool) {
         Ok(()) => log!("[emendo] start-at-login={enabled}"),
         Err(error) => log!("[emendo] start-at-login={enabled} failed error={error}"),
     }
+}
+
+/// Looks for a newer release (the `latest.json` of the newest GitHub
+/// release, `plugins.updater` in tauri.conf.json) and installs it right
+/// away: the installer runs passively and Emendo starts again. Updates are
+/// signed with the project's update key; one that does not verify is
+/// refused. Release builds only.
+fn check_for_update(app: AppHandle) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        use tauri_plugin_updater::UpdaterExt;
+        let checked = match app.updater() {
+            Ok(updater) => updater.check().await,
+            Err(error) => Err(error),
+        };
+        let update = match checked {
+            Ok(Some(update)) => update,
+            Ok(None) => {
+                log!("[emendo] update none version={}", app.package_info().version);
+                return;
+            }
+            Err(error) => {
+                log!("[emendo] update check failed error={error}");
+                return;
+            }
+        };
+        log!("[emendo] update from={} to={}", update.current_version, update.version);
+        platform::notify("Emendo", &tf("notify.updating", &[("version", &update.version)]));
+        match update.download_and_install(|_, _| {}, || {}).await {
+            // Windows: the installer has already ended this process.
+            Ok(()) => app.restart(),
+            Err(error) => log!("[emendo] update failed error={error}"),
+        }
+    });
 }
 
 /// The default action if it still names Improve or an enabled mode, else Improve.
@@ -3050,6 +3088,7 @@ fn http_client() -> Client {
 pub fn run() {
     log_panics();
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
             config: Mutex::new(AppConfig::default()),
             client: http_client(),
@@ -3101,6 +3140,7 @@ pub fn run() {
             i18n::set_language(i18n::resolve(&config.language));
             title_settings_window(app.handle());
             apply_start_at_login(config.start_at_login);
+            check_for_update(app.handle().clone());
             log!(
                 "[emendo] config language={} system={:?} modes={} languagetool={}",
                 i18n::language(),

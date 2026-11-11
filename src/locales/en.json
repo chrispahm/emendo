@@ -173,6 +173,7 @@
   "notify.document_checked": "Document checked: {issues}",
   "notify.document_unchecked": { "one": "{issues}, {count} section could not be checked", "other": "{issues}, {count} sections could not be checked" },
   "notify.document_failed": "The document could not be checked: {error}",
+  "notify.updating": "Emendo is updating to version {version} and will restart in a moment.",
 
   "window.settings": "Emendo Settings",
   "tray.starting": "Starting…",
