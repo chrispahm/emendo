@@ -884,6 +884,7 @@ fn start_underline_tracker(app: AppHandle) {
         let (mut tick, mut still, mut hidden) = (0u64, 0u32, false);
         let mut last_probe: Option<[i64; 4]> = None;
         let mut last_front = None;
+        let own_pid = std::process::id() as i32;
         let (mut last_span, mut had_marks) = (None, false);
         loop {
             std::thread::sleep(TICK);
@@ -894,7 +895,10 @@ fn start_underline_tracker(app: AppHandle) {
                 .lock()
                 .map(|u| (u.probe, !u.sent.is_empty(), u.window))
                 .unwrap_or((None, false, None));
-            let front = platform::frontmost_pid();
+            // Emendo itself in front is no switch: on Windows the card takes
+            // the foreground while its instruction field is used (macOS
+            // keeps the app in front), which closed the card it was for.
+            let front = platform::frontmost_pid().filter(|pid| *pid != own_pid).or(last_front);
             let rounded = probe
                 .and_then(|(start, end)| platform::probe_rect(start, end))
                 .map(|r| [r.x, r.y, r.width, r.height].map(|v| v.round() as i64));
@@ -2664,6 +2668,12 @@ fn tray_icon_image() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, frame.width, frame.height)
 }
 
+/// The tray icon with `dot` drawn in, where the platform draws it itself.
+fn drawn_tray_icon(template: &tauri::image::Image<'_>, dot: Option<platform::StatusDot>) -> Option<tauri::image::Image<'static>> {
+    let (rgba, size) = platform::tray_icon(template.rgba(), template.width(), dot)?;
+    Some(tauri::image::Image::new_owned(rgba, size, size))
+}
+
 fn show_settings(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -2678,8 +2688,11 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let pause = MenuItem::with_id(app, "pause", t("tray.pause"), true, None::<&str>)?;
     let app_toggle = MenuItem::with_id(app, "app_toggle", t("tray.off_in_this_app"), false, None::<&str>)?;
     let app_snooze = MenuItem::with_id(app, "app_snooze", t("tray.off_for_hour"), false, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", t("tray.settings"), true, Some("CmdOrCtrl+,"))?;
-    let quit = MenuItem::with_id(app, "quit", t("tray.quit"), true, Some("CmdOrCtrl+Q"))?;
+    // macOS shows the shortcuts it answers while the menu is open; a Windows
+    // tray menu answers none, so it shows none.
+    let shortcut = |keys: &'static str| cfg!(target_os = "macos").then_some(keys);
+    let settings = MenuItem::with_id(app, "settings", t("tray.settings"), true, shortcut("CmdOrCtrl+,"))?;
+    let quit = MenuItem::with_id(app, "quit", t("tray.quit"), true, shortcut("CmdOrCtrl+Q"))?;
     let menu = Menu::with_items(
         app,
         &[
@@ -2695,16 +2708,9 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             &quit,
         ],
     )?;
-    // The template image is black and only macOS tints it; elsewhere it would
-    // vanish on a dark taskbar, so the app icon stands in until there are
-    // light and dark variants.
-    #[cfg(target_os = "macos")]
-    let icon = tray_icon_image();
-    #[cfg(not(target_os = "macos"))]
-    let icon = app
-        .default_window_icon()
-        .map(|icon| tauri::image::Image::new_owned(icon.rgba().to_vec(), icon.width(), icon.height()))
-        .unwrap_or_else(tray_icon_image);
+    // The template image is black and only macOS tints it; Windows gets it
+    // drawn in the taskbar's colour.
+    let icon = drawn_tray_icon(&tray_icon_image(), None).unwrap_or_else(tray_icon_image);
     TrayIconBuilder::with_id("emendo")
         .icon(icon)
         .icon_as_template(true)
@@ -2756,6 +2762,9 @@ struct DocumentState {
     can_check_document: bool,
     /// (done, total) segments of a running whole-document check.
     progress: Option<(usize, usize)>,
+    /// After a whole-document check: what it found ("37 Hinweise"), worded
+    /// by the frontend, which knows the plural forms.
+    checked: Option<String>,
 }
 
 /// Set by the main window, which runs the checks.
@@ -2763,6 +2772,13 @@ struct DocumentState {
 fn set_document_state(tray: State<'_, Tray>, document: DocumentState) -> Result<(), String> {
     *tray.document.lock().map_err(|_| "tray mutex poisoned")? = document;
     Ok(())
+}
+
+/// A system notification from Emendo (the end of a whole-document check).
+#[tauri::command]
+fn notify(title: String, body: String) {
+    log!("[emendo] notify title={title:?} body={body:?}");
+    platform::notify(&title, &body);
 }
 
 /// What the menu bar shows: the status line, the tooltip and the dot.
@@ -2822,6 +2838,8 @@ fn tray_view(inputs: &TrayInputs) -> TrayView {
             None,
             Some(Green),
         )
+    } else if let Some(checked) = &inputs.document.checked {
+        (tf("tray.status.document_checked", &[("issues", checked)]), None, Some(Green))
     } else {
         (t("tray.status.checking"), None, Some(Green))
     };
@@ -2940,10 +2958,21 @@ fn probe_if_due(app: &AppHandle, server: Server) {
 fn start_status_watch(app: AppHandle) {
     std::thread::spawn(move || {
         let mut shown: Option<TrayView> = None;
+        let template = tray_icon_image();
+        let mut drawn: Option<Vec<u8>> = None;
         loop {
             probe_if_due(&app, Server::Model);
             probe_if_due(&app, Server::LanguageTool);
             let view = tray_view(&tray_inputs(&app));
+            // Drawn every turn: the taskbar's colour can change at any time.
+            if let Some(icon) = drawn_tray_icon(&template, view.dot) {
+                if drawn.as_deref() != Some(icon.rgba()) {
+                    drawn = Some(icon.rgba().to_vec());
+                    if let Some(tray) = app.tray_by_id("emendo") {
+                        let _ = tray.set_icon(Some(icon));
+                    }
+                }
+            }
             if shown.as_ref() != Some(&view) {
                 let tray = app.state::<Tray>();
                 let _ = tray.status.set_text(&view.status);
@@ -3026,6 +3055,7 @@ pub fn run() {
             rewrite_text,
             update_rewrite_settings,
             set_document_state,
+            notify,
             refresh_field,
         ])
         .setup(|app| {
@@ -3633,12 +3663,23 @@ mod tests {
 
     #[test]
     fn whole_document_check_is_offered_only_when_it_can_run() {
-        let long = DocumentState { can_check_document: true, progress: None };
+        let long = DocumentState { can_check_document: true, ..Default::default() };
         assert!(tray_view(&TrayInputs { document: long.clone(), ..inputs() }).can_check_document);
         assert!(!tray_view(&TrayInputs { document: long.clone(), paused: true, ..inputs() }).can_check_document);
-        let running = DocumentState { can_check_document: false, progress: Some((3, 10)) };
+        let running = DocumentState { progress: Some((3, 10)), ..Default::default() };
         let view = tray_view(&TrayInputs { document: running, ..inputs() });
         assert!(!view.can_check_document);
         assert_eq!(view.status, "Checking document… 3/10");
+    }
+
+    #[test]
+    fn a_checked_document_says_what_was_found() {
+        let checked = DocumentState { checked: Some("37 suggestions".into()), ..Default::default() };
+        let view = tray_view(&TrayInputs { document: checked.clone(), ..inputs() });
+        assert_eq!(view.status, "Document checked · 37 suggestions");
+        assert_eq!(view.dot, Some(platform::StatusDot::Green));
+        // A server problem still comes first.
+        let view = tray_view(&TrayInputs { document: checked, model: Reach::Failed("500".into()), ..inputs() });
+        assert_eq!(view.dot, Some(platform::StatusDot::Red));
     }
 }

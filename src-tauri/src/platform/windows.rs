@@ -15,8 +15,15 @@
 mod panels;
 mod paragraphs;
 mod ranges;
+mod mouse;
 mod replace;
+mod theme;
+mod tray;
 mod word;
+
+pub use mouse::{millis_since_scroll_in, set_click_target, start_scroll_watch, take_handle_click};
+pub use theme::{accent_color, watch_appearance};
+pub use tray::tray_icon;
 
 pub use panels::{make_overlay_panel, overlay_panel_state, raise_panel_level, set_overlay_keyable, set_window_shadow};
 use ranges::{nearest, range_between, start_point, Anchor};
@@ -53,14 +60,19 @@ use windows::{
         },
         UI::{
             HiDpi::GetDpiForSystem,
+            Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY, NOTIFYICONDATAW},
             Accessibility::{
-                CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationElement,
+                SetWinEventHook, CUIAutomation8, HWINEVENTHOOK, IUIAutomation, IUIAutomation2, IUIAutomationElement,
                 IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, IUIAutomationTextRange,
                 IUIAutomationValuePattern, TextPatternRangeEndpoint, TextPatternRangeEndpoint_End,
                 TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_IsReadOnlyAttributeId,
                 UIA_LegacyIAccessiblePatternId, UIA_TextPatternId, UIA_ValuePatternId,
             },
-            WindowsAndMessaging::{GetAncestor, GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, GA_ROOT},
+            WindowsAndMessaging::{
+                DispatchMessageW, FindWindowExW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+                GetMessageW, GetWindowRect, GetWindowThreadProcessId, TranslateMessage, EVENT_SYSTEM_FOREGROUND, GA_ROOT,
+                MSG, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+            },
         },
     },
 };
@@ -236,6 +248,25 @@ pub fn frontmost_pid() -> Option<i32> {
     let mut pid = 0u32;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut pid)) };
     (pid != 0).then_some(pid as i32)
+}
+
+/// Window classes of the taskbar, its notification area and menus: clicking
+/// Emendo's tray icon brings these to the front, which on macOS (menu bar)
+/// never happens. They are not a place to type in, so they change nothing.
+const SHELL_CLASSES: [&str; 6] = [
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "Xaml_WindowedPopupClass",
+    "#32768",
+];
+
+/// Whether the window in front is the taskbar, the tray or a menu.
+fn shell_in_front() -> bool {
+    let mut name = [0u16; 64];
+    let length = unsafe { GetClassNameW(GetForegroundWindow(), &mut name) } as usize;
+    SHELL_CLASSES.contains(&String::from_utf16_lossy(&name[..length]).as_str())
 }
 
 /// Full path of a process's executable, NUL-terminated.
@@ -719,16 +750,18 @@ pub fn start_monitor(
         loop {
             let next_poll = Instant::now() + POLL;
             let front = frontmost_pid();
-            // The app in front (not Emendo itself: opening the tray menu
-            // keeps the user's app in front) drives the menu entries.
-            if let Some(pid) = front.filter(|pid| *pid != own_pid) {
+            // Emendo itself and the taskbar (clicked to open the tray menu)
+            // keep the user's app and field: the menu acts on them.
+            let held = front == Some(own_pid) || shell_in_front();
+            // The app in front drives the menu entries.
+            if let Some(pid) = front.filter(|_| !held) {
                 let status = app_info(pid).map(|(id, name)| app_status(&id, &name));
                 if status != last_app {
                     last_app = status.clone();
                     on_app(status);
                 }
             }
-            if front != Some(own_pid) {
+            if !held {
                 if RESEND.swap(false, Ordering::Relaxed) {
                     last_text = None;
                 }
@@ -1006,20 +1039,115 @@ pub fn accessibility_status() -> bool {
 pub fn open_accessibility_settings() -> Result<(), String> {
     Ok(())
 }
+/// The dot is drawn into the tray icon (`tray_icon`).
 pub fn set_status_dot(_dot: Option<StatusDot>) {}
-pub fn start_scroll_watch() {}
-pub fn set_click_target(_rect: Option<Rect>) {}
-pub fn take_handle_click() -> bool {
-    false
-}
-pub fn millis_since_scroll_in(_area: &Rect, _except: Option<&Rect>) -> Option<u64> {
+
+/// The window of the tray-icon crate behind Emendo's tray icon.
+fn tray_window() -> Option<HWND> {
+    let class = to_wide("tray_icon_app");
+    let own = std::process::id();
+    let mut after = None;
+    unsafe {
+        while let Ok(window) = FindWindowExW(None, after, PCWSTR(class.as_ptr()), PCWSTR::null()) {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if pid == own {
+                return Some(window);
+            }
+            after = Some(window);
+        }
+    }
     None
 }
-pub fn watch_app_activation(_on_activate: impl Fn(i32) + Send + Sync + 'static) {}
-pub fn accent_color() -> Option<(f64, f64, f64)> {
-    None
+
+/// Copies `text` into a NUL-terminated field, cut to fit.
+fn fill(field: &mut [u16], text: &str) {
+    let units: Vec<u16> = text.encode_utf16().take(field.len() - 1).collect();
+    field[..units.len()].copy_from_slice(&units);
+    field[units.len()] = 0;
 }
-pub fn watch_appearance(_on_change: impl Fn() + Send + Sync + 'static) {}
+
+/// A balloon from Emendo's tray icon, which Windows 10 and later show as a
+/// notification. Tauri does not expose the icon; the tray-icon crate numbers
+/// its icons from 1, and only the right one accepts the change.
+pub fn notify(title: &str, body: &str) {
+    let Some(window) = tray_window() else {
+        log!("[emendo] notify failed: no tray window");
+        return;
+    };
+    let mut data = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+        ..Default::default()
+    };
+    fill(&mut data.szInfoTitle, title);
+    fill(&mut data.szInfo, body);
+    for id in 1..=8 {
+        data.uID = id;
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
+            return;
+        }
+    }
+    log!("[emendo] notify failed: tray icon not found");
+}
+static ON_ACTIVATE: OnceLock<Box<dyn Fn(i32) + Send + Sync>> = OnceLock::new();
+
+/// Called by Windows when another window comes to the front.
+unsafe extern "system" fn foreground_changed(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    window: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    // The taskbar and menus are no switch (see `SHELL_CLASSES`).
+    let mut name = [0u16; 64];
+    let length = GetClassNameW(window, &mut name) as usize;
+    if SHELL_CLASSES.contains(&String::from_utf16_lossy(&name[..length]).as_str()) {
+        return;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(window, Some(&mut pid));
+    if let (true, Some(on_activate)) = (pid != 0, ON_ACTIVATE.get()) {
+        on_activate(pid as i32);
+    }
+}
+
+/// Calls `on_activate(pid)` whenever a window of another app comes to the
+/// front, so marks over the previous app go at once instead of at the next
+/// poll. Emendo's own windows are skipped.
+pub fn watch_app_activation(on_activate: impl Fn(i32) + Send + Sync + 'static) {
+    if ON_ACTIVATE.set(Box::new(on_activate)).is_err() {
+        return;
+    }
+    // Out-of-context events arrive through the message loop of the thread
+    // that set the hook.
+    thread::spawn(|| unsafe {
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(foreground_changed),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        if hook.is_invalid() {
+            log!("[emendo] activation-watch unavailable");
+            return;
+        }
+        log!("[emendo] activation-watch started");
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    });
+}
 
 #[cfg(test)]
 mod tests {

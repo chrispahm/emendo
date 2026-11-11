@@ -62,6 +62,7 @@
   "excluded.legend": "Excluded apps",
   "excluded.hint": "Emendo never reads text in these apps",
   "excluded.help": "To turn Emendo off in another app, open that app and choose “Turn Off Emendo in …” from the menu-bar icon.",
+  "excluded.help_windows": "To turn Emendo off in another app, open that app, right-click the Emendo icon in the taskbar and choose “Turn Off Emendo in …”.",
   "excluded.none": "No apps excluded.",
   "excluded.remove": "Turn Emendo back on in {app}",
   "excluded.remove.title": "Turn Emendo back on",
@@ -167,6 +168,10 @@
   "mode.enabled": "On",
   "mode.remove": "Remove mode",
 
+  "notify.document_checked": "Document checked: {issues}",
+  "notify.document_unchecked": { "one": "{issues}, {count} section could not be checked", "other": "{issues}, {count} sections could not be checked" },
+  "notify.document_failed": "The document could not be checked: {error}",
+
   "tray.starting": "Starting…",
   "tray.check_document": "Check Whole Document",
   "tray.pause": "Pause Checking",
@@ -188,6 +193,7 @@
   "tray.status.languagetool_error": "LanguageTool error",
   "tray.status.connecting": "Connecting to the language server…",
   "tray.status.checking_document": "Checking document… {done}/{total}",
+  "tray.status.document_checked": "Document checked · {issues}",
   "tray.status.checking": "Checking as you type",
   "tray.probe.unreachable": "Server not reachable: {error}",
   "tray.probe.status": "Server returned {status}",

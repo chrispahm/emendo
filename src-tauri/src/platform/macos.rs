@@ -417,6 +417,28 @@ unsafe fn status_dot_view() -> Option<&'static AnyObject> {
     Some(view)
 }
 
+/// The menu bar tints the template icon itself, and the dot is a view over
+/// it (`set_status_dot`).
+pub fn tray_icon(_template: &[u8], _template_size: u32, _dot: Option<StatusDot>) -> Option<(Vec<u8>, u32)> {
+    None
+}
+
+/// A notification in the notification centre. Through AppleScript: the
+/// UserNotifications framework needs a signed app bundle and a permission
+/// prompt, `display notification` neither (it shows as Script Editor's).
+pub fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let status = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run"])
+            .args([&title, &body])
+            .status();
+        if !status.is_ok_and(|status| status.success()) {
+            log!("[emendo] notify failed status={status:?}");
+        }
+    });
+}
+
 /// Shows a green or red dot on the menu-bar icon, or none. The icon itself
 /// stays a template image that macOS tints for light and dark menu bars;
 /// only the dot is coloured. Must run on the main thread.

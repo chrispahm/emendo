@@ -107,6 +107,7 @@ const mockCommands = {
     return answer;
   },
   set_document_state: () => null,
+  notify: () => null,
   apply_fix: () => null,
   show_overlay: () => null,
   hide_overlay: () => null,

@@ -160,6 +160,10 @@ mod unsupported {
         Err("Copying is not implemented for this platform yet".into())
     }
     pub fn set_status_dot(_dot: Option<StatusDot>) {}
+    pub fn tray_icon(_template: &[u8], _template_size: u32, _dot: Option<StatusDot>) -> Option<(Vec<u8>, u32)> {
+        None
+    }
+    pub fn notify(_title: &str, _body: &str) {}
     pub fn resend_focused_field() {}
     pub fn overlay_panel_state(_ns_window: *mut std::ffi::c_void) -> String {
         String::new()

@@ -606,16 +606,18 @@ export function createChecker({ debounceMs, onChange, onCacheChange = () => {} }
     },
 
     /** Reads the whole document and queues every segment. */
+    /** Whether the check started (there is a field and it is still the same). */
     async checkWholeDocument() {
-      if (!doc) return;
+      if (!doc) return false;
       const key = doc.key;
       const text = await invoke("read_field_text");
-      if (!doc || doc.key !== key) return;
+      if (!doc || doc.key !== key) return false;
       doc.segments = splitSegments(text);
       doc.length = text.length;
       doc.wholeDocument = true;
       adoptCached();
       pump();
+      return true;
     },
 
     /** The overlay applied a fix: record the new segment text and its remaining issues. */

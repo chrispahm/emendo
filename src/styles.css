@@ -127,6 +127,7 @@ html.settings-window[data-material="native"], html.settings-window[data-material
 .row + .row { border-top: 0.5px solid var(--separator); }
 .row.stacked { flex-direction: column; align-items: stretch; gap: 4px; }
 .row[hidden] { display: none; }
+.group[hidden] { display: none; }
 .row-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
 .row-label { overflow: hidden; text-overflow: ellipsis; }
 .row-desc { color: var(--text-secondary); font-size: var(--fs-small); line-height: 1.4; }
