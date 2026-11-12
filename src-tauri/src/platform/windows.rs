@@ -14,6 +14,7 @@
 
 mod panels;
 mod paragraphs;
+mod powerpoint;
 mod ranges;
 mod mouse;
 mod replace;
@@ -66,7 +67,8 @@ use windows::{
                 IUIAutomationLegacyIAccessiblePattern, IUIAutomationTextPattern, IUIAutomationTextRange,
                 IUIAutomationValuePattern, TextPatternRangeEndpoint, TextPatternRangeEndpoint_End,
                 TextPatternRangeEndpoint_Start, TextUnit_Character, UIA_IsReadOnlyAttributeId,
-                UIA_LegacyIAccessiblePatternId, UIA_TextPatternId, UIA_ValuePatternId,
+                UIA_HasKeyboardFocusPropertyId, UIA_LegacyIAccessiblePatternId, UIA_TextPatternId, UIA_ValuePatternId,
+                TreeScope_Descendants,
             },
             WindowsAndMessaging::{
                 DispatchMessageW, FindWindowExW, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
@@ -90,6 +92,8 @@ const POLL: Duration = Duration::from_millis(250);
 const BUILD_SLICE: Duration = Duration::from_millis(20);
 /// How often open Word documents are looked for (`discover_word_documents`).
 const DISCOVERY: Duration = Duration::from_secs(3);
+/// How often a Word comment being written is searched for (`comment_editor`).
+const COMMENT_SEARCH: Duration = Duration::from_secs(1);
 /// UIA gives up on an app that does not answer within this time (a hung app
 /// must not stall the monitor).
 const UIA_TIMEOUT_MS: u32 = 500;
@@ -110,6 +114,14 @@ struct Uia {
     probe: Option<((usize, usize), IUIAutomationTextRange)>,
     /// Paragraph tables of Word documents.
     documents: word::Documents,
+    /// The Word comment being written, found by `comment_editor`, and when it
+    /// was last searched for.
+    comment: Option<IUIAutomationElement>,
+    comment_search: Option<Instant>,
+    /// PowerPoint: the text box last typed in (then `target` is `None`), and
+    /// the document window's object with its window.
+    slide: Option<powerpoint::Slide>,
+    slide_document: Option<(isize, windows::Win32::System::Com::IDispatch)>,
 }
 
 struct Field {
@@ -266,11 +278,16 @@ const SHELL_CLASSES: [&str; 6] = [
     "#32768",
 ];
 
+/// The Win32 class of a window.
+fn window_class(window: HWND) -> String {
+    let mut name = [0u16; 64];
+    let length = unsafe { GetClassNameW(window, &mut name) } as usize;
+    String::from_utf16_lossy(&name[..length])
+}
+
 /// Whether the window in front is the taskbar, the tray or a menu.
 fn shell_in_front() -> bool {
-    let mut name = [0u16; 64];
-    let length = unsafe { GetClassNameW(GetForegroundWindow(), &mut name) } as usize;
-    SHELL_CLASSES.contains(&String::from_utf16_lossy(&name[..length]).as_str())
+    SHELL_CLASSES.contains(&window_class(unsafe { GetForegroundWindow() }).as_str())
 }
 
 /// Full path of a process's executable, NUL-terminated.
@@ -716,10 +733,81 @@ fn discover_word_documents(uia: &mut Uia) {
     }
 }
 
+/// Word's modern comments: while one is written, the focused element is the
+/// `_WwG` document without keyboard focus, and the comment's editor is found
+/// only by a search from the Word window (130–142 ms; spec, finding 18). So
+/// the editor found is kept while it has the focus, and searched for again at
+/// most once per `COMMENT_SEARCH`.
+fn comment_editor(uia: &mut Uia, focused: &IUIAutomationElement) -> Option<IUIAutomationElement> {
+    unsafe {
+        if bstr_text(focused.CurrentClassName()) != "_WwG" || focused.CurrentHasKeyboardFocus().ok()?.as_bool() {
+            uia.comment = None;
+            return None;
+        }
+        if let Some(editor) = &uia.comment {
+            if editor.CurrentHasKeyboardFocus().is_ok_and(|focus| focus.as_bool()) {
+                return Some(editor.clone());
+            }
+            uia.comment = None;
+        }
+        if uia.comment_search.is_some_and(|at| at.elapsed() < COMMENT_SEARCH) {
+            return None;
+        }
+        uia.comment_search = Some(Instant::now());
+        let word = uia.automation.ElementFromHandle(root_window(focused)).ok()?;
+        let condition = uia.automation.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true)).ok()?;
+        let editor = word.FindFirst(TreeScope_Descendants, &condition).ok()?;
+        // A text field, not the document or a button of the comment card.
+        editor.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+        if bstr_text(editor.CurrentClassName()) == "_WwG" {
+            return None;
+        }
+        log!("[emendo] word-comment name={:?}", bstr_text(editor.CurrentName()));
+        uia.comment = Some(editor.clone());
+        Some(editor)
+    }
+}
+
+/// PowerPoint's document window, when it has the focus (its UIA element shows
+/// no text and, though it is that window, an empty class name; spec, finding 19).
+fn powerpoint_window(element: &IUIAutomationElement) -> Option<HWND> {
+    let window = unsafe { element.CurrentNativeWindowHandle() }.ok().filter(|window| !window.is_invalid())?;
+    (window_class(window) == "mdiClass").then_some(window)
+}
+
+fn poll_slide(uia: &mut Uia, window: HWND, pid: i32) -> Focus {
+    let key = window.0 as isize;
+    let document = match &uia.slide_document {
+        Some((known, document)) if *known == key => document.clone(),
+        _ => {
+            let Some(document) = powerpoint::document_window(window) else {
+                log!("[emendo] powerpoint-window missing");
+                return Focus::None;
+            };
+            log!("[emendo] powerpoint-window found");
+            uia.slide_document = Some((key, document.clone()));
+            document
+        }
+    };
+    let Some((mut slide, snapshot)) = powerpoint::snapshot(window, document, pid) else {
+        return Focus::None;
+    };
+    if let Some(before) = uia.slide.take() {
+        slide.follow(before);
+    }
+    TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
+    panels::set_target_window(HWND(snapshot.window as *mut c_void));
+    uia.target = None;
+    uia.probe = None;
+    uia.slide = Some(slide);
+    Focus::Field(snapshot)
+}
+
 fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
     let Ok(element) = (unsafe { uia.automation.GetFocusedElement() }) else {
         return Focus::None;
     };
+    let element = comment_editor(uia, &element).unwrap_or(element);
     let Ok(pid) = (unsafe { element.CurrentProcessId() }) else {
         return Focus::None;
     };
@@ -729,8 +817,12 @@ fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
     if app_blocked(pid) {
         return Focus::None;
     }
+    if let Some(window) = powerpoint_window(&element) {
+        return poll_slide(uia, window, pid);
+    }
     match snapshot(&element, &mut uia.documents) {
         Some((field, snapshot)) => {
+            uia.slide = None;
             TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
             panels::set_target_window(HWND(snapshot.window as *mut c_void));
             // A cached probe belongs to the field it was located in.
@@ -780,7 +872,16 @@ pub fn start_monitor(
                 return;
             }
         };
-        UIA.with(|uia| *uia.borrow_mut() = Some(Uia { automation, target: None, probe: None, documents: word::Documents::default() }));
+        UIA.with(|uia| *uia.borrow_mut() = Some(Uia {
+            automation,
+            target: None,
+            probe: None,
+            documents: word::Documents::default(),
+            comment: None,
+            comment_search: None,
+            slide: None,
+            slide_document: None,
+        }));
         let (sender, jobs) = mpsc::channel::<Job>();
         let _ = UIA_THREAD.set(thread::current().id());
         let _ = JOBS.set(sender);
@@ -918,6 +1019,9 @@ pub fn start_monitor(
 /// Reads the whole text of the remembered field (for "check whole document").
 pub fn read_target_text() -> Result<String, String> {
     with_uia(|uia| {
+        if let Some(slide) = &uia.slide {
+            return powerpoint::whole_text(slide).ok_or_else(|| t("fix.field_gone"));
+        }
         let field = uia.target.as_ref().ok_or_else(|| t("fix.no_field"))?;
         // The element must still be there (its window may have closed).
         unsafe { field.element.CurrentProcessId() }.map_err(|_| t("fix.field_gone"))?;
@@ -1012,6 +1116,9 @@ fn first_character(range: &IUIAutomationTextRange) -> Option<IUIAutomationTextRa
 
 fn locate_spans(uia: &mut Uia, spans: &[(usize, usize, String)], clip: &Rect) -> Vec<Vec<Rect>> {
     let empty = || vec![Vec::new(); spans.len()];
+    if let Some(slide) = uia.slide.as_mut() {
+        return powerpoint::span_rects(slide, spans, clip);
+    }
     let Some(field) = &uia.target else { return empty() };
     let Some(located) = Located::new(uia, field) else { return empty() };
     let mut probe = None;
@@ -1056,6 +1163,9 @@ pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>>
 /// once and then only asked for its rectangle.
 pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
     with_uia(move |uia| {
+        if let Some(slide) = uia.slide.as_mut() {
+            return powerpoint::probe_rect(slide, start, end);
+        }
         let cached = uia.probe.as_ref().filter(|(key, _)| *key == (start, end)).map(|(_, range)| range.clone());
         let range = match cached {
             Some(range) => range,
@@ -1170,9 +1280,7 @@ unsafe extern "system" fn foreground_changed(
     _time: u32,
 ) {
     // The taskbar and menus are no switch (see `SHELL_CLASSES`).
-    let mut name = [0u16; 64];
-    let length = GetClassNameW(window, &mut name) as usize;
-    if SHELL_CLASSES.contains(&String::from_utf16_lossy(&name[..length]).as_str()) {
+    if SHELL_CLASSES.contains(&window_class(window).as_str()) {
         return;
     }
     let mut pid = 0u32;

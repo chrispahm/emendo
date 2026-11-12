@@ -75,7 +75,7 @@ pub struct Hunk {
 
 impl Edit {
     /// The changed parts as absolute offsets in the field, first to last.
-    fn hunks(&self) -> Vec<Hunk> {
+    pub(super) fn hunks(&self) -> Vec<Hunk> {
         let replacement: Vec<u16> = self.replacement.encode_utf16().collect();
         let offset = self.segment_start + self.start;
         hunks(&self.segment[self.start..self.end], &replacement)
@@ -323,10 +323,13 @@ fn focus_field(uia: &Uia, field: &Field) -> bool {
     }
     soon(20, || {
         let front = unsafe { GetForegroundWindow() };
+        // A Word comment's editor has the keyboard focus while the focused
+        // element is the document (`comment_editor`).
         front == window
-            && unsafe { uia.automation.GetFocusedElement() }
+            && (unsafe { uia.automation.GetFocusedElement() }
                 .and_then(|focused| unsafe { uia.automation.CompareElements(&focused, &field.element) })
                 .is_ok_and(|same| same.as_bool())
+                || unsafe { field.element.CurrentHasKeyboardFocus() }.is_ok_and(|focus| focus.as_bool()))
     })
 }
 
@@ -401,6 +404,9 @@ fn apply_hunk(
 }
 
 pub fn replace(uia: &mut Uia, edit: &Edit) -> Result<(), String> {
+    if let Some(slide) = &uia.slide {
+        return super::powerpoint::replace(slide, edit);
+    }
     let started = Instant::now();
     let field = uia.target.as_ref().ok_or_else(|| t("fix.no_field"))?;
     unsafe { field.element.CurrentProcessId() }.map_err(|_| t("fix.field_gone"))?;
