@@ -27,6 +27,11 @@ use tauri::{AppHandle, Emitter};
 
 use crate::i18n::{t, tf};
 
+use super::apps::{app_status, is_blocked};
+use super::text::{
+    login_label, nearest_occurrence, paragraph_around, utf16_slice, whole_paragraphs, FULL_TEXT_LIMIT, RELOCATE_WINDOW,
+    VISIBLE_LIMIT, VISIBLE_MARGIN,
+};
 use super::{AppStatus, FieldSnapshot, Rect, Segment, StatusDot, TextRange, SELECTION_LIMIT};
 
 type AXUIElementRef = *const c_void;
@@ -412,6 +417,57 @@ unsafe fn status_dot_view() -> Option<&'static AnyObject> {
     Some(view)
 }
 
+/// Starts the running app at login through a LaunchAgent in the user's
+/// library, or no longer (untested: written on Windows).
+pub fn set_start_at_login(enabled: bool) -> Result<(), String> {
+    let home = std::env::var_os("HOME").ok_or("HOME is not set")?;
+    let agent = std::path::Path::new(&home).join("Library/LaunchAgents/org.emendo.app.plist");
+    if !enabled {
+        return match std::fs::remove_file(&agent) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.to_string()),
+            _ => Ok(()),
+        };
+    }
+    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+    let escaped = exe.display().to_string().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n\
+         \t<key>Label</key>\n\t<string>org.emendo.app</string>\n\
+         \t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{escaped}</string>\n\t</array>\n\
+         \t<key>RunAtLoad</key>\n\t<true/>\n\
+         \t<key>ProcessType</key>\n\t<string>Interactive</string>\n\
+         </dict>\n</plist>\n"
+    );
+    if let Some(dir) = agent.parent() {
+        std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    }
+    std::fs::write(&agent, plist).map_err(|error| error.to_string())
+}
+
+/// The menu bar tints the template icon itself, and the dot is a view over
+/// it (`set_status_dot`).
+pub fn tray_icon(_template: &[u8], _template_size: u32, _dot: Option<StatusDot>) -> Option<(Vec<u8>, u32)> {
+    None
+}
+
+/// A notification in the notification centre. Through AppleScript: the
+/// UserNotifications framework needs a signed app bundle and a permission
+/// prompt, `display notification` neither (it shows as Script Editor's).
+pub fn notify(title: &str, body: &str) {
+    let (title, body) = (title.to_string(), body.to_string());
+    std::thread::spawn(move || {
+        let status = std::process::Command::new("/usr/bin/osascript")
+            .args(["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run"])
+            .args([&title, &body])
+            .status();
+        if !status.as_ref().is_ok_and(|status| status.success()) {
+            log!("[emendo] notify failed status={status:?}");
+        }
+    });
+}
+
 /// Shows a green or red dot on the menu-bar icon, or none. The icon itself
 /// stays a template image that macOS tints for light and dark menu bars;
 /// only the dot is coloured. Must run on the main thread.
@@ -646,50 +702,6 @@ pub fn target_pid() -> Option<i32> {
 /// again, e.g. after the frontend (re)loaded and lost its state.
 static RESEND: AtomicBool = AtomicBool::new(false);
 
-/// Apps (bundle ids) the user turned Emendo off in, from the settings.
-static EXCLUDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-/// Apps turned off temporarily: (bundle id, until seconds since the epoch).
-static SNOOZED: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
-
-fn now_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-pub fn set_excluded_apps(bundle_ids: Vec<String>) {
-    if let Ok(mut excluded) = EXCLUDED.lock() {
-        *excluded = bundle_ids;
-    }
-}
-
-pub fn snooze_app(bundle_id: &str, seconds: u64) {
-    if let Ok(mut snoozed) = SNOOZED.lock() {
-        snoozed.retain(|(id, _)| id != bundle_id);
-        snoozed.push((bundle_id.to_string(), now_seconds() + seconds));
-    }
-}
-
-pub fn unsnooze_app(bundle_id: &str) {
-    if let Ok(mut snoozed) = SNOOZED.lock() {
-        snoozed.retain(|(id, _)| id != bundle_id);
-    }
-}
-
-fn app_status(bundle_id: &str, name: &str) -> AppStatus {
-    let now = now_seconds();
-    let snoozed_until = SNOOZED.lock().ok().and_then(|mut snoozed| {
-        snoozed.retain(|(_, until)| *until > now);
-        snoozed.iter().find(|(id, _)| id == bundle_id).map(|(_, until)| *until)
-    });
-    AppStatus {
-        bundle_id: bundle_id.to_string(),
-        name: name.to_string(),
-        excluded: EXCLUDED.lock().is_ok_and(|excluded| excluded.iter().any(|id| id == bundle_id)),
-        snoozed_until,
-    }
-}
-
 fn ns_string(value: *mut AnyObject) -> Option<String> {
     let value = unsafe { value.as_ref()? };
     let utf8: *const std::ffi::c_char = unsafe { msg_send![value, UTF8String] };
@@ -712,10 +724,7 @@ fn app_info(pid: i32) -> Option<(String, String)> {
 /// Whether Emendo is off in the app with `pid` (excluded or snoozed). Text of
 /// such apps is never read.
 fn app_blocked(pid: i32) -> bool {
-    app_info(pid).is_some_and(|(bundle, name)| {
-        let status = app_status(&bundle, &name);
-        status.excluded || status.snoozed_until.is_some()
-    })
+    app_info(pid).is_some_and(|(bundle, name)| is_blocked(&bundle, &name))
 }
 
 /// Windows (pid, window hash) already searched for lazily built documents.
@@ -908,16 +917,8 @@ enum TextModel {
     Ranged,
 }
 
-/// Fields up to this length (UTF-16) are read and sent whole; longer ones
-/// only expose the paragraph around the caret until a full check is asked for.
-const FULL_TEXT_LIMIT: usize = 50_000;
 /// Text read around the caret to find its paragraph in large fields.
 const PARAGRAPH_WINDOW: usize = 6_000;
-/// Large fields: text read beyond the visible range, so the paragraphs cut
-/// by the screen edges are complete…
-const VISIBLE_MARGIN: usize = 2_000;
-/// …and at most this much (zoomed-out views can show many pages).
-const VISIBLE_LIMIT: usize = 30_000;
 const RANGE_CHUNK: usize = 20_000;
 
 /// Total length (UTF-16) the field reports, if it does.
@@ -984,12 +985,6 @@ fn field_length(element: &AxElement, model: TextModel) -> Option<usize> {
         TextModel::Markers => marker_text(element).map(|text| text.encode_utf16().count()),
         TextModel::Ranged => character_count(element),
     }
-}
-
-fn utf16_slice(text: &str, start: usize, length: usize) -> Option<String> {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let end = start.checked_add(length)?;
-    (end <= units.len()).then(|| String::from_utf16_lossy(&units[start..end]))
 }
 
 fn read_range(element: &AxElement, model: TextModel, start: usize, length: usize) -> Option<String> {
@@ -1061,52 +1056,6 @@ fn selection(element: &AxElement, model: TextModel) -> Option<CFRange> {
         TextModel::Value => valid_selection(element),
         TextModel::Ranged => valid_selection(element).or_else(|| shared_selection(element)),
     }
-}
-
-fn is_paragraph_separator(unit: u16) -> bool {
-    // \n, \r (Word paragraphs), \u{7} (Word table cell end), \u{c} (page
-    // break), U+2029 paragraph separator.
-    matches!(unit, 0x0A | 0x0D | 0x07 | 0x0C | 0x2029)
-}
-
-/// The paragraph containing `caret`, from `window` (text starting at
-/// `window_start` in the field). Offsets are UTF-16.
-fn paragraph_around(window: &str, window_start: usize, caret: usize) -> Segment {
-    let units: Vec<u16> = window.encode_utf16().collect();
-    let local = caret.saturating_sub(window_start).min(units.len());
-    let start = units[..local]
-        .iter()
-        .rposition(|&unit| is_paragraph_separator(unit))
-        .map_or(0, |index| index + 1);
-    let end = units[local..]
-        .iter()
-        .position(|&unit| is_paragraph_separator(unit))
-        .map_or(units.len(), |index| local + index);
-    Segment {
-        start: window_start + start,
-        text: String::from_utf16_lossy(&units[start..end]),
-    }
-}
-
-/// The whole paragraphs of `window` (text starting at `window_start`): a
-/// paragraph cut at either edge is dropped, unless that edge is the start or
-/// end of the field. Offsets are UTF-16.
-fn whole_paragraphs(window: &str, window_start: usize, field_length: usize) -> Option<Segment> {
-    let units: Vec<u16> = window.encode_utf16().collect();
-    let first = if window_start == 0 {
-        0
-    } else {
-        units.iter().position(|&unit| is_paragraph_separator(unit))? + 1
-    };
-    let last = if window_start + units.len() >= field_length {
-        units.len()
-    } else {
-        units.iter().rposition(|&unit| is_paragraph_separator(unit))?
-    };
-    (first < last).then(|| Segment {
-        start: window_start + first,
-        text: String::from_utf16_lossy(&units[first..last]),
-    })
 }
 
 /// The character (UTF-16 offset) at a screen point.
@@ -1374,20 +1323,6 @@ fn expose_web_content(pid: i32) {
         let result = app.set("AXManualAccessibility", CFBoolean::true_value().as_CFTypeRef());
         log!("[emendo] exposed web content pid={pid} result={result}");
     }
-}
-
-/// Whether a field label, placeholder or id names a user name, e-mail address,
-/// password or one-time code.
-fn login_label(label: &str) -> bool {
-    const PARTS: [&str; 15] = [
-        "username", "user name", "user id", "userid", "benutzer", "email", "e-mail", "login", "log in",
-        "sign in", "signin", "anmelde", "passw", "kennwort", "passcode",
-    ];
-    const CODES: [&str; 6] = ["one-time", "one_time", "verification code", "bestätigungscode", "sicherheitscode", "2fa"];
-    const WORDS: [&str; 3] = ["pin", "otp", "tan"];
-    let label = label.to_lowercase();
-    PARTS.iter().chain(&CODES).any(|part| label.contains(part))
-        || label.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
 }
 
 /// Single-line fields for logging in (user name, e-mail, one-time code). Their
@@ -2042,21 +1977,6 @@ fn line_rects(element: &AxElement, model: TextModel, start: usize, end: usize) -
     lines
 }
 
-/// How far around its expected position a suggestion's text is searched for
-/// when the field's text moved (UTF-16 units).
-const RELOCATE_WINDOW: usize = 600;
-
-/// Offset of the occurrence of `needle` in `window` (which starts at
-/// `window_start`) closest to `expected`, in UTF-16 units.
-fn nearest_occurrence(window: &str, window_start: usize, needle: &str, expected: usize) -> Option<usize> {
-    if needle.is_empty() {
-        return None;
-    }
-    window
-        .match_indices(needle)
-        .map(|(byte, _)| window_start + window[..byte].encode_utf16().count())
-        .min_by_key(|start| start.abs_diff(expected))
-}
 
 /// Where `text` actually is: at `start` if it still reads so, else the
 /// nearest occurrence around it. Underlines must never land on other text.
@@ -2225,10 +2145,7 @@ pub fn read_target_text() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        login_label, lossy_string, nearest_occurrence, paragraph_around, piece_ranges, shift_selection,
-        whole_paragraphs, CFRange,
-    };
+    use super::{lossy_string, piece_ranges, shift_selection, CFRange};
     use core_foundation::{
         base::{kCFAllocatorDefault, TCFType},
         string::{CFString, CFStringCreateWithCharacters},
@@ -2254,27 +2171,6 @@ mod tests {
             ]
         );
         assert_eq!(piece_ranges("abc", &["x".into(), "b".into()]), vec![None, Some((1, 2))]);
-    }
-
-    #[test]
-    fn recognises_login_labels() {
-        for label in [
-            "Email or phone",
-            "E-Mail-Adresse",
-            "login_field",
-            "Benutzername",
-            "Username",
-            "Passwort",
-            "Enter your PIN",
-            "Bestätigungscode",
-            "one-time-code",
-            "Anmeldename",
-        ] {
-            assert!(login_label(label), "{label}");
-        }
-        for label in ["Message #general", "Betreff", "Subject", "Search", "Kommentar", "Spinning", "Shopping list"] {
-            assert!(!login_label(label), "{label}");
-        }
     }
 
     #[test]
@@ -2305,44 +2201,4 @@ mod tests {
         assert_eq!(range(12, 0), (16, 0));
     }
 
-    #[test]
-    fn relocates_to_the_nearest_occurrence() {
-        let window = "das Haus und das Haus und das Haus";
-        // Occurrences at 0, 13 and 26; the one closest to 15 is 13.
-        assert_eq!(nearest_occurrence(window, 1000, "das Haus", 1015), Some(1013));
-        assert_eq!(nearest_occurrence(window, 1000, "fehlt", 1015), None);
-        assert_eq!(nearest_occurrence("😀 das", 0, "das", 0), Some(3));
-    }
-
-    #[test]
-    fn finds_the_paragraph_around_the_caret() {
-        let text = "Erster Absatz.\rZweiter Absatz hier.\rDritter.";
-        let second = paragraph_around(text, 0, 20);
-        assert_eq!((second.start, second.text.as_str()), (15, "Zweiter Absatz hier."));
-        // Caret at the very end of a paragraph (just before the separator).
-        assert_eq!(paragraph_around(text, 0, 35).text, "Zweiter Absatz hier.");
-        assert_eq!(paragraph_around(text, 0, 0).text, "Erster Absatz.");
-        assert_eq!(paragraph_around(text, 0, 44).text, "Dritter.");
-    }
-
-    #[test]
-    fn paragraph_offsets_include_the_window_start_and_count_utf16() {
-        // "😀" is two UTF-16 units; Word table cells end with \u{7}.
-        let window = "a😀b\u{7}Zelle zwei\nnext";
-        let cell = paragraph_around(window, 1000, 1007);
-        assert_eq!((cell.start, cell.text.as_str()), (1005, "Zelle zwei"));
-    }
-
-    #[test]
-    fn visible_window_keeps_only_whole_paragraphs() {
-        // Cut at both edges: the partial first and last paragraphs go.
-        let window = "ende.\rGanz 😀 drin.\rAuch drin.\ram Anf";
-        let inner = whole_paragraphs(window, 500, 10_000).expect("whole paragraphs");
-        assert_eq!((inner.start, inner.text.as_str()), (506, "Ganz 😀 drin.\rAuch drin."));
-        // At the start and end of the field nothing is cut.
-        let all = whole_paragraphs("Erster.\rZweiter", 0, 15).expect("whole field");
-        assert_eq!((all.start, all.text.as_str()), (0, "Erster.\rZweiter"));
-        // No separator inside a cut window: nothing whole to check.
-        assert!(whole_paragraphs("mitten im Absatz", 100, 10_000).is_none());
-    }
 }

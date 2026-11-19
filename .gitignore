@@ -6,3 +6,5 @@ src-tauri/gen/
 .DS_Store
 .claude/
 src-tauri/preset/*.json
+# Copied by scripts/release-windows.ps1 for the installer
+src-tauri/windows/WebView2Loader.dll

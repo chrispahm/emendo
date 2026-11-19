@@ -110,12 +110,24 @@ pub enum StatusDot {
     Red,
 }
 
+#[cfg(any(target_os = "macos", windows))]
+mod apps;
+#[cfg(any(target_os = "macos", windows))]
+pub use apps::{set_excluded_apps, snooze_app, unsnooze_app};
+#[cfg(any(target_os = "macos", windows))]
+mod text;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use self::windows::*;
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod unsupported {
     use super::*;
     use tauri::AppHandle;
@@ -148,6 +160,13 @@ mod unsupported {
         Err("Copying is not implemented for this platform yet".into())
     }
     pub fn set_status_dot(_dot: Option<StatusDot>) {}
+    pub fn tray_icon(_template: &[u8], _template_size: u32, _dot: Option<StatusDot>) -> Option<(Vec<u8>, u32)> {
+        None
+    }
+    pub fn notify(_title: &str, _body: &str) {}
+    pub fn set_start_at_login(_enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
     pub fn resend_focused_field() {}
     pub fn overlay_panel_state(_ns_window: *mut std::ffi::c_void) -> String {
         String::new()
@@ -202,5 +221,5 @@ mod unsupported {
         Err("Reading text is not implemented for this platform yet".into())
     }
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub use unsupported::*;

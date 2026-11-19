@@ -175,6 +175,7 @@ public static class Probe {
                 if (replace) {
                     uint fgPid; GetWindowThreadProcessId(GetForegroundWindow(), out fgPid);
                     W("foreground pid before typing: {0} (element pid {1})", fgPid, el.CurrentProcessId);
+                    if (fgPid != (uint)el.CurrentProcessId) { W("not typing: another app is in front"); return; }
                     W("SendInput sent {0} events", TypeText("Fehler"));
                     Thread.Sleep(500);
                     string after = Doc.GetText(-1);

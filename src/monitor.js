@@ -25,6 +25,12 @@ export async function refreshFingerprint() {
   state.fingerprints = { prompt, languagetool };
   checker.setFingerprint(prompt);
   checker.setLanguageToolFingerprint(languagetool);
+  // Once seen on Windows (2026-11-11): LanguageTool not asked and the rewrite
+  // modes in English for one session; this shows which side had what.
+  console.info("[emendo] fingerprints", {
+    languagetool: Boolean(languagetool),
+    modes: (state.config?.rewrite_modes || []).map((mode) => mode.name).join(","),
+  });
 }
 
 /** Coalesces checker updates into one overlay update per animation-ish tick. */
@@ -131,14 +137,28 @@ async function hideOverlay(reason) {
  * got; the menu bar works out the rest of its status itself.
  */
 function publishDocumentState(view) {
+  const finished = Boolean(view?.progress && view.progress.done >= view.progress.total && !view.checking);
   const document = {
     canCheckDocument: Boolean(view?.canCheckDocument),
     progress: view?.progress ? [view.progress.done, view.progress.total] : null,
+    checked: finished ? documentFindings(view) : null,
   };
+  // The user asked from the menu and may not be looking at it any more.
+  if (finished && state.documentRequested) {
+    state.documentRequested = false;
+    const body = view.failedCount > 0 ? document.checked : t("notify.document_checked", { issues: document.checked });
+    invoke("notify", { title: "Emendo", body }).catch(() => {});
+  }
   const signature = JSON.stringify(document);
   if (signature === state.documentState) return;
   state.documentState = signature;
   invoke("set_document_state", { document }).catch(() => {});
+}
+
+/** What a whole-document check found: "37 Hinweise", and what it could not check. */
+function documentFindings(view) {
+  const issues = t("status.check.issues", { count: view.issues.length });
+  return view.failedCount > 0 ? t("notify.document_unchecked", { issues, count: view.failedCount }) : issues;
 }
 
 async function setPaused(paused) {
@@ -180,8 +200,13 @@ export async function initMain() {
       setDiagnostic("event", "status.event.focus_cleared", { time: timestamp() });
       void hideOverlay("status.overlay.hidden_focus");
     }),
-    listen("check-document", () => {
-      checker.checkWholeDocument().catch((error) => setDiagnostic("check", "status.check.read_failed", { error: diagnosticError(error) }));
+    listen("check-document", async () => {
+      try {
+        state.documentRequested = await checker.checkWholeDocument();
+      } catch (error) {
+        setDiagnostic("check", "status.check.read_failed", { error: diagnosticError(error) });
+        invoke("notify", { title: "Emendo", body: t("notify.document_failed", { error: diagnosticError(error) }) }).catch(() => {});
+      }
     }),
     listen("check-partial", ({ payload }) => checker.partial(payload)),
     listen("fix-applied", ({ payload }) => checker.applied(payload)),

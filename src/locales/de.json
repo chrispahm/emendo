@@ -20,6 +20,8 @@
   "permission.process": "Aktueller Prozess: {path}",
 
   "interface.language": "Sprache",
+  "general.start_at_login": "Beim Anmelden starten",
+  "general.start_at_login.hint": "Emendo startet nach der Anmeldung am Computer und prüft sofort.",
   "interface.system": "Systemsprache ({language})",
 
   "backend.base_url": "OpenAI-kompatible Basis-URL",
@@ -62,6 +64,7 @@
   "excluded.legend": "Ausgeschlossene Apps",
   "excluded.hint": "Emendo liest in diesen Apps nie Text",
   "excluded.help": "Um Emendo in einer anderen App auszuschalten: diese App öffnen und im Menüleistensymbol „Emendo in … ausschalten“ wählen.",
+  "excluded.help_windows": "Um Emendo in einer anderen App auszuschalten: diese App öffnen, mit der rechten Maustaste auf das Emendo-Symbol in der Taskleiste klicken und „Emendo in … ausschalten“ wählen.",
   "excluded.none": "Keine Apps ausgeschlossen.",
   "excluded.remove": "Emendo in {app} wieder einschalten",
   "excluded.remove.title": "Emendo wieder einschalten",
@@ -167,6 +170,12 @@
   "mode.enabled": "An",
   "mode.remove": "Modus entfernen",
 
+  "notify.document_checked": "Dokument geprüft: {issues}",
+  "notify.document_unchecked": { "one": "{issues}, {count} Abschnitt konnte nicht geprüft werden", "other": "{issues}, {count} Abschnitte konnten nicht geprüft werden" },
+  "notify.document_failed": "Dokument konnte nicht geprüft werden: {error}",
+  "notify.updating": "Emendo wird auf Version {version} aktualisiert und startet gleich neu.",
+
+  "window.settings": "Emendo-Einstellungen",
   "tray.starting": "Wird gestartet …",
   "tray.check_document": "Ganzes Dokument prüfen",
   "tray.pause": "Prüfung pausieren",
@@ -188,6 +197,7 @@
   "tray.status.languagetool_error": "LanguageTool-Fehler",
   "tray.status.connecting": "Verbinde mit dem Sprachserver …",
   "tray.status.checking_document": "Prüfe Dokument … {done}/{total}",
+  "tray.status.document_checked": "Dokument geprüft · {issues}",
   "tray.status.checking": "Prüft beim Tippen",
   "tray.probe.unreachable": "Server nicht erreichbar: {error}",
   "tray.probe.status": "Server antwortete mit {status}",

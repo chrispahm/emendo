@@ -10,8 +10,11 @@ document.documentElement.dataset.os = detectOs(navigator.userAgent, new URLSearc
 applyAppearance();
 // Every window follows the system accent colour; an older native side
 // without the command keeps the stylesheet's fallback.
-invoke("get_appearance").then(applyAppearance, (error) => console.warn("[emendo] appearance unavailable", error));
-void listen("appearance-changed", ({ payload }) => applyAppearance(payload));
+// The appearance differs per window (the settings may sit on a material
+// the cards do not), so each window asks for its own.
+const loadAppearance = () => invoke("get_appearance").then(applyAppearance, (error) => console.warn("[emendo] appearance unavailable", error));
+void loadAppearance();
+void listen("appearance-changed", loadAppearance);
 
 if (windowLabel === "overlay") {
   renderOverlay();

@@ -22,16 +22,39 @@ mod platform;
 use i18n::{t, tf};
 use platform::Rect;
 
+/// Broken-down local time for seconds since the epoch.
+fn local_tm(seconds: u64) -> Option<libc::tm> {
+    let time = seconds as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    #[cfg(windows)]
+    let ok = unsafe { libc::localtime_s(&mut tm, &time) } == 0;
+    #[cfg(not(windows))]
+    let ok = !unsafe { libc::localtime_r(&time, &mut tm) }.is_null();
+    ok.then_some(tm)
+}
+
+/// The window's native handle (`NSWindow` on macOS, `HWND` on Windows), the
+/// one the `platform` functions take.
+fn native_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::Result<*mut std::ffi::c_void> {
+    #[cfg(target_os = "macos")]
+    return window.ns_window();
+    #[cfg(windows)]
+    return window.hwnd().map(|hwnd| hwnd.0 as *mut std::ffi::c_void);
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = window;
+        Err(tauri::Error::WindowNotFound)
+    }
+}
+
 /// Local time as `2026-10-13 09:29:01.123`.
 fn timestamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
-    let seconds = now.as_secs() as libc::time_t;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&seconds, &mut tm) }.is_null() {
+    let Some(tm) = local_tm(now.as_secs()) else {
         return format!("{}.{:03}", now.as_secs(), now.subsec_millis());
-    }
+    };
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
         tm.tm_year + 1900,
@@ -42,6 +65,35 @@ fn timestamp() -> String {
         tm.tm_sec,
         now.subsec_millis()
     )
+}
+
+/// The local date and time for the model, e.g. `Wednesday, 11 November 2026, 09:15`.
+fn now_for_model() -> Option<String> {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let tm = local_tm(seconds)?;
+    const DAYS: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const MONTHS: [&str; 12] = [
+        "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+    ];
+    Some(format!(
+        "{}, {} {} {}, {:02}:{:02}",
+        DAYS.get(tm.tm_wday as usize)?,
+        tm.tm_mday,
+        MONTHS.get(tm.tm_mon as usize)?,
+        tm.tm_year + 1900,
+        tm.tm_hour,
+        tm.tm_min
+    ))
+}
+
+/// `message` with today's date and the time in front. Without it models judge
+/// tenses by their own idea of the present: in November 2026 a deadline "zum
+/// 31. Dezember 2025 endete" was "corrected" to "endet", as if in the future.
+fn dated(message: String, now: Option<&str>) -> String {
+    match now {
+        Some(now) => format!("Today is {now} (for dates and tenses; not part of the text).\n\n{message}"),
+        None => message,
+    }
 }
 
 /// Panics go to the log in one timestamped line (with a backtrace when
@@ -58,8 +110,10 @@ fn log_panics() {
     }));
 }
 
-/// The default port of vLLM and SGLang's OpenAI-compatible servers.
-const DEFAULT_BASE_URL: &str = "http://localhost:8000/v1/";
+/// The institute's servers, so a fresh install checks without any setup:
+/// the language model (vLLM, OpenAI-compatible) and LanguageTool.
+const DEFAULT_BASE_URL: &str = "http://134.110.30.46:49157/v1/";
+const DEFAULT_LANGUAGETOOL_URL: &str = "http://134.110.30.47:8105";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -102,6 +156,10 @@ pub struct AppConfig {
     /// "en-US"); empty picks one from the selected text.
     #[serde(default)]
     pub translate_language: String,
+    /// Start Emendo when the user logs in (on by default: it lives in the
+    /// tray and is of no use when it is not running).
+    #[serde(default = "default_true")]
+    pub start_at_login: bool,
 }
 
 /// A way to rewrite the selected text, e.g. "shorten". `prompt` tells the
@@ -221,8 +279,14 @@ The message may first list problems a spell checker already reported; do not rep
 It may also give the document around the text, with the text to check marked ⟦like this⟧: use the document to judge \
 the text (the form of address and names used there, lists and sentences that go on across lines), but report nothing outside the marks. \
 Check only the text after \"Text:\"; where it does not fit its context (e.g. \"du\" where the context says \"Sie\"), that is a problem of the text. \
+The message starts with today's date. Your knowledge ends earlier: judge whether a date is in the past or the future \
+only against today's date, never against what you know, and do not report a tense that fits it (a deadline before today \
+\"endete\", one after today \"endet\"). \
 Letter conventions are not errors: in German, the text after a salutation ending in a comma (\"Hallo Vera,\") goes on in lower case, \
-list items may start in lower case and end with a comma, and closings such as \"Viele Grüße\" take no punctuation.",
+list items may start in lower case and end with a comma, and closings such as \"Viele Grüße\" take no punctuation. \
+Do not assume a sentence break the text does not mark: a word needs a capital as a sentence start only at the start of the text \
+or after a full stop, question mark or exclamation mark. A greeting or thanks run into the sentence without punctuation \
+(\"moin alles klar bei dir?\") lacks a comma after it (\"moin, alles klar\"), not a capital on the next word.",
     );
     prompt
 }
@@ -258,13 +322,14 @@ impl Default for AppConfig {
             temperature: default_temperature(),
             categories: default_categories(),
             excluded_apps: default_excluded_apps(),
-            languagetool_enabled: false,
-            languagetool_url: String::new(),
+            languagetool_enabled: true,
+            languagetool_url: DEFAULT_LANGUAGETOOL_URL.to_string(),
             dictionary: Vec::new(),
             language: String::new(),
             rewrite_modes: default_rewrite_modes(),
             default_action: default_action(),
             translate_language: String::new(),
+            start_at_login: true,
         }
     }
 }
@@ -826,6 +891,7 @@ fn start_underline_tracker(app: AppHandle) {
         let (mut tick, mut still, mut hidden) = (0u64, 0u32, false);
         let mut last_probe: Option<[i64; 4]> = None;
         let mut last_front = None;
+        let own_pid = std::process::id() as i32;
         let (mut last_span, mut had_marks) = (None, false);
         loop {
             std::thread::sleep(TICK);
@@ -836,7 +902,10 @@ fn start_underline_tracker(app: AppHandle) {
                 .lock()
                 .map(|u| (u.probe, !u.sent.is_empty(), u.window))
                 .unwrap_or((None, false, None));
-            let front = platform::frontmost_pid();
+            // Emendo itself in front is no switch: on Windows the card takes
+            // the foreground while its instruction field is used (macOS
+            // keeps the app in front), which closed the card it was for.
+            let front = platform::frontmost_pid().filter(|pid| *pid != own_pid).or(last_front);
             let rounded = probe
                 .and_then(|(start, end)| platform::probe_rect(start, end))
                 .map(|r| [r.x, r.y, r.width, r.height].map(|v| v.round() as i64));
@@ -944,7 +1013,7 @@ fn set_overlay_keyable(app: &AppHandle, keyable: bool) {
     let Some(window) = app.get_webview_window("overlay") else {
         return;
     };
-    let Ok(ns_window) = window.ns_window() else {
+    let Ok(ns_window) = native_window(&window) else {
         return;
     };
     // Raw pointers are not Send; the window outlives the app's main loop.
@@ -1148,11 +1217,64 @@ fn save_config(
     if previous.language != config.language {
         apply_language(&app, &config.language);
     }
+    if previous.start_at_login != config.start_at_login {
+        apply_start_at_login(config.start_at_login);
+    }
     // Other servers, perhaps: the menu-bar status asks them anew.
     if let Ok(mut health) = state.health.lock() {
         *health = Health::default();
     }
     Ok(config)
+}
+
+/// Registers Emendo to start at login, or removes it. Also run at every start,
+/// so the entry follows the app when it moves or is updated. Not for dev
+/// builds, whose binary would then start at every login.
+fn apply_start_at_login(enabled: bool) {
+    if cfg!(debug_assertions) {
+        log!("[emendo] start-at-login={enabled} skipped (dev build)");
+        return;
+    }
+    match platform::set_start_at_login(enabled) {
+        Ok(()) => log!("[emendo] start-at-login={enabled}"),
+        Err(error) => log!("[emendo] start-at-login={enabled} failed error={error}"),
+    }
+}
+
+/// Looks for a newer release (the `latest.json` of the newest GitHub
+/// release, `plugins.updater` in tauri.conf.json) and installs it right
+/// away: the installer runs passively and Emendo starts again. Updates are
+/// signed with the project's update key; one that does not verify is
+/// refused. Release builds only.
+fn check_for_update(app: AppHandle) {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        use tauri_plugin_updater::UpdaterExt;
+        let checked = match app.updater() {
+            Ok(updater) => updater.check().await,
+            Err(error) => Err(error),
+        };
+        let update = match checked {
+            Ok(Some(update)) => update,
+            Ok(None) => {
+                log!("[emendo] update none version={}", app.package_info().version);
+                return;
+            }
+            Err(error) => {
+                log!("[emendo] update check failed error={error}");
+                return;
+            }
+        };
+        log!("[emendo] update from={} to={}", update.current_version, update.version);
+        platform::notify("Emendo", &tf("notify.updating", &[("version", &update.version)]));
+        match update.download_and_install(|_, _| {}, || {}).await {
+            // Windows: the installer has already ended this process.
+            Ok(()) => app.restart(),
+            Err(error) => log!("[emendo] update failed error={error}"),
+        }
+    });
 }
 
 /// The default action if it still names Improve or an enabled mode, else Improve.
@@ -1252,10 +1374,19 @@ fn set_language(language: String, app: AppHandle, state: State<'_, AppState>) ->
     Ok(())
 }
 
+/// The settings window's title, which Windows shows in its title bar and in
+/// Alt+Tab (macOS hides it).
+fn title_settings_window(app: &AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.set_title(&t("window.settings"));
+    }
+}
+
 /// Puts the menu bar into the language for `setting` and tells the windows,
 /// which translate themselves (`language-changed`).
 fn apply_language(app: &AppHandle, setting: &str) {
     i18n::set_language(i18n::resolve(setting));
+    title_settings_window(app);
     if let Some(tray) = app.try_state::<Tray>() {
         let paused = tray.paused.lock().is_ok_and(|paused| *paused);
         let _ = tray.check_document.set_text(t("tray.check_document"));
@@ -1282,8 +1413,14 @@ fn get_process_path() -> String {
 
 /// Whether the cards and the settings sidebar sit on a native material
 /// (`set_effects`) with the window's own shadow. `false` falls back to opaque
-/// cards with a CSS shadow inside a transparent margin (`WINDOW_PAD`).
-const NATIVE_MATERIAL: bool = true;
+/// cards with a CSS shadow inside a transparent margin (`WINDOW_PAD`). The
+/// materials used here (popover, sidebar) are macOS ones; Windows keeps the
+/// opaque cards: its backdrops show on active windows, and a card never is.
+const NATIVE_MATERIAL: bool = cfg!(target_os = "macos");
+
+/// Whether the settings sidebar sits on a native material: macOS's sidebar
+/// material, or Mica on Windows (as in Windows' own Settings).
+const SETTINGS_MATERIAL: bool = cfg!(any(target_os = "macos", windows));
 
 /// What the webviews need to look like the system: its accent colour and
 /// whether the windows have a native material behind them.
@@ -1300,17 +1437,18 @@ fn hex_color(r: f64, g: f64, b: f64) -> String {
     format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
 }
 
-fn appearance() -> Appearance {
+/// The appearance of the webview window `label` (the settings are "main").
+fn appearance(label: &str) -> Appearance {
     Appearance {
         accent: platform::accent_color().map(|(r, g, b)| hex_color(r, g, b)),
-        native_material: NATIVE_MATERIAL,
+        native_material: if label == "main" { SETTINGS_MATERIAL } else { NATIVE_MATERIAL },
     }
 }
 
 /// Runs on the main thread (a synchronous command), as AppKit colours must.
 #[tauri::command]
-fn get_appearance() -> Appearance {
-    appearance()
+fn get_appearance(window: tauri::WebviewWindow) -> Appearance {
+    appearance(window.label())
 }
 
 #[tauri::command]
@@ -1718,11 +1856,14 @@ async fn check_text(
         state.requests.lock().map_err(|_| "request mutex poisoned")?.insert(id, abort);
     }
     let system = system_prompt(&config.categories);
-    let message = check_message(
-        &text,
-        known.as_deref().unwrap_or_default(),
-        before.as_deref().unwrap_or_default(),
-        after.as_deref().unwrap_or_default(),
+    let message = dated(
+        check_message(
+            &text,
+            known.as_deref().unwrap_or_default(),
+            before.as_deref().unwrap_or_default(),
+            after.as_deref().unwrap_or_default(),
+        ),
+        now_for_model().as_deref(),
     );
     let reported = std::sync::atomic::AtomicUsize::new(0);
     let on_partial = |content: &str| {
@@ -1845,7 +1986,7 @@ async fn rewrite_text(
         let partial = PartialRewrite { request_id, text: clean_rewrite(content, &text) };
         let _ = app.emit_to("overlay", "rewrite-partial", partial);
     };
-    let message = rewrite_message(&text, &instruction);
+    let message = dated(rewrite_message(&text, &instruction), now_for_model().as_deref());
     // A translation can be longer than the text; tokens are fewer than chars.
     let max_tokens = (256 + 2 * text.chars().count() as u32).min(8192);
     let request = chat_json(&state, &config, REWRITE_SYSTEM, &message, serde_json::Value::Null, max_tokens, Some(&on_partial));
@@ -2041,7 +2182,7 @@ fn languagetool_fingerprint(state: State<'_, AppState>) -> Result<String, String
 }
 
 /// Bump when the request format changes in a way that changes results.
-const PROMPT_VERSION: &str = "3";
+const PROMPT_VERSION: &str = "5";
 
 /// FNV-1a: a stable hash (unlike std's DefaultHasher) for persisted keys.
 fn fnv1a(text: &str) -> u64 {
@@ -2249,7 +2390,7 @@ async fn verify_findings(
         "additionalProperties": false
     });
     let started = std::time::Instant::now();
-    let message = verify_message(&text, &findings);
+    let message = dated(verify_message(&text, &findings), now_for_model().as_deref());
     let max_tokens = 40 + 40 * findings.len() as u32;
     let content = chat_json(&state, &config, VERIFY_PROMPT, &message, schema, max_tokens, None).await?;
     let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
@@ -2459,7 +2600,7 @@ fn set_overlay_expanded(
     layout.anchor = if expanded { anchor } else { None };
     let direction = apply_overlay_layout(&app, &mut layout)?;
     if let (true, Some(window)) = (layout.expanded, app.get_webview_window("overlay")) {
-        if let Ok(ns_window) = window.ns_window() {
+        if let Ok(ns_window) = native_window(&window) {
             log!("[emendo] overlay-panel {}", platform::overlay_panel_state(ns_window));
             if NATIVE_MATERIAL {
                 // Queued after the resize: the shadow follows the new size.
@@ -2515,11 +2656,9 @@ const SNOOZE_SECONDS: u64 = 60 * 60;
 
 /// Local "HH:MM" for seconds since the epoch.
 fn local_time(seconds: u64) -> String {
-    let time = seconds as libc::time_t;
-    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
-    if unsafe { libc::localtime_r(&time, &mut parts) }.is_null() {
+    let Some(parts) = local_tm(seconds) else {
         return String::new();
-    }
+    };
     format!("{:02}:{:02}", parts.tm_hour, parts.tm_min)
 }
 
@@ -2629,6 +2768,12 @@ fn tray_icon_image() -> tauri::image::Image<'static> {
     tauri::image::Image::new_owned(rgba, frame.width, frame.height)
 }
 
+/// The tray icon with `dot` drawn in, where the platform draws it itself.
+fn drawn_tray_icon(template: &tauri::image::Image<'_>, dot: Option<platform::StatusDot>) -> Option<tauri::image::Image<'static>> {
+    let (rgba, size) = platform::tray_icon(template.rgba(), template.width(), dot)?;
+    Some(tauri::image::Image::new_owned(rgba, size, size))
+}
+
 fn show_settings(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.unminimize();
@@ -2643,8 +2788,11 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let pause = MenuItem::with_id(app, "pause", t("tray.pause"), true, None::<&str>)?;
     let app_toggle = MenuItem::with_id(app, "app_toggle", t("tray.off_in_this_app"), false, None::<&str>)?;
     let app_snooze = MenuItem::with_id(app, "app_snooze", t("tray.off_for_hour"), false, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", t("tray.settings"), true, Some("CmdOrCtrl+,"))?;
-    let quit = MenuItem::with_id(app, "quit", t("tray.quit"), true, Some("CmdOrCtrl+Q"))?;
+    // macOS shows the shortcuts it answers while the menu is open; a Windows
+    // tray menu answers none, so it shows none.
+    let shortcut = |keys: &'static str| cfg!(target_os = "macos").then_some(keys);
+    let settings = MenuItem::with_id(app, "settings", t("tray.settings"), true, shortcut("CmdOrCtrl+,"))?;
+    let quit = MenuItem::with_id(app, "quit", t("tray.quit"), true, shortcut("CmdOrCtrl+Q"))?;
     let menu = Menu::with_items(
         app,
         &[
@@ -2660,8 +2808,11 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             &quit,
         ],
     )?;
+    // The template image is black and only macOS tints it; Windows gets it
+    // drawn in the taskbar's colour.
+    let icon = drawn_tray_icon(&tray_icon_image(), None).unwrap_or_else(tray_icon_image);
     TrayIconBuilder::with_id("emendo")
-        .icon(tray_icon_image())
+        .icon(icon)
         .icon_as_template(true)
         .tooltip("Emendo")
         .menu(&menu)
@@ -2711,6 +2862,9 @@ struct DocumentState {
     can_check_document: bool,
     /// (done, total) segments of a running whole-document check.
     progress: Option<(usize, usize)>,
+    /// After a whole-document check: what it found ("37 Hinweise"), worded
+    /// by the frontend, which knows the plural forms.
+    checked: Option<String>,
 }
 
 /// Set by the main window, which runs the checks.
@@ -2718,6 +2872,13 @@ struct DocumentState {
 fn set_document_state(tray: State<'_, Tray>, document: DocumentState) -> Result<(), String> {
     *tray.document.lock().map_err(|_| "tray mutex poisoned")? = document;
     Ok(())
+}
+
+/// A system notification from Emendo (the end of a whole-document check).
+#[tauri::command]
+fn notify(title: String, body: String) {
+    log!("[emendo] notify title={title:?} body={body:?}");
+    platform::notify(&title, &body);
 }
 
 /// What the menu bar shows: the status line, the tooltip and the dot.
@@ -2777,6 +2938,8 @@ fn tray_view(inputs: &TrayInputs) -> TrayView {
             None,
             Some(Green),
         )
+    } else if let Some(checked) = &inputs.document.checked {
+        (tf("tray.status.document_checked", &[("issues", checked)]), None, Some(Green))
     } else {
         (t("tray.status.checking"), None, Some(Green))
     };
@@ -2895,10 +3058,21 @@ fn probe_if_due(app: &AppHandle, server: Server) {
 fn start_status_watch(app: AppHandle) {
     std::thread::spawn(move || {
         let mut shown: Option<TrayView> = None;
+        let template = tray_icon_image();
+        let mut drawn: Option<Vec<u8>> = None;
         loop {
             probe_if_due(&app, Server::Model);
             probe_if_due(&app, Server::LanguageTool);
             let view = tray_view(&tray_inputs(&app));
+            // Drawn every turn: the taskbar's colour can change at any time.
+            if let Some(icon) = drawn_tray_icon(&template, view.dot) {
+                if drawn.as_deref() != Some(icon.rgba()) {
+                    drawn = Some(icon.rgba().to_vec());
+                    if let Some(tray) = app.tray_by_id("emendo") {
+                        let _ = tray.set_icon(Some(icon));
+                    }
+                }
+            }
             if shown.as_ref() != Some(&view) {
                 let tray = app.state::<Tray>();
                 let _ = tray.status.set_text(&view.status);
@@ -2918,18 +3092,32 @@ fn start_status_watch(app: AppHandle) {
     });
 }
 
+/// The client for the language model and LanguageTool.
+///
+/// Always a direct connection, never through a proxy: the servers are the
+/// organisation's own (an address in the user's network), and reqwest would
+/// otherwise take `HTTP(S)_PROXY` from the environment and, on macOS, the
+/// proxy from the system settings, without the exceptions a PAC file makes
+/// for in-house addresses. Through the proxy those servers time out
+/// ("server not reachable") although the browser reaches them.
+fn http_client() -> Client {
+    Client::builder()
+        .no_proxy()
+        // Without timeouts an unreachable server (dropped packets) would
+        // leave checks hanging forever instead of reporting an error.
+        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(std::time::Duration::from_secs(180))
+        .build()
+        .expect("HTTP client")
+}
+
 pub fn run() {
     log_panics();
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(AppState {
             config: Mutex::new(AppConfig::default()),
-            // Without timeouts an unreachable server (dropped packets) would
-            // leave checks hanging forever instead of reporting an error.
-            client: Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .timeout(std::time::Duration::from_secs(180))
-                .build()
-                .expect("HTTP client"),
+            client: http_client(),
             overlay: Mutex::new(OverlayLayout::default()),
             underlines: Mutex::new(Underlines::default()),
             detected_model: Mutex::new(None),
@@ -2968,6 +3156,7 @@ pub fn run() {
             rewrite_text,
             update_rewrite_settings,
             set_document_state,
+            notify,
             refresh_field,
         ])
         .setup(|app| {
@@ -2975,13 +3164,23 @@ pub fn run() {
             i18n::set_language(i18n::resolve(""));
             let config = load_config(&app.handle());
             i18n::set_language(i18n::resolve(&config.language));
+            title_settings_window(app.handle());
+            apply_start_at_login(config.start_at_login);
+            check_for_update(app.handle().clone());
+            log!(
+                "[emendo] config language={} system={:?} modes={} languagetool={}",
+                i18n::language(),
+                platform::preferred_languages(),
+                config.rewrite_modes.iter().map(|mode| mode.name.as_str()).collect::<Vec<_>>().join(","),
+                config.languagetool_enabled && !config.languagetool_url.trim().is_empty()
+            );
             apply_excluded_apps(&config);
             *app.state::<AppState>()
                 .config
                 .lock()
                 .expect("config mutex poisoned") = config;
             if let Some(overlay) = app.get_webview_window("overlay") {
-                match overlay.ns_window() {
+                match native_window(&overlay) {
                     Ok(ns_window) => {
                         platform::make_overlay_panel(ns_window);
                         platform::raise_panel_level(ns_window);
@@ -2996,16 +3195,17 @@ pub fn run() {
                     }
                 }
             }
-            if NATIVE_MATERIAL {
+            if SETTINGS_MATERIAL {
                 if let Some(main) = app.get_webview_window("main") {
-                    let effects = EffectsBuilder::new().effect(Effect::Sidebar).state(EffectState::FollowsWindowActiveState).build();
+                    let effect = if cfg!(windows) { Effect::Mica } else { Effect::Sidebar };
+                    let effects = EffectsBuilder::new().effect(effect).state(EffectState::FollowsWindowActiveState).build();
                     if let Err(error) = main.set_effects(effects) {
                         log!("[emendo] sidebar-material-failed error={error}");
                     }
                 }
             }
             if let Some(underlines) = app.get_webview_window("underlines") {
-                if let Ok(ns_window) = underlines.ns_window() {
+                if let Ok(ns_window) = native_window(&underlines) {
                     platform::make_overlay_panel(ns_window);
                 }
                 // Clicks must reach the app underneath.
@@ -3018,8 +3218,9 @@ pub fn run() {
             platform::watch_app_activation(move |pid| on_app_activated(&handle, pid));
             let handle = app.handle().clone();
             // The user picked another accent colour in System Settings.
+            // Each window asks for its own appearance (get_appearance).
             platform::watch_appearance(move || {
-                let _ = handle.emit("appearance-changed", appearance());
+                let _ = handle.emit("appearance-changed", ());
             });
             // A menu-bar app: no Dock icon, no app menu, settings via the tray.
             #[cfg(target_os = "macos")]
@@ -3062,6 +3263,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(target_os = "macos")]
     fn card_window_is_exactly_the_card_on_native_material() {
         assert!(NATIVE_MATERIAL, "the cards sit on the native material");
         let word = Rect { x: 100.0, y: 100.0, width: 40.0, height: 16.0 };
@@ -3103,6 +3305,27 @@ mod tests {
         if !PRESET.trim().is_empty() {
             assert!(parse_preset(PRESET).is_some(), "src-tauri/preset/settings.json does not parse");
         }
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn card_window_has_a_shadow_margin_without_native_material() {
+        assert!(!NATIVE_MATERIAL);
+        let word = Rect { x: 100.0, y: 100.0, width: 40.0, height: 16.0 };
+        let frame = anchored_frame(&word, CARD_WIDTH, 150.0, &SCREEN);
+        let card_top = word.bottom() + ANCHOR_GAP;
+        assert_eq!(
+            frame.window,
+            Rect {
+                x: word.x - WINDOW_PAD,
+                y: card_top - WINDOW_PAD,
+                width: CARD_WIDTH + 2.0 * WINDOW_PAD,
+                height: 150.0 + 2.0 * WINDOW_PAD,
+            }
+        );
+        // The hover tracker's card area (window minus the margin) is the card.
+        assert!(contains(&frame.window, word.x + 1.0, card_top + 0.5, WINDOW_PAD));
+        assert!(!contains(&frame.window, word.x + 1.0, card_top - 0.5, WINDOW_PAD));
     }
 
     #[test]
@@ -3488,6 +3711,17 @@ mod tests {
     }
 
     #[test]
+    fn messages_start_with_today() {
+        assert_eq!(
+            dated("Text:\nendete".into(), Some("Wednesday, 11 November 2026, 09:15")),
+            "Today is Wednesday, 11 November 2026, 09:15 (for dates and tenses; not part of the text).\n\nText:\nendete"
+        );
+        assert_eq!(dated("Text:\nx".into(), None), "Text:\nx");
+        let now = now_for_model().expect("local time");
+        assert!(now.contains(" 20") && now.contains(", ") && now.contains(':'), "{now}");
+    }
+
+    #[test]
     fn rewrite_message_puts_the_instruction_before_the_text() {
         assert_eq!(rewrite_message("Hallo", " Shorten it. "), "Instruction: Shorten it.\n\nText:\nHallo");
     }
@@ -3567,12 +3801,23 @@ mod tests {
 
     #[test]
     fn whole_document_check_is_offered_only_when_it_can_run() {
-        let long = DocumentState { can_check_document: true, progress: None };
+        let long = DocumentState { can_check_document: true, ..Default::default() };
         assert!(tray_view(&TrayInputs { document: long.clone(), ..inputs() }).can_check_document);
         assert!(!tray_view(&TrayInputs { document: long.clone(), paused: true, ..inputs() }).can_check_document);
-        let running = DocumentState { can_check_document: false, progress: Some((3, 10)) };
+        let running = DocumentState { progress: Some((3, 10)), ..Default::default() };
         let view = tray_view(&TrayInputs { document: running, ..inputs() });
         assert!(!view.can_check_document);
         assert_eq!(view.status, "Checking document… 3/10");
+    }
+
+    #[test]
+    fn a_checked_document_says_what_was_found() {
+        let checked = DocumentState { checked: Some("37 suggestions".into()), ..Default::default() };
+        let view = tray_view(&TrayInputs { document: checked.clone(), ..inputs() });
+        assert_eq!(view.status, "Document checked · 37 suggestions");
+        assert_eq!(view.dot, Some(platform::StatusDot::Green));
+        // A server problem still comes first.
+        let view = tray_view(&TrayInputs { document: checked, model: Reach::Failed("500".into()), ..inputs() });
+        assert_eq!(view.dot, Some(platform::StatusDot::Red));
     }
 }

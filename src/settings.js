@@ -54,6 +54,9 @@ const fieldError = (name) => `<p class="field-error" data-for="${name}" hidden><
 
 export function renderSettings() {
   document.documentElement.classList.add("settings-window");
+  // Windows needs no permission for UI Automation, and has a taskbar icon
+  // instead of a menu-bar one.
+  const windows = document.documentElement.dataset.os === "windows";
   app.innerHTML = `
     <div class="settings">
       <div class="drag-strip" data-tauri-drag-region></div>
@@ -67,7 +70,7 @@ export function renderSettings() {
       <form id="config-form" class="content" novalidate>
         <section class="page" id="page-general" role="tabpanel" aria-labelledby="tab-general" hidden>
           <h1 class="page-title" data-i18n="nav.general"></h1>
-          <div class="group">
+          <div class="group" ${windows ? "hidden" : ""}>
             <div class="row">
               <div class="row-text"><div class="row-label" data-i18n="permission.title"></div><div id="permission-copy" class="row-desc" data-i18n="permission.checking"></div></div>
               <span id="permission-badge" class="pill" data-i18n="permission.badge.checking"></span>
@@ -81,6 +84,7 @@ export function renderSettings() {
               <label class="row-text" for="language-select"><span class="row-label" data-i18n="interface.language"></span></label>
               <select id="language-select"></select>
             </div>
+            <label class="row"><span class="row-text"><span class="row-label" data-i18n="general.start_at_login"></span><span class="row-desc" data-i18n="general.start_at_login.hint"></span></span><input name="start_at_login" type="checkbox" role="switch" /></label>
           </div>
         </section>
 
@@ -133,7 +137,7 @@ export function renderSettings() {
           <h1 class="page-title" data-i18n="nav.apps"></h1>
           <p class="group-caption" data-i18n="excluded.hint"></p>
           <div id="excluded-list" class="group"></div>
-          <p class="group-note" data-i18n="excluded.help"></p>
+          <p class="group-note" data-i18n="${windows ? "excluded.help_windows" : "excluded.help"}"></p>
         </section>
 
         <section class="page" id="page-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
@@ -165,6 +169,7 @@ export function renderSettings() {
   form.elements.debounce_ms.value = state.config.debounce_ms;
   form.elements.temperature.value = state.config.temperature;
   form.elements.languagetool_enabled.checked = Boolean(state.config.languagetool_enabled);
+  form.elements.start_at_login.checked = state.config.start_at_login !== false;
   form.elements.languagetool_url.value = state.config.languagetool_url || "";
   renderDictionary();
   renderCategories(state.config.categories || []);
@@ -554,6 +559,7 @@ function readConfig(form) {
     temperature: Number(field("temperature")),
     languagetool_enabled: languagetoolEnabled,
     languagetool_url: languagetoolUrl,
+    start_at_login: form.elements.start_at_login.checked,
     dictionary: mergeWords(form.elements.dictionary.value.split("\n"), addedWords),
     categories: readList(form, "category"),
     rewrite_modes: readList(form, "mode"),
