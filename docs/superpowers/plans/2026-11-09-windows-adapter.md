@@ -1,0 +1,75 @@
+# Windows adapter: handoff and plan
+
+> **For the next session:** read `docs/superpowers/specs/2026-11-06-windows-ui-automation.md` first; it holds every measurement and the design. This file says where the work stands, how to set up a Windows machine, what to measure there before writing code, and in which order to build the adapter.
+
+**Goal:** Emendo on Windows with the same frontend and platform contract (`src-tauri/src/platform/mod.rs`), using UI Automation (UIA).
+
+**Branch:** `feature/windows-adapter`
+
+## State on 2026-11-09
+
+- **Done:** research on a Windows 11 ARM64 machine without Rust/Node: UIA measured in Notepad, Edge, Electron (Claude app), Win32 `EDIT`/RichEdit, WinForms, and Word 16.0.17928 (unlicensed; a generated `.docx` and a real 69-page document in Protected View). Results and design: the spec above. Probe tools: `scripts/uia-probe/`.
+- **Not done:** no Windows code. `platform/windows.rs` does not exist; Windows falls back to the `unsupported` module in `platform/mod.rs`. **The project has never been compiled on Windows.**
+- **Key decisions so far** (details in the spec):
+  - UTF-16 offsets stay the contract; UIA ranges are translated by measuring text length and correcting (`Character` units differ per provider: UTF-16 in RichEdit, code points in Chromium, Word and the Win32 `EDIT` proxy).
+  - Word gets its own model (`UiaParagraphs`): its `GetText` caps at 65,000 units and can cut multi-paragraph ranges at fields, so Word is read one paragraph at a time with a paragraph table of start offsets.
+  - Chromium and Word: long `Move(Character)` is slow (≈10–13 µs per character) → move from paragraph anchors.
+  - Replace: `Select()` the range, verify the selection's text, then `EM_REPLACESEL` (Win32 edits) or `SendInput` with `KEYEVENTF_UNICODE`; verify the result, as on macOS.
+  - Skip read-only text: `ValuePattern.IsReadOnly`, text attribute `IsReadOnly` (Word Protected View), MSAA read-only bit (Chromium documents).
+
+## 1. Set up the new machine
+
+1. Git, Node 22 (`.nvmrc`), and the Tauri prerequisites for Windows: Rust via rustup (MSVC toolchain), Visual Studio 2022 Build Tools with *Desktop development with C++* (MSVC + Windows SDK). WebView2 ships with Windows 11.
+2. Clone, check out `feature/windows-adapter`, then:
+
+   ```bash
+   npm install
+   npm test
+   cargo test --manifest-path src-tauri/Cargo.toml
+   ```
+
+3. Run the app with `npm run tauri dev` (`scripts/dev-app.sh` and `scripts/release.sh` are macOS-only).
+4. Work from a **non-elevated** terminal: an elevated Emendo or probe can reach elevated windows that a normal Emendo cannot (UIPI), which falsifies results. The first machine's probes all ran elevated.
+
+## 2. Make the existing code build on Windows (step 0)
+
+Expected blockers, not yet confirmed by a compiler:
+
+- `src-tauri/src/lib.rs` calls `window.ns_window()` in `set_overlay_keyable` (~line 947), after the overlay resize (~2436) and in `setup` for the overlay (~2958) and underline windows (~2982). Tauri 2 only has `ns_window()` on macOS (Windows has `hwnd()`). Put a small helper behind `cfg` that yields the native handle as `*mut c_void` on both, and keep the `platform::…(handle)` signatures.
+- `set_effects` with `Effect::Popover` / `Effect::Sidebar`: macOS materials; on Windows pick `Acrylic` (card) and `Mica` (settings), or none at first.
+- README still says Windows builds through the unsupported adapter; correct it once it really does.
+
+Done when `npm run tauri dev` starts on Windows (settings window, tray icon; no field monitoring yet) and the tests pass.
+
+## 3. Measure Office on the new machine (before writing the Word code)
+
+Use **copies** of real documents. `probe.ps1` only reads unless it gets `-Select`/`-Replace`; `-Replace` types into the field. Record the results in the spec (section 2 tables, section 4, *Open points*).
+
+| What | How |
+|---|---|
+| Word, editable long document (no Protected View) | caret in the document, `powershell -File scripts\uia-probe\probe.ps1`; `scripts\uia-probe\word-long.ps1 -Title "<title>"` |
+| Typed replacement keeps undo and formatting | in a copy: `probe.ps1 -Word <a misspelt word> -Select -Replace`, then Ctrl+Z in Word |
+| Do paragraph ranges follow edits? | new small script: keep a range of paragraph N, type in an earlier paragraph, read the kept range again (decides whether the paragraph table can be patched instead of rebuilt) |
+| Comments, footnotes, headers, text boxes, track changes | caret in each, `probe.ps1`; note whether the focused element and its text range are separate stories |
+| Classic Outlook compose (Word's editor), new Outlook (WebView2), Teams, Chrome, Firefox | caret in a compose/message field, `probe.ps1` (`-TreeDepth 2` for structure) |
+| Mixed DPI | if two monitors with different scaling: bounds of a word on each (`probe.ps1`) vs. its position on screen |
+| Elevated windows | non-elevated `probe.ps1` with an administrator terminal in front |
+
+## 4. Build the adapter
+
+Order from the spec, section 5:
+
+1. `platform/windows.rs` behind `cfg(windows)` (dependency: the `windows` crate, features listed in the spec), monitor thread (MTA, UIA timeouts), `FieldSnapshot` for `Uia` fields → checks run in Notepad and Edge.
+2. Offset mapping with anchors and the `UiaParagraphs` model for Word, `span_rects`, `probe_rect`, overlay window styles (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`) → underlines and cards.
+3. `replace_range` (typed keys / `EM_REPLACESEL`), caret restore → suggestions apply.
+4. Mouse hook (`WH_MOUSE_LL`), foreground hook, tray dot as icon variants, accent colour, window materials → parity with macOS.
+5. `EditMessages` model (WinForms), per-monitor DPI conversion, hung apps, elevated windows; installer (MSI/NSIS, signing).
+
+Keep the pure parts (offset correction, paragraph table, the line merging) free of COM so they can be unit-tested with `cargo test` like the macOS helpers.
+
+## Notes for the tools
+
+- PowerShell's built-in `System.Windows.Automation` uses its own proxies and showed Win32 fields as `Pane` without patterns; the probe uses the native COM API instead, through an interop DLL it generates into `%TEMP%\emendo-uia-probe` (no SDK, Python or Rust needed).
+- In PowerShell, `R` is an alias of `Invoke-History`; don't name helper functions `R`.
+- `notepad.exe` is a stub: the window belongs to another PID. Take PIDs from the element.
+- Searching Word's whole UIA tree takes seconds and can time out; `word-long.ps1` goes through the largest visible `_WwG` window instead.

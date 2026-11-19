@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><title>Emendo UIA probe page</title>
+<style>body{font:16px Segoe UI;margin:20px} textarea,div[contenteditable]{width:500px;border:1px solid #888;padding:6px;margin:8px 0;display:block}</style></head>
+<body>
+<textarea id="ta" rows="4">Hallo Welt 😀 Test.
+Zweite Zeile mit Fehlre und äöü.</textarea>
+<div id="ce" contenteditable="true"><p>Liebe Grüße 😀 aus <b>Berlin</b>.</p><p>Dritter Absatz mit Fehlre drin.</p></div>
+<input id="pw" type="password" value="geheim">
+<input id="in" type="text" value="Ein Eingabefeld mit Fehlre">
+<script>document.getElementById(location.hash === '#ce' ? 'ce' : 'ta').focus();</script>
+</body></html>
