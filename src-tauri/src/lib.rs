@@ -10,15 +10,19 @@ use tauri::{
 };
 
 /// `eprintln!` with the local time in front, so the dev log shows when
-/// things happened (e.g. how long before a hang a panic occurred).
+/// things happened (e.g. how long before a hang a panic occurred), with the
+/// same line kept in the rotating log file and the in-memory ring.
 macro_rules! log {
-    ($($arg:tt)*) => {
-        eprintln!("{} {}", $crate::timestamp(), format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        let line = format!("{} {}", $crate::timestamp(), format_args!($($arg)*));
+        eprintln!("{line}");
+        $crate::telemetry::logfile::write_line(&line)
+    }};
 }
 
 mod i18n;
 mod platform;
+mod telemetry;
 use i18n::{t, tf};
 use platform::Rect;
 
@@ -3366,6 +3370,8 @@ pub fn run() {
             pause_shortcuts,
         ])
         .setup(|app| {
+            // Lines logged before this call are already in the ring.
+            telemetry::logfile::init(&app.path().app_log_dir()?);
             // Before loading: a new configuration's categories are named in it.
             i18n::set_language(i18n::resolve(""));
             let config = load_config(&app.handle());
