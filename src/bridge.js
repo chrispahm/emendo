@@ -65,6 +65,9 @@ function mockOverlayPayload() {
   };
 }
 
+const MOCK_SHORTCUT = params.get("os") === "windows" || /Windows/.test(navigator.userAgent) ? "Control+Alt+Shift+KeyE" : "Control+Alt+KeyE";
+const mockShortcuts = [{ action: "improve", shortcut: { keys: MOCK_SHORTCUT, key: "E" }, default: { keys: MOCK_SHORTCUT, key: "E" }, error: null }];
+
 const mockCommands = {
   get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "", start_at_login: true }),
   add_to_dictionary: () => null,
@@ -93,6 +96,13 @@ const mockCommands = {
   set_overlay_focus: () => null,
   copy_text: () => null,
   update_rewrite_settings: () => null,
+  get_shortcuts: () => mockShortcuts,
+  set_shortcut: ({ action, shortcut }) => {
+    const info = mockShortcuts.find((item) => item.action === action);
+    info.shortcut = shortcut || info.default;
+    return mockShortcuts;
+  },
+  pause_shortcuts: () => null,
   cancel_check: () => null,
   // Streams the canned answer word by word, like the model would.
   rewrite_text: async ({ instruction, requestId }) => {

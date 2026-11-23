@@ -4,6 +4,7 @@ import { IMPROVE } from "./rewrite.js";
 import { checker, refreshFingerprint } from "./monitor.js";
 import { app, state } from "./state.js";
 import { createSaveQueue, listForSave, mergeWords, needsCacheReset, validateField } from "./settings-model.js";
+import { formatShortcut, heldModifiers, recordShortcut } from "./shortcut.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 
 /** Sets a status: a translation key, or a function returning the text (for composed ones). */
@@ -85,6 +86,18 @@ export function renderSettings() {
               <select id="language-select"></select>
             </div>
             <label class="row"><span class="row-text"><span class="row-label" data-i18n="general.start_at_login"></span><span class="row-desc" data-i18n="general.start_at_login.hint"></span></span><input name="start_at_login" type="checkbox" role="switch" /></label>
+          </div>
+          <p class="group-caption" data-i18n="shortcuts.title"></p>
+          <div class="group" id="shortcut-list">
+            <div class="row shortcut-row" data-action="improve">
+              <span class="row-text">
+                <span class="row-label" id="shortcut-label-improve" data-i18n="shortcuts.improve"></span>
+                <span class="row-desc" data-i18n="shortcuts.improve.hint"></span>
+                <span class="shortcut-message" id="shortcut-message-improve" role="status"></span>
+              </span>
+              <button class="shortcut-reset" type="button" data-i18n="shortcuts.reset" hidden></button>
+              <button class="button shortcut-field" type="button" aria-labelledby="shortcut-label-improve shortcut-keys-improve" aria-describedby="shortcut-message-improve"><span id="shortcut-keys-improve"></span></button>
+            </div>
           </div>
         </section>
 
@@ -231,6 +244,8 @@ export function renderSettings() {
   document.querySelector("#language-select").addEventListener("change", (event) => void changeLanguage(event.target.value));
   document.querySelector("#permission-button").addEventListener("click", () => invoke("open_accessibility_settings"));
   document.querySelector("#test-overlay-button").addEventListener("click", testOverlay);
+  wireShortcuts(document.querySelector("#shortcut-list"));
+  void loadShortcuts();
   void invoke("get_process_path").then((path) => {
     state.processPath = path;
     updateProcessPath();
@@ -266,6 +281,7 @@ function translateSettings() {
   renderLanguageSelect();
   renderDefaultAction();
   renderExcludedApps();
+  renderShortcuts();
   updateProcessPath();
   updatePermissionUI();
   updateDiagnosticsUI();
@@ -315,6 +331,121 @@ function updateProcessPath() {
   if (!node || !state.processPath) return;
   node.textContent = t("permission.process", { path: state.processPath });
   node.title = state.processPath;
+}
+
+/* ---------- Keyboard shortcuts ----------
+   Each one is a button showing its keys; clicking it records the next key
+   combination. While recording, the registered shortcuts are let go
+   (pause_shortcuts), so their keys reach this window. A shortcut is saved
+   on its own (set_shortcut), not with the form: it is registered first, and
+   one another app already has is refused. */
+
+// As get_shortcuts reports them: { action, shortcut, default, error }.
+let shortcuts = [];
+// The shortcut being recorded: { action, button }.
+let recording = null;
+// What to say under a shortcut, by action: { key, params, error }.
+const shortcutMessages = {};
+
+const currentOs = () => document.documentElement.dataset.os;
+const keyNames = () => ({ ctrl: t("shortcut.key.ctrl"), alt: t("shortcut.key.alt"), shift: t("shortcut.key.shift"), win: t("shortcut.key.win"), space: t("shortcut.key.space") });
+
+async function loadShortcuts() {
+  try {
+    shortcuts = await invoke("get_shortcuts");
+  } catch (error) {
+    console.warn("[emendo] loading the shortcuts failed", error);
+  }
+  renderShortcuts();
+}
+
+function renderShortcuts() {
+  for (const row of document.querySelectorAll(".shortcut-row")) {
+    const { action } = row.dataset;
+    const info = shortcuts.find((item) => item.action === action);
+    row.hidden = !info;
+    if (!info) continue;
+    const button = row.querySelector(".shortcut-field");
+    const isRecording = recording?.action === action;
+    button.classList.toggle("recording", isRecording);
+    button.classList.toggle("off", !info.shortcut.keys && !isRecording);
+    if (!isRecording) button.querySelector("span").textContent = formatShortcut(info.shortcut, currentOs(), keyNames()) || t("shortcuts.off");
+    row.querySelector(".shortcut-reset").hidden = isRecording || info.shortcut.keys === info.default.keys;
+    const message = shortcutMessages[action] || (info.error ? { text: info.error, error: true } : isRecording ? { key: "shortcuts.recording.hint" } : null);
+    const node = row.querySelector(".shortcut-message");
+    node.textContent = message ? message.text ?? t(message.key) : "";
+    node.classList.toggle("error", Boolean(message?.error));
+    button.setAttribute("aria-invalid", String(Boolean(message?.error)));
+  }
+}
+
+function startRecording(button) {
+  const { action } = button.closest(".shortcut-row").dataset;
+  recording = { action, button };
+  delete shortcutMessages[action];
+  renderShortcuts();
+  button.querySelector("span").textContent = t("shortcuts.recording");
+  void invoke("pause_shortcuts", { paused: true }).catch(() => {});
+}
+
+function stopRecording() {
+  if (!recording) return;
+  recording = null;
+  void invoke("pause_shortcuts", { paused: false }).catch(() => {});
+  renderShortcuts();
+}
+
+/** Saves `shortcut` ({ keys, key }; null: the default) for `action`, then ends recording. */
+async function saveShortcut(action, shortcut) {
+  try {
+    shortcuts = await invoke("set_shortcut", { action, shortcut });
+    delete shortcutMessages[action];
+  } catch (error) {
+    shortcutMessages[action] = { text: String(error), error: true };
+  }
+  stopRecording();
+}
+
+function wireShortcuts(list) {
+  list.addEventListener("click", (event) => {
+    const reset = event.target.closest(".shortcut-reset");
+    if (reset) {
+      void saveShortcut(reset.closest(".shortcut-row").dataset.action, null);
+      return;
+    }
+    const button = event.target.closest(".shortcut-field");
+    if (button && !recording) startRecording(button);
+  });
+  list.addEventListener("focusout", (event) => {
+    if (recording && event.target === recording.button) stopRecording();
+  });
+  list.addEventListener("keydown", (event) => {
+    if (!recording || event.target !== recording.button) return;
+    const plain = !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
+    // Tab still moves on (and ends recording).
+    if (event.key === "Tab" && !event.ctrlKey && !event.altKey && !event.metaKey) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const { action, button } = recording;
+    if (event.key === "Escape" && plain) return stopRecording();
+    if ((event.key === "Backspace" || event.key === "Delete") && plain) return void saveShortcut(action, { keys: "", key: "" });
+    const result = recordShortcut(event, currentOs());
+    const label = button.querySelector("span");
+    if (!result) {
+      label.textContent = `${heldModifiers(event, currentOs(), keyNames())}…`;
+    } else if (result.error) {
+      shortcutMessages[action] = { key: result.error, error: true };
+      renderShortcuts();
+      label.textContent = t("shortcuts.recording");
+    } else {
+      void saveShortcut(action, result);
+    }
+  });
+  list.addEventListener("keyup", (event) => {
+    if (!recording || event.target !== recording.button) return;
+    const held = heldModifiers(event, currentOs(), keyNames());
+    recording.button.querySelector("span").textContent = held ? `${held}…` : t("shortcuts.recording");
+  });
 }
 
 async function testOverlay() {

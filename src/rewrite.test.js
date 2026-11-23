@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, isRewritable, wordDiff } from "./rewrite.js";
+import { applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, improveTarget, isRewritable, wordDiff } from "./rewrite.js";
 
 const TEXT = "Ich habe das gestern gemacht weil ich zeit hatte. Das Ergebniss war gut.";
 const issue = (start, end, replacement, extra = {}) => ({ segmentStart: 100, segmentText: TEXT, start, end, replacement, ...extra });
@@ -72,4 +72,15 @@ test("translations go to English from German, else to German", () => {
   assert.equal(defaultTarget("Ich wollte testen, ob die Aufnahme transkribiert wird."), "en-US");
   assert.equal(defaultTarget("I wanted to test whether it works."), "de");
   assert.equal(fillLanguage("Translate into {language}.", "en-US"), "Translate into American English.");
+});
+
+test("the improve shortcut works on the selection, else on the caret's paragraph", () => {
+  const paragraph = { start: 100, text: TEXT };
+  assert.deepEqual(improveTarget({ selection: { start: 104, end: 108 }, selectedText: "habe", paragraph }), { start: 104, end: 108, text: "habe" });
+  assert.deepEqual(improveTarget({ selection: { start: 104, end: 104 }, selectedText: "", paragraph }), { start: 100, end: 100 + TEXT.length, text: TEXT });
+  assert.deepEqual(improveTarget({ paragraph }), { start: 100, end: 100 + TEXT.length, text: TEXT });
+  // Too long to be read, or nothing to work on.
+  assert.equal(improveTarget({ selection: { start: 0, end: 30_000 }, selectedText: null, paragraph }), null);
+  assert.equal(improveTarget({ paragraph: { start: 0, text: "  \n" } }), null);
+  assert.equal(improveTarget(null), null);
 });

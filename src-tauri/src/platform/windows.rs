@@ -259,6 +259,16 @@ unsafe fn take_bool(mut value: VARIANT) -> bool {
 // ---------------------------------------------------------------------------
 // Apps and windows
 
+/// Whether Shift, Ctrl, Alt or a Windows key is held down right now (the
+/// keys of a shortcut the user is still pressing). Typed replacements wait
+/// for them: with Ctrl held, typed text would be shortcuts in the app.
+pub fn modifiers_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT};
+    [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        .any(|key| unsafe { GetAsyncKeyState(key.0 as i32) } as u16 & 0x8000 != 0)
+}
+
 /// Process id of the window in front.
 pub fn frontmost_pid() -> Option<i32> {
     let mut pid = 0u32;

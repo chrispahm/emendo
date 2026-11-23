@@ -214,6 +214,9 @@ mod unsupported {
     pub fn probe_rect(_start: usize, _end: usize) -> Option<Rect> {
         None
     }
+    pub fn modifiers_held() -> bool {
+        false
+    }
     pub fn frontmost_pid() -> Option<i32> {
         None
     }

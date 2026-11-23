@@ -1,7 +1,7 @@
 import { invoke, listen } from "./bridge.js";
 import { createChecker } from "./checker.js";
 import { t } from "./i18n.js";
-import { IMPROVE, isRewritable } from "./rewrite.js";
+import { IMPROVE, fixPlan, improveSelection, improveTarget, isRewritable } from "./rewrite.js";
 import { fieldSummary, isEditing, noteDictionary, onLanguageChanged, renderExcludedApps, renderSettings, setDiagnostic, updatePermissionUI } from "./settings.js";
 import { loadLanguage, state } from "./state.js";
 import { diagnosticError, timestamp } from "./ui.js";
@@ -174,6 +174,48 @@ async function setPaused(paused) {
   }
 }
 
+/** Longest wait for the check of the shortcut's text before giving up. */
+const SHORTCUT_WAIT_MS = 30_000;
+let improving = false;
+
+/**
+ * The "Improve" shortcut: applies every suggestion in the selection (or the
+ * caret's paragraph) as the rewrite card's Improve does, without the card.
+ * It waits for a check still running there; what it cannot do it says in a
+ * notification, as the user is looking at their text, not at Emendo.
+ */
+async function improveByShortcut() {
+  if (improving) return;
+  const say = (key, params) => invoke("notify", { title: "Emendo", body: t(key, params) }).catch(() => {});
+  if (state.paused) return say("shortcut.paused");
+  const field = state.latestField;
+  const target = field && !field.secure ? improveTarget(field) : null;
+  if (!target) return say("shortcut.no_text");
+  improving = true;
+  try {
+    let coverage = checker.coverage(target.start, target.end);
+    for (const started = Date.now(); coverage === "checking" && Date.now() - started < SHORTCUT_WAIT_MS; ) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      coverage = checker.coverage(target.start, target.end);
+    }
+    const issues = checker.view()?.issues || [];
+    const { edits } = improveSelection(target, issues);
+    console.info("[emendo] improve shortcut", { length: target.text.length, coverage, edits: edits.length });
+    if (!edits.length) {
+      return say(coverage === "done" ? "shortcut.clean" : coverage === "failed" ? "rewrite.unchecked" : "shortcut.timeout");
+    }
+    const { steps, segments } = fixPlan(edits.map((edit) => edit.issue), issues);
+    for (const step of steps) await invoke("apply_fix", step);
+    for (const segment of segments) checker.applied(segment);
+    if (coverage !== "done") say("shortcut.applied_partial", { count: edits.length });
+  } catch (error) {
+    console.warn("[emendo] improve shortcut failed", error);
+    say("rewrite.apply_failed", { error: diagnosticError(error) });
+  } finally {
+    improving = false;
+  }
+}
+
 function onFieldUpdate(field) {
   state.latestField = field;
   if (state.paused) return;
@@ -227,6 +269,9 @@ export async function initMain() {
       schedulePublish();
     }),
     listen("pause-changed", ({ payload }) => void setPaused(Boolean(payload))),
+    listen("shortcut", ({ payload }) => {
+      if (payload === "improve") void improveByShortcut();
+    }),
     listen("accessibility-status", ({ payload }) => {
       state.accessibility = Boolean(payload);
       updatePermissionUI();

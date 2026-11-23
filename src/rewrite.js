@@ -15,6 +15,21 @@ export function isRewritable(text) {
 }
 
 /**
+ * What the "Improve" shortcut works on in `field` (a field-update): the
+ * selection, or without one the paragraph with the caret; `null` when
+ * there is neither (or the selection is too long to have been read).
+ */
+export function improveTarget(field) {
+  const range = field?.selection;
+  if (range && range.end > range.start) {
+    return field.selectedText == null ? null : { start: range.start, end: range.end, text: field.selectedText };
+  }
+  const paragraph = field?.paragraph;
+  if (!paragraph?.text.trim()) return null;
+  return { start: paragraph.start, end: paragraph.start + paragraph.text.length, text: paragraph.text };
+}
+
+/**
  * The suggestions "Improve" applies to `selection` ({ start, end, text } in
  * field offsets): those with a replacement that lie wholly inside it and
  * still match its text. Of overlapping ones (a word fix inside a rewritten

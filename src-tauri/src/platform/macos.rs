@@ -159,6 +159,7 @@ extern "C" {
         user_info: *mut c_void,
     ) -> CFTypeRef;
     fn CGEventTapEnable(tap: CFTypeRef, enable: bool);
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -1198,6 +1199,18 @@ fn is_text_role(role: &str) -> bool {
         role,
         "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField" | "AXWebArea"
     )
+}
+
+/// Whether Shift, Control, Option or Command is held down right now (the
+/// keys of a shortcut the user is still pressing). Typed replacements wait
+/// for them: ⌥ with a typed Delete would delete a word.
+pub fn modifiers_held() -> bool {
+    const HID_SYSTEM_STATE: i32 = 1;
+    const SHIFT: u64 = 0x0002_0000;
+    const CONTROL: u64 = 0x0004_0000;
+    const OPTION: u64 = 0x0008_0000;
+    const COMMAND: u64 = 0x0010_0000;
+    unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) & (SHIFT | CONTROL | OPTION | COMMAND) != 0 }
 }
 
 /// Global cursor position in the same top-left-origin space as AX bounds.

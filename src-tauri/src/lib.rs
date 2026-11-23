@@ -160,6 +160,62 @@ pub struct AppConfig {
     /// tray and is of no use when it is not running).
     #[serde(default = "default_true")]
     pub start_at_login: bool,
+    /// Global keyboard shortcuts. Changed only through `set_shortcut`, which
+    /// registers them first: `save_config` keeps the saved ones.
+    #[serde(default)]
+    pub shortcuts: Shortcuts,
+}
+
+/// A global keyboard shortcut. `keys` is an accelerator as global-hotkey
+/// reads it ("Control+Alt+KeyE", physical keys); empty turns it off. `key`
+/// is how its main key is labelled on the user's keyboard ("Z" for KeyY on a
+/// German one), for showing it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct ShortcutSetting {
+    #[serde(default)]
+    pub keys: String,
+    #[serde(default)]
+    pub key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Shortcuts {
+    /// Applies every suggestion in the selection (or the caret's paragraph),
+    /// like the rewrite card's *Improve*, without opening it.
+    #[serde(default = "default_improve_shortcut")]
+    pub improve: ShortcutSetting,
+}
+
+impl Default for Shortcuts {
+    fn default() -> Self {
+        Self { improve: default_improve_shortcut() }
+    }
+}
+
+/// ⌃⌥E on macOS (⌥ alone types characters there: ⌥E is €). On Windows
+/// Ctrl+Alt is AltGr (Ctrl+Alt+E is € on a German keyboard), hence the Shift.
+fn default_improve_shortcut() -> ShortcutSetting {
+    let keys = if cfg!(target_os = "macos") { "Control+Alt+KeyE" } else { "Control+Alt+Shift+KeyE" };
+    ShortcutSetting { keys: keys.into(), key: "E".into() }
+}
+
+/// The shortcut actions, as `set_shortcut` and the `shortcut` event name them.
+const SHORTCUT_ACTIONS: [&str; 1] = ["improve"];
+
+impl Shortcuts {
+    fn get(&self, action: &str) -> Option<&ShortcutSetting> {
+        match action {
+            "improve" => Some(&self.improve),
+            _ => None,
+        }
+    }
+
+    fn get_mut(&mut self, action: &str) -> Option<&mut ShortcutSetting> {
+        match action {
+            "improve" => Some(&mut self.improve),
+            _ => None,
+        }
+    }
 }
 
 /// A way to rewrite the selected text, e.g. "shorten". `prompt` tells the
@@ -330,6 +386,7 @@ impl Default for AppConfig {
             default_action: default_action(),
             translate_language: String::new(),
             start_at_login: true,
+            shortcuts: Shortcuts::default(),
         }
     }
 }
@@ -347,6 +404,8 @@ struct AppState {
     detected_model: Mutex<Option<(String, String)>>,
     /// What the language model's and LanguageTool's servers last answered.
     health: Mutex<Health>,
+    /// Why a shortcut could not be registered, by action (another app has it).
+    shortcut_errors: Mutex<std::collections::HashMap<String, String>>,
 }
 
 /// What Emendo last heard from a server.
@@ -1211,6 +1270,8 @@ fn save_config(
     }
     config.default_action = valid_default_action(&config.default_action, &config.rewrite_modes);
     config.dictionary = normalize_dictionary(std::mem::take(&mut config.dictionary));
+    // Registered and saved by set_shortcut; the form does not send them.
+    config.shortcuts = state.config.lock().map_err(|_| "config mutex poisoned")?.shortcuts.clone();
     write_config(&app, &config)?;
     let previous = std::mem::replace(&mut *state.config.lock().map_err(|_| "config mutex poisoned")?, config.clone());
     apply_excluded_apps(&config);
@@ -2756,6 +2817,138 @@ fn snooze_front_app(app: &AppHandle) {
     update_app_items(app, Some(platform::AppStatus { snoozed_until: Some(until), ..status }));
 }
 
+// ---------- Global shortcuts ----------
+
+/// Registers `shortcuts` in place of the ones registered so far, and notes
+/// those another app already has (`get_shortcuts` reports them).
+fn register_shortcuts(app: &AppHandle, shortcuts: &Shortcuts) {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let manager = app.global_shortcut();
+    if let Err(error) = manager.unregister_all() {
+        log!("[emendo] shortcuts-unregister failed error={error}");
+    }
+    let mut errors = std::collections::HashMap::new();
+    for action in SHORTCUT_ACTIONS {
+        let Some(setting) = shortcuts.get(action) else { continue };
+        if setting.keys.trim().is_empty() {
+            continue;
+        }
+        let result = setting
+            .keys
+            .parse::<tauri_plugin_global_shortcut::Shortcut>()
+            .map_err(|error| error.to_string())
+            .and_then(|hotkey| manager.register(hotkey).map_err(|error| error.to_string()));
+        log!("[emendo] shortcut action={action} keys={:?} ok={}", setting.keys, result.is_ok());
+        if let Err(error) = result {
+            log!("[emendo] shortcut-register failed action={action} error={error}");
+            errors.insert(action.to_string(), t("shortcut.taken"));
+        }
+    }
+    if let Ok(mut current) = app.state::<AppState>().shortcut_errors.lock() {
+        *current = errors;
+    }
+}
+
+/// A registered shortcut was pressed: tell the main window (which runs the
+/// checks) once the keys are let go, as typing a replacement while they are
+/// still held would turn the typed keys into shortcuts of the app.
+fn on_shortcut(app: &AppHandle, pressed: &tauri_plugin_global_shortcut::Shortcut) {
+    let state = app.state::<AppState>();
+    let action = {
+        let Ok(config) = state.config.lock() else { return };
+        SHORTCUT_ACTIONS.into_iter().find(|action| {
+            config
+                .shortcuts
+                .get(action)
+                .and_then(|setting| setting.keys.parse::<tauri_plugin_global_shortcut::Shortcut>().ok())
+                .is_some_and(|hotkey| hotkey == *pressed)
+        })
+    };
+    let Some(action) = action else { return };
+    log!("[emendo] shortcut pressed action={action}");
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while platform::modifiers_held() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let _ = app.emit_to("main", "shortcut", action);
+    });
+}
+
+/// A shortcut as the settings show it: the saved one, the built-in default
+/// and why it does not work, if it does not.
+#[derive(Debug, Clone, Serialize)]
+struct ShortcutInfo {
+    action: String,
+    shortcut: ShortcutSetting,
+    default: ShortcutSetting,
+    error: Option<String>,
+}
+
+fn shortcut_infos(state: &AppState) -> Vec<ShortcutInfo> {
+    let shortcuts = state.config.lock().map(|config| config.shortcuts.clone()).unwrap_or_default();
+    let defaults = Shortcuts::default();
+    let errors = state.shortcut_errors.lock().map(|errors| errors.clone()).unwrap_or_default();
+    SHORTCUT_ACTIONS
+        .into_iter()
+        .map(|action| ShortcutInfo {
+            action: action.into(),
+            shortcut: shortcuts.get(action).cloned().unwrap_or_default(),
+            default: defaults.get(action).cloned().unwrap_or_default(),
+            error: errors.get(action).cloned(),
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn get_shortcuts(state: State<'_, AppState>) -> Vec<ShortcutInfo> {
+    shortcut_infos(&state)
+}
+
+/// Sets the shortcut of `action` (`None`: its default; empty keys: off).
+/// It is registered before it is saved: one another app already has is
+/// refused, and the previous one stays.
+#[tauri::command]
+fn set_shortcut(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    action: String,
+    shortcut: Option<ShortcutSetting>,
+) -> Result<Vec<ShortcutInfo>, String> {
+    let previous = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    let mut next = previous.shortcuts.clone();
+    let slot = next.get_mut(&action).ok_or_else(|| format!("unknown shortcut action {action:?}"))?;
+    *slot = shortcut.unwrap_or_else(|| Shortcuts::default().get(&action).cloned().unwrap_or_default());
+    let keys = slot.keys.trim().to_string();
+    if !keys.is_empty() && keys.parse::<tauri_plugin_global_shortcut::Shortcut>().is_err() {
+        return Err(tf("shortcut.invalid", &[("keys", &keys)]));
+    }
+    register_shortcuts(&app, &next);
+    let refused = state.shortcut_errors.lock().map_err(|_| "shortcut mutex poisoned")?.get(&action).cloned();
+    if let Some(error) = refused {
+        register_shortcuts(&app, &previous.shortcuts);
+        return Err(error);
+    }
+    let config = AppConfig { shortcuts: next, ..previous };
+    write_config(&app, &config)?;
+    *state.config.lock().map_err(|_| "config mutex poisoned")? = config;
+    Ok(shortcut_infos(&state))
+}
+
+/// While the settings record a new shortcut, the registered ones are let go,
+/// so their keys reach the settings window (and trigger nothing).
+#[tauri::command]
+fn pause_shortcuts(app: AppHandle, state: State<'_, AppState>, paused: bool) {
+    if paused {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        let _ = app.global_shortcut().unregister_all();
+    } else {
+        let shortcuts = state.config.lock().map(|config| config.shortcuts.clone()).unwrap_or_default();
+        register_shortcuts(&app, &shortcuts);
+    }
+}
+
 /// The menu-bar icon: a template image (black + alpha) that macOS tints for
 /// light and dark menu bars.
 fn tray_icon_image() -> tauri::image::Image<'static> {
@@ -3115,6 +3308,15 @@ pub fn run() {
     log_panics();
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        on_shortcut(app, shortcut);
+                    }
+                })
+                .build(),
+        )
         .manage(AppState {
             config: Mutex::new(AppConfig::default()),
             client: http_client(),
@@ -3124,6 +3326,7 @@ pub fn run() {
             requests: Mutex::new(std::collections::HashMap::new()),
             schema_unsupported: Mutex::new(Vec::new()),
             health: Mutex::new(Health::default()),
+            shortcut_errors: Mutex::new(std::collections::HashMap::new()),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
@@ -3158,6 +3361,9 @@ pub fn run() {
             set_document_state,
             notify,
             refresh_field,
+            get_shortcuts,
+            set_shortcut,
+            pause_shortcuts,
         ])
         .setup(|app| {
             // Before loading: a new configuration's categories are named in it.
@@ -3175,10 +3381,12 @@ pub fn run() {
                 config.languagetool_enabled && !config.languagetool_url.trim().is_empty()
             );
             apply_excluded_apps(&config);
+            let shortcuts = config.shortcuts.clone();
             *app.state::<AppState>()
                 .config
                 .lock()
                 .expect("config mutex poisoned") = config;
+            register_shortcuts(app.handle(), &shortcuts);
             if let Some(overlay) = app.get_webview_window("overlay") {
                 match native_window(&overlay) {
                     Ok(ns_window) => {
@@ -3291,6 +3499,23 @@ mod tests {
         assert_eq!(preset.language, "");
         assert_eq!(preset.translate_language, "");
         assert_eq!(preset.categories.len(), default_categories().len(), "missing fields keep their defaults");
+    }
+
+    #[test]
+    fn a_config_from_before_shortcuts_gets_the_default_one() {
+        let config: AppConfig = serde_json::from_str(r#"{"base_url":"http://llm/v1","model":""}"#).expect("valid config");
+        assert_eq!(config.shortcuts, Shortcuts::default());
+        let expected = if cfg!(target_os = "macos") { "Control+Alt+KeyE" } else { "Control+Alt+Shift+KeyE" };
+        assert_eq!(config.shortcuts.improve.keys, expected);
+        // Every default is one the shortcut plugin can register.
+        let defaults = Shortcuts::default();
+        for action in SHORTCUT_ACTIONS {
+            let keys = &defaults.get(action).expect("known action").keys;
+            assert!(keys.parse::<tauri_plugin_global_shortcut::Shortcut>().is_ok(), "{keys}");
+        }
+        // Turned off stays off.
+        let off: Shortcuts = serde_json::from_str(r#"{"improve":{"keys":"","key":""}}"#).expect("valid shortcuts");
+        assert!(off.improve.keys.is_empty());
     }
 
     #[test]

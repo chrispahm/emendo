@@ -155,6 +155,15 @@ input[type="checkbox"][role="switch"]:checked::after { transform: translateX(12p
 .button.primary { border-color: transparent; color: var(--text-on-accent); background: var(--accent); }
 .button.primary:hover { background: var(--accent-hover); }
 .button.add { margin: -8px 0 18px; border: 0; padding: 4px; color: var(--accent-text); background: transparent; }
+.shortcut-field { min-width: 96px; font-variant-numeric: tabular-nums; letter-spacing: 0.02em; text-align: center; }
+.shortcut-field.off { color: var(--text-secondary); }
+.shortcut-field.recording { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent); color: var(--text-secondary); }
+.shortcut-reset { flex: none; border: 0; padding: 4px; color: var(--accent-text); background: transparent; font-size: var(--fs-small); }
+.shortcut-reset:hover { text-decoration: underline; }
+.shortcut-reset[hidden] { display: none; }
+.shortcut-message { color: var(--text-secondary); font-size: var(--fs-small); line-height: 1.4; }
+.shortcut-message:empty { display: none; }
+.shortcut-message.error { color: var(--danger); }
 .pill { flex: none; border-radius: 999px; padding: 2px 9px; font-size: var(--fs-small); font-weight: 600; }
 .pill.success { color: var(--success); background: var(--success-soft); }
 .pill.warning { color: var(--warning); background: color-mix(in srgb, var(--warning) 14%, transparent); }

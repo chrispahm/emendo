@@ -49,6 +49,7 @@ fn eval_requests() {
         requests: Mutex::new(std::collections::HashMap::new()),
         schema_unsupported: Mutex::new(Vec::new()),
         health: Mutex::new(Health::default()),
+        shortcut_errors: Mutex::new(std::collections::HashMap::new()),
     };
     let system = system_prompt(&config.categories);
     // EMENDO_EVAL_TODAY fixes the date, so runs on different days compare.
