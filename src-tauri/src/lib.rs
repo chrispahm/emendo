@@ -3370,8 +3370,13 @@ pub fn run() {
             pause_shortcuts,
         ])
         .setup(|app| {
-            // Lines logged before this call are already in the ring.
-            telemetry::logfile::init(&app.path().app_log_dir()?);
+            // Lines logged before this call are already in the ring. Telemetry
+            // must never keep the app from starting: with a missing log dir the
+            // app just goes on without a log file.
+            match app.path().app_log_dir() {
+                Ok(dir) => telemetry::logfile::init(&dir),
+                Err(error) => log!("[emendo] log-dir-unavailable error={error}"),
+            }
             // Before loading: a new configuration's categories are named in it.
             i18n::set_language(i18n::resolve(""));
             let config = load_config(&app.handle());
