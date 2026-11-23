@@ -1333,9 +1333,9 @@ fn check_for_update(app: AppHandle) {
                 log!("[emendo] update none version={}", app.package_info().version);
                 return;
             }
-            Err(_) => {
+            Err(error) => {
                 // The error is not logged: it can carry text from the server.
-                log!("[emendo] update check failed");
+                log!("[emendo] update check failed class={}", telemetry::scrub::error_class(&error));
                 return;
             }
         };
@@ -1344,7 +1344,7 @@ fn check_for_update(app: AppHandle) {
         match update.download_and_install(|_, _| {}, || {}).await {
             // Windows: the installer has already ended this process.
             Ok(()) => app.restart(),
-            Err(_) => log!("[emendo] update failed"),
+            Err(error) => log!("[emendo] update failed class={}", telemetry::scrub::error_class(&error)),
         }
     });
 }
