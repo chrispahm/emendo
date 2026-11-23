@@ -464,7 +464,12 @@ pub fn notify(title: &str, body: &str) {
             .args([&title, &body])
             .status();
         if !status.as_ref().is_ok_and(|status| status.success()) {
-            log!("[emendo] notify failed status={status:?}");
+            // Exit code or a local OS error; never the notification text.
+            let detail = match &status {
+                Ok(exit) => format!("exit-code={}", exit.code().map_or_else(|| "?".into(), |code| code.to_string())),
+                Err(error) => crate::telemetry::scrub::short_error(error),
+            };
+            log!("[emendo] notify failed status={detail}");
         }
     });
 }
@@ -1564,7 +1569,7 @@ pub fn start_monitor(
                             snapshot.caret_bounds.is_some()
                         );
                         if let Err(error) = app.emit("field-update", snapshot) {
-                            log!("[emendo] field-update-emit-failed error={error}");
+                            log!("[emendo] field-update-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
                         }
                     } else if last_geometry != Some(geometry) {
                         last_geometry = Some(geometry);
@@ -1579,7 +1584,7 @@ pub fn start_monitor(
                         had_field = false;
                         log!("[emendo] field-cleared");
                         if let Err(error) = app.emit("field-cleared", true) {
-                            log!("[emendo] field-cleared-emit-failed error={error}");
+                            log!("[emendo] field-cleared-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
                         }
                     }
                 }
@@ -1590,7 +1595,7 @@ pub fn start_monitor(
                 last_trusted = Some(trusted);
             }
             if let Err(error) = app.emit("accessibility-status", trusted) {
-                log!("[emendo] accessibility-status-emit-failed error={error}");
+                log!("[emendo] accessibility-status-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
             }
             thread::sleep(Duration::from_millis(250));
         }

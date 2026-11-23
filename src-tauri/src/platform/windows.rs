@@ -772,7 +772,7 @@ fn comment_editor(uia: &mut Uia, focused: &IUIAutomationElement) -> Option<IUIAu
         if bstr_text(editor.CurrentClassName()) == "_WwG" {
             return None;
         }
-        log!("[emendo] word-comment name={:?}", bstr_text(editor.CurrentName()));
+        log!("[emendo] word-comment name_len={}", bstr_text(editor.CurrentName()).chars().count());
         uia.comment = Some(editor.clone());
         Some(editor)
     }
@@ -878,7 +878,7 @@ pub fn start_monitor(
         let automation = match create_automation() {
             Ok(automation) => automation,
             Err(error) => {
-                log!("[emendo] uia-unavailable error={error}");
+                log!("[emendo] uia-unavailable error={}", crate::telemetry::scrub::short_error(&error));
                 return;
             }
         };
@@ -962,7 +962,7 @@ pub fn start_monitor(
                                 snapshot.caret_bounds.is_some()
                             );
                             if let Err(error) = app.emit("field-update", snapshot) {
-                                log!("[emendo] field-update-emit-failed error={error}");
+                                log!("[emendo] field-update-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
                             }
                         } else if last_geometry != Some(geometry) {
                             last_geometry = Some(geometry);
@@ -979,7 +979,7 @@ pub fn start_monitor(
                             had_field = false;
                             log!("[emendo] field-cleared");
                             if let Err(error) = app.emit("field-cleared", true) {
-                                log!("[emendo] field-cleared-emit-failed error={error}");
+                                log!("[emendo] field-cleared-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
                             }
                         }
                     }
@@ -987,7 +987,7 @@ pub fn start_monitor(
             }
             // Windows needs no permission for UI Automation.
             if let Err(error) = app.emit("accessibility-status", true) {
-                log!("[emendo] accessibility-status-emit-failed error={error}");
+                log!("[emendo] accessibility-status-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
             }
             if Instant::now() >= next_discovery {
                 next_discovery = Instant::now() + DISCOVERY;

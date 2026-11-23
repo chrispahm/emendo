@@ -308,7 +308,7 @@ pub fn replace(slide: &Slide, edit: &Edit) -> std::result::Result<(), String> {
     for hunk in hunks.iter().rev() {
         let part = characters(&range, hunk.start, hunk.end - hunk.start).map_err(|_| t("fix.field_gone"))?;
         put(&part, "Text", VARIANT::from(String::from_utf16_lossy(&hunk.text).as_str())).map_err(|error| {
-            log!("[emendo] powerpoint-replace failed error={error}");
+            log!("[emendo] powerpoint-replace failed error={}", crate::telemetry::scrub::short_error(&error));
             t("fix.rejected")
         })?;
         expected.splice(hunk.start..hunk.end, hunk.text.iter().copied());

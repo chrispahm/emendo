@@ -9,6 +9,17 @@ pub fn home(text: &str) -> String {
     home_with(text, &home)
 }
 
+/// The first line of an error's message, at most 200 characters.
+/// Only for local errors (OS/file errors, window/material/Tauri errors,
+/// shortcut registration): an error string that can carry remote or
+/// user-derived text is not logged at all (the caller logs a status and a
+/// class word instead).
+pub fn short_error(e: &dyn std::fmt::Display) -> String {
+    let text = e.to_string();
+    let first_line = text.lines().next().unwrap_or("");
+    first_line.chars().take(200).collect()
+}
+
 /// `$HOME` on Unix, `%USERPROFILE%` on Windows.
 fn home_dir() -> Option<String> {
     #[cfg(windows)]
@@ -48,7 +59,7 @@ fn home_with(text: &str, home: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::home_with;
+    use super::{home_with, short_error};
 
     #[test]
     fn home_dir_becomes_tilde() {
@@ -60,5 +71,19 @@ mod tests {
         assert_eq!(home_with("opened /Users/alice/Documents/note.md", "/Users/alice"), "opened ~/Documents/note.md");
         // A directory that merely starts with it is left alone:
         assert_eq!(home_with("/Users/alice2/x", "/Users/alice"), "/Users/alice2/x");
+    }
+
+    #[test]
+    fn short_error_keeps_first_line_and_200_chars() {
+        // Only the first line survives.
+        assert_eq!(short_error(&"first line\nsecond line with much more"), "first line");
+        // At most 200 characters, even a long single line.
+        assert_eq!(short_error(&"x".repeat(500)), "x".repeat(200));
+        // 200 characters, not 200 bytes: multi-byte characters count once.
+        assert_eq!(short_error(&"é".repeat(300)), "é".repeat(200));
+        // An empty message stays empty.
+        assert_eq!(short_error(&""), "");
+        // A short message is untouched.
+        assert_eq!(short_error(&"a short one"), "a short one");
     }
 }

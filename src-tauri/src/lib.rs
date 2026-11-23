@@ -101,12 +101,18 @@ fn dated(message: String, now: Option<&str>) -> String {
 }
 
 /// Panics go to the log in one timestamped line (with a backtrace when
-/// RUST_BACKTRACE is set) instead of the default untimed message.
+/// RUST_BACKTRACE is set) instead of the default untimed message. Only the
+/// thread and the file:line of the panic are logged — never the payload,
+/// which may carry text of any kind.
 fn log_panics() {
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed");
-        log!("[emendo] panic thread={name} {info}");
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_else(|| "unknown".into());
+        log!("[emendo] panic thread={name} location={location}");
         let backtrace = std::backtrace::Backtrace::capture();
         if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
             eprintln!("{backtrace}");
@@ -1109,7 +1115,7 @@ fn follow_field(app: &AppHandle, field: Rect) {
         Ok(direction) => {
             let _ = app.emit_to("overlay", "overlay-direction", direction);
         }
-        Err(error) => log!("[emendo] overlay-follow-failed error={error}"),
+        Err(error) => log!("[emendo] overlay-follow-failed error={}", telemetry::scrub::short_error(&error)),
     }
 }
 
@@ -1206,7 +1212,7 @@ fn parse_preset(json: &str) -> Option<AppConfig> {
             ..config
         }),
         Err(error) => {
-            log!("[emendo] preset-invalid error={error}");
+            log!("[emendo] preset-invalid error={}", telemetry::scrub::short_error(&error));
             None
         }
     }
@@ -1302,7 +1308,7 @@ fn apply_start_at_login(enabled: bool) {
     }
     match platform::set_start_at_login(enabled) {
         Ok(()) => log!("[emendo] start-at-login={enabled}"),
-        Err(error) => log!("[emendo] start-at-login={enabled} failed error={error}"),
+        Err(error) => log!("[emendo] start-at-login={enabled} failed error={}", telemetry::scrub::short_error(&error)),
     }
 }
 
@@ -1327,8 +1333,9 @@ fn check_for_update(app: AppHandle) {
                 log!("[emendo] update none version={}", app.package_info().version);
                 return;
             }
-            Err(error) => {
-                log!("[emendo] update check failed error={error}");
+            Err(_) => {
+                // The error is not logged: it can carry text from the server.
+                log!("[emendo] update check failed");
                 return;
             }
         };
@@ -1337,7 +1344,7 @@ fn check_for_update(app: AppHandle) {
         match update.download_and_install(|_, _| {}, || {}).await {
             // Windows: the installer has already ended this process.
             Ok(()) => app.restart(),
-            Err(error) => log!("[emendo] update failed error={error}"),
+            Err(_) => log!("[emendo] update failed"),
         }
     });
 }
@@ -2595,7 +2602,7 @@ fn apply_fix(
         "[emendo] apply-fix ok={} after {:?}{}",
         result.is_ok(),
         started.elapsed(),
-        result.as_ref().err().map(|e| format!(" error={e}")).unwrap_or_default()
+        result.as_ref().err().map(|e| format!(" error={}", telemetry::scrub::short_error(e))).unwrap_or_default()
     );
     result
 }
@@ -2803,7 +2810,7 @@ fn toggle_front_app(app: &AppHandle) {
     platform::unsnooze_app(&status.bundle_id);
     apply_excluded_apps(&config);
     if let Err(error) = write_config(app, &config) {
-        log!("[emendo] saving excluded apps failed: {error}");
+        log!("[emendo] saving excluded apps failed: {}", telemetry::scrub::short_error(&error));
     }
     let _ = app.emit_to("main", "config-changed", &config);
     refresh_app_items(app);
@@ -2829,7 +2836,7 @@ fn register_shortcuts(app: &AppHandle, shortcuts: &Shortcuts) {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let manager = app.global_shortcut();
     if let Err(error) = manager.unregister_all() {
-        log!("[emendo] shortcuts-unregister failed error={error}");
+        log!("[emendo] shortcuts-unregister failed error={}", telemetry::scrub::short_error(&error));
     }
     let mut errors = std::collections::HashMap::new();
     for action in SHORTCUT_ACTIONS {
@@ -2844,7 +2851,7 @@ fn register_shortcuts(app: &AppHandle, shortcuts: &Shortcuts) {
             .and_then(|hotkey| manager.register(hotkey).map_err(|error| error.to_string()));
         log!("[emendo] shortcut action={action} keys={:?} ok={}", setting.keys, result.is_ok());
         if let Err(error) = result {
-            log!("[emendo] shortcut-register failed action={action} error={error}");
+            log!("[emendo] shortcut-register failed action={action} error={}", telemetry::scrub::short_error(&error));
             errors.insert(action.to_string(), t("shortcut.taken"));
         }
     }
@@ -3074,7 +3081,7 @@ fn set_document_state(tray: State<'_, Tray>, document: DocumentState) -> Result<
 /// A system notification from Emendo (the end of a whole-document check).
 #[tauri::command]
 fn notify(title: String, body: String) {
-    log!("[emendo] notify title={title:?} body={body:?}");
+    log!("[emendo] notify title_len={} body_len={}", title.chars().count(), body.chars().count());
     platform::notify(&title, &body);
 }
 
@@ -3375,7 +3382,7 @@ pub fn run() {
             // app just goes on without a log file.
             match app.path().app_log_dir() {
                 Ok(dir) => telemetry::logfile::init(&dir),
-                Err(error) => log!("[emendo] log-dir-unavailable error={error}"),
+                Err(error) => log!("[emendo] log-dir-unavailable error={}", telemetry::scrub::short_error(&error)),
             }
             // Before loading: a new configuration's categories are named in it.
             i18n::set_language(i18n::resolve(""));
@@ -3388,7 +3395,7 @@ pub fn run() {
                 "[emendo] config language={} system={:?} modes={} languagetool={}",
                 i18n::language(),
                 platform::preferred_languages(),
-                config.rewrite_modes.iter().map(|mode| mode.name.as_str()).collect::<Vec<_>>().join(","),
+                config.rewrite_modes.len(),
                 config.languagetool_enabled && !config.languagetool_url.trim().is_empty()
             );
             apply_excluded_apps(&config);
@@ -3404,13 +3411,13 @@ pub fn run() {
                         platform::make_overlay_panel(ns_window);
                         platform::raise_panel_level(ns_window);
                     }
-                    Err(error) => log!("[emendo] overlay-panel-failed error={error}"),
+                    Err(error) => log!("[emendo] overlay-panel-failed error={}", telemetry::scrub::short_error(&error)),
                 }
                 if NATIVE_MATERIAL {
                     // Active even though Emendo never is: the card must not look dimmed.
                     let effects = EffectsBuilder::new().effect(Effect::Popover).state(EffectState::Active).radius(12.0).build();
                     if let Err(error) = overlay.set_effects(effects) {
-                        log!("[emendo] card-material-failed error={error}");
+                        log!("[emendo] card-material-failed error={}", telemetry::scrub::short_error(&error));
                     }
                 }
             }
@@ -3419,7 +3426,7 @@ pub fn run() {
                     let effect = if cfg!(windows) { Effect::Mica } else { Effect::Sidebar };
                     let effects = EffectsBuilder::new().effect(effect).state(EffectState::FollowsWindowActiveState).build();
                     if let Err(error) = main.set_effects(effects) {
-                        log!("[emendo] sidebar-material-failed error={error}");
+                        log!("[emendo] sidebar-material-failed error={}", telemetry::scrub::short_error(&error));
                     }
                 }
             }

@@ -122,7 +122,7 @@ pub fn start_scroll_watch() {
         match SetWindowsHookExW(WH_MOUSE_LL, Some(hook), module.map(Into::into), 0) {
             Ok(_) => log!("[emendo] scroll-watch started"),
             Err(error) => {
-                log!("[emendo] scroll-watch unavailable error={error}");
+                log!("[emendo] scroll-watch unavailable error={}", crate::telemetry::scrub::short_error(&error));
                 return;
             }
         }
