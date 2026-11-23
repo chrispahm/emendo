@@ -1,0 +1,589 @@
+//! The sentry client: one client per effective configuration, with every
+//! event gated by the consent filter. The client is bound once (in `setup`)
+//! and re-initialised on every settings save that changes the URL or a
+//! switch.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::json;
+use sentry::protocol::{Breadcrumb, Event, Level, Map, Values, User};
+use sentry::types::{random_uuid, Dsn, Uuid};
+
+use crate::telemetry::filter::{allowed, current, set_consent, Admit, Consent, EventClass, RateLimit};
+use crate::telemetry::logfile;
+use crate::telemetry::scrub;
+
+/// The guard of the bound client. Kept alive so the events are drained on
+/// shutdown; `configure` drops the old one with the flush timeout.
+static GUARD: OnceLock<Mutex<Option<sentry::ClientInitGuard>>> = OnceLock::new();
+
+/// The install ID of this install, sent as `user.id`.
+static INSTALL_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// The persistent tags, written through `set_tag` and merged into every event
+/// this client builds.
+static TAGS: OnceLock<Mutex<BTreeMap<String, String>>> = OnceLock::new();
+
+/// The process-wide rate limit of error events: one limit per install, not
+/// per client, so it survives `configure`.
+static RATE_LIMIT: OnceLock<Mutex<RateLimit>> = OnceLock::new();
+
+/// The injectable test clock; see `set_now_for_tests`.
+#[cfg(test)]
+static TEST_NOW: OnceLock<Mutex<Option<u64>>> = OnceLock::new();
+
+fn guard() -> MutexGuard<'static, Option<sentry::ClientInitGuard>> {
+    GUARD.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn install_id_slot() -> MutexGuard<'static, Option<String>> {
+    INSTALL_ID.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn tags_slot() -> MutexGuard<'static, BTreeMap<String, String>> {
+    TAGS.get_or_init(|| Mutex::new(BTreeMap::new())).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn rate_limit_slot() -> MutexGuard<'static, RateLimit> {
+    RATE_LIMIT.get_or_init(|| Mutex::new(RateLimit::default())).lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_secs() -> u64 {
+    #[cfg(test)]
+    if let Some(secs) = *TEST_NOW.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(PoisonError::into_inner) {
+        return secs;
+    }
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+}
+
+/// The user the event carries: the install ID, or no user at all.
+fn user() -> Option<User> {
+    let id = install_id_slot().clone().unwrap_or_default();
+    if id.trim().is_empty() {
+        None
+    } else {
+        Some(User {
+            id: Some(id),
+            ..Default::default()
+        })
+    }
+}
+
+/// The persistent tags, merged into the event; `kind` (set per event) wins.
+fn event_tags(kind: &str) -> Map<String, String> {
+    let mut tags: Map<String, String> = tags_slot().clone().into();
+    tags.insert("kind".to_string(), kind.to_string());
+    tags
+}
+
+/// The breadcrumbs the error carries: the recent log lines, home-scrubbed.
+fn recent_breadcrumbs() -> Values<Breadcrumb> {
+    logfile::recent()
+        .into_iter()
+        .map(|line| Breadcrumb {
+            timestamp: SystemTime::now(),
+            ty: "default".to_string(),
+            category: None,
+            level: Level::Info,
+            message: Some(scrub::home(&line)),
+            data: Map::default(),
+        })
+        .collect()
+}
+
+/// `{kind, class}` for an error.
+fn error_fingerprint(kind: &str, class: &str) -> Cow<'static, [Cow<'static, str>]> {
+    Cow::Owned(vec![Cow::Owned(kind.to_string()), Cow::Owned(class.to_string())])
+}
+
+/// `{kind, source, category, outcome}` for an extended event, missing parts
+/// dropped.
+fn extended_fingerprint(kind: &str, data: &serde_json::Value) -> Cow<'static, [Cow<'static, str>]> {
+    let mut parts = vec![Cow::Owned(kind.to_string())];
+    if let Some(object) = data.as_object() {
+        for key in ["source", "category", "outcome"] {
+            if let Some(part) = object.get(key).and_then(|value| value.as_str()) {
+                parts.push(Cow::Owned(part.to_string()));
+            }
+        }
+    }
+    Cow::Owned(parts)
+}
+
+fn scrub_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(text) => *text = scrub::home(text),
+        serde_json::Value::Array(items) => items.iter_mut().for_each(scrub_value),
+        serde_json::Value::Object(object) => object.values_mut().for_each(scrub_value),
+        _ => {}
+    }
+}
+
+fn scrub_extra(extra: &mut Map<String, serde_json::Value>) {
+    for value in extra.values_mut() {
+        scrub_value(value);
+    }
+}
+
+/// The single gate, applied by `before_send` to every event (SDK-captured
+/// panics included): the consent filter, the error rate limit, the privacy
+/// scrub, and the no-host/no-IP rule.
+fn gate_and_scrub(mut event: Event<'static>) -> Option<Event<'static>> {
+    let class = match event.tags.get("kind").map(String::as_str) {
+        Some("deletion-request") => EventClass::DeletionRequest,
+        _ if event.level == Level::Info => EventClass::Extended,
+        _ => EventClass::Error,
+    };
+    let consent = current();
+    // An unparsable URL sends nothing either, however the switches say.
+    if consent.url.trim().parse::<Dsn>().is_err() || !allowed(&consent, class) {
+        return None;
+    }
+    if class == EventClass::Error {
+        let kind = event.tags.get("kind").cloned().unwrap_or_default();
+        let mut limit = rate_limit_slot();
+        match limit.admit(&kind, now_secs()) {
+            Admit::Drop => return None,
+            Admit::Send { dropped_before } => {
+                if dropped_before > 0 {
+                    event.extra.insert("dropped_before".to_string(), json!(dropped_before));
+                }
+            }
+        }
+    }
+    // Scrub the message and the string values of extra.
+    if let Some(message) = &mut event.message {
+        *message = scrub::home(message);
+    }
+    scrub_extra(&mut event.extra);
+    // The panic message never leaves the machine without extended feedback.
+    let extended = current().extended;
+    for exception in event.exception.iter_mut() {
+        if extended {
+            if let Some(value) = &mut exception.value {
+                *value = scrub::home(value);
+            }
+        } else {
+            exception.value = Some("(panic message removed)".to_string());
+        }
+    }
+    // No host, no IP.
+    event.server_name = None;
+    if let Some(user) = &mut event.user {
+        user.ip_address = None;
+    }
+    Some(event)
+}
+
+/// The options the client is built from: the given DSN, the release, no
+/// default PII, no server name, and the gate in `before_send`. Shared with
+/// the tests so they exercise the same configuration.
+fn client_options(dsn: Dsn, release: &str) -> sentry::ClientOptions {
+    let mut options = sentry::ClientOptions {
+        dsn: Some(dsn),
+        release: Some(Cow::Owned(release.to_string())),
+        send_default_pii: false,
+        server_name: None,
+        shutdown_timeout: Duration::from_secs(2),
+        ..Default::default()
+    };
+    options.before_send = Some(Arc::new(gate_and_scrub));
+    options
+}
+
+/// Binds (or re-binds) the client. The old client is dropped first, with the
+/// flush timeout. An empty or unparsable URL keeps the client off and logs a
+/// line — a telemetry failure never reaches the user.
+pub fn configure(consent: Consent, install_id: &str, release: &str) {
+    // In tests the real client is never created (see below), so this is a
+    // no-op there; it never runs while unwinding from a test panic.
+    let _old = guard().take();
+    set_consent(consent.clone());
+    *install_id_slot() = Some(install_id.to_string());
+
+    let url = consent.url.trim();
+    if url.is_empty() {
+        log!("[emendo] telemetry-client-disabled reason=empty-url");
+        return;
+    }
+    let Ok(dsn) = url.parse::<Dsn>() else {
+        log!("[emendo] telemetry-client-disabled reason=invalid-url");
+        return;
+    };
+    #[cfg(not(test))]
+    {
+        let options = client_options(dsn, release);
+        let new_guard = sentry::init(options);
+        sentry::configure_scope(|scope| {
+            scope.set_user(if install_id.trim().is_empty() {
+                None
+            } else {
+                Some(User {
+                    id: Some(install_id.to_string()),
+                    ..Default::default()
+                })
+            });
+            // A re-bind must not drop the tags set through set_tag.
+            for (key, value) in tags_slot().clone() {
+                scope.set_tag(&key, &value);
+            }
+        });
+        *guard() = Some(new_guard);
+    }
+    #[cfg(test)]
+    let _ = dsn;
+}
+
+/// Sets a persistent tag (`app`, `field_role`, `languagetool`, `model`,
+/// `prompt`, `ui_language`) for every event this client builds, and on the
+/// scope for SDK-captured events.
+pub fn set_tag(key: &str, value: &str) {
+    tags_slot().insert(key.to_string(), value.to_string());
+    sentry::configure_scope(|scope| {
+        scope.set_tag(key, value);
+    });
+}
+
+/// Sends an error event: level error, `tags.kind`, `{kind, class}` fingerprint,
+/// the recent log lines as breadcrumbs, the fields as extra.
+pub fn error(kind: &str, class: &str, fields: &[(&str, serde_json::Value)]) {
+    let mut extra: Map<String, serde_json::Value> = Map::default();
+    for (key, value) in fields {
+        extra.insert(key.to_string(), value.clone());
+    }
+    let event = Event {
+        event_id: random_uuid(),
+        level: Level::Error,
+        fingerprint: error_fingerprint(kind, class),
+        tags: event_tags(kind),
+        breadcrumbs: recent_breadcrumbs(),
+        extra,
+        user: user(),
+        ..Default::default()
+    };
+    let _ = sentry::capture_event(event);
+}
+
+/// Sends an extended event: level info, `tags.kind`,
+/// `{kind, source, category, outcome}` fingerprint (missing parts dropped),
+/// the data as extra. No breadcrumbs.
+pub fn extended(kind: &str, data: serde_json::Value) {
+    let mut extra: Map<String, serde_json::Value> = Map::default();
+    if let serde_json::Value::Object(object) = &data {
+        for (key, value) in object {
+            extra.insert(key.clone(), value.clone());
+        }
+    }
+    let event = Event {
+        event_id: random_uuid(),
+        level: Level::Info,
+        fingerprint: extended_fingerprint(kind, &data),
+        tags: event_tags(kind),
+        extra,
+        user: user(),
+        ..Default::default()
+    };
+    let _ = sentry::capture_event(event);
+}
+
+/// Sends the erasure request: install ID only, no switch of its own. Returns
+/// whether it was sent.
+pub fn deletion_request() -> bool {
+    let event = Event {
+        event_id: random_uuid(),
+        level: Level::Info,
+        tags: event_tags("deletion-request"),
+        user: user(),
+        ..Default::default()
+    };
+    sentry::capture_event(event) != Uuid::nil()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_rate_limit_for_tests() {
+    *rate_limit_slot() = RateLimit::default();
+}
+
+#[cfg(test)]
+pub(crate) fn set_now_for_tests(secs: u64) {
+    *TEST_NOW.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(PoisonError::into_inner) = Some(secs);
+}
+
+#[cfg(test)]
+pub(crate) fn clear_now_for_tests() {
+    *TEST_NOW.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::filter::set_consent;
+    use crate::telemetry::TEST_LOCK;
+    use serde_json::json;
+    use sentry::protocol::Level;
+    use sentry::test::with_captured_events_options;
+
+    /// The URL of the GlitchTip server used in the tests. No event ever
+    /// leaves the machine in a test: the capture swaps the transport.
+    const TEST_URL: &str = "https://key@git-bw.thuenen.de/glitchtip/1";
+
+    /// The consent a test needs: the URL set, the switches as given.
+    fn consent(errors: bool, extended: bool) -> Consent {
+        Consent {
+            url: TEST_URL.to_string(),
+            errors,
+            extended,
+        }
+    }
+
+    /// The consent with no URL: nothing is sent.
+    fn consent_off() -> Consent {
+        Consent {
+            url: String::new(),
+            errors: false,
+            extended: false,
+        }
+    }
+
+    /// The test lock, held for the whole test so the process-wide state
+    /// (consent, the bound hub, the rate limit, the log ring) is not shared
+    /// with other client tests.
+    fn locked() -> MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The options a test client is built from: the same as production's,
+    /// with the default integrations applied by the test helper manually
+    /// (it does not call `apply_defaults`).
+    fn test_options() -> sentry::ClientOptions {
+        let mut options = client_options(TEST_URL.parse().expect("the test DSN parses"), "0.1.0");
+        options.environment = Some(Cow::Owned("test".to_string()));
+        let mut options = sentry::apply_defaults(options);
+        options.http_proxy = None;
+        options.https_proxy = None;
+        options
+    }
+
+    /// Run `f` with events captured (never sent) and return the captured
+    /// events. The helper binds a fresh client on a temporary hub for the
+    /// duration of `f`, so the test never sends to the real server.
+    fn captured(f: impl FnOnce()) -> Vec<Event<'static>> {
+        with_captured_events_options(f, test_options())
+    }
+
+    /// Leave the client off again, whatever happens.
+    struct ClientOff;
+    impl Drop for ClientOff {
+        fn drop(&mut self) {
+            configure(consent_off(), "", "");
+        }
+    }
+
+    /// An extended event's data, with the JSON built by hand so the tests do
+    /// not need to spell out the object syntax.
+    fn suggestion_data(outcome: &str) -> serde_json::Value {
+        let mut data = serde_json::Map::new();
+        data.insert("segment".to_string(), json!("Geheimer Satz"));
+        data.insert("source".to_string(), json!("llm"));
+        data.insert("category".to_string(), json!("spelling"));
+        data.insert("outcome".to_string(), json!(outcome));
+        serde_json::Value::Object(data)
+    }
+
+    #[test]
+    fn error_event_has_tags_breadcrumbs_and_no_ip() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        log!("[emendo] the first line");
+        log!("[emendo] the second line");
+        log!("[emendo] the third line");
+        let events = captured(|| {
+            error("model-request", "timeout", &[("status", json!(0))]);
+        });
+        assert_eq!(events.len(), 1, "exactly one event, captured: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.level, Level::Error);
+        assert_eq!(event.tags.get("kind").map(String::as_str), Some("model-request"));
+        let messages: Vec<&str> = event.breadcrumbs.iter().filter_map(|b| b.message.as_deref()).collect();
+        assert!(messages.len() >= 3, "at least three breadcrumbs, got {}", messages.len());
+        let last_three = &messages[messages.len() - 3..];
+        assert!(last_three[0].ends_with("[emendo] the first line"), "last 3: {last_three:?}");
+        assert!(last_three[1].ends_with("[emendo] the second line"), "last 3: {last_three:?}");
+        assert!(last_three[2].ends_with("[emendo] the third line"), "last 3: {last_three:?}");
+        assert_eq!(
+            event.fingerprint.iter().map(|part| part.as_ref()).collect::<Vec<_>>(),
+            vec!["model-request", "timeout"],
+            "the fingerprint is kind and class"
+        );
+        let user = event.user.as_ref().expect("the event carries a user");
+        assert_eq!(user.id.as_deref(), Some("test-install-id"));
+        assert!(user.ip_address.is_none(), "no IP address may be sent");
+    }
+
+    #[test]
+    fn extended_is_dropped_when_off() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            extended("suggestion-outcome", suggestion_data("applied"));
+        });
+        assert!(events.is_empty(), "an extended event must not pass while extended is off: {events:?}");
+    }
+
+    #[test]
+    fn error_breadcrumbs_never_contain_extended_fields() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, true), "test-install-id", "0.1.0");
+        let extended_events = captured(|| {
+            extended("suggestion-outcome", suggestion_data("ignored"));
+        });
+        assert_eq!(extended_events.len(), 1, "the extended event must reach the wire while extended is on");
+        // Turning the switch off stops the sending at once.
+        set_consent(consent(true, false));
+        let events = captured(|| {
+            error("model-request", "timeout", &[("status", json!(0))]);
+        });
+        assert_eq!(events.len(), 1, "exactly one error event, captured: {events:?}");
+        let text = format!("{:?}", events[0]);
+        assert!(!text.contains("Geheimer"), "the error leaked extended fields: {text}");
+    }
+
+    #[test]
+    fn invalid_dsn_disables_client_without_panic() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(
+            Consent {
+                url: "not a dsn".to_string(),
+                errors: true,
+                extended: true,
+            },
+            "test-install-id",
+            "0.1.0",
+        );
+        let events = captured(|| {
+            error("model-request", "timeout", &[("status", json!(0))]);
+        });
+        assert!(events.is_empty(), "a broken DSN must not send: {events:?}");
+    }
+
+    #[test]
+    fn panic_is_captured() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            let result = std::panic::catch_unwind(|| panic!("boom"));
+            assert!(result.is_err(), "the panic must unwind");
+        });
+        assert_eq!(events.len(), 1, "the panic must be captured: {events:?}");
+        assert_eq!(events[0].level, Level::Fatal, "a panic is fatal");
+    }
+
+    #[test]
+    fn panic_message_is_never_sent_with_errors_only() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            let _ = std::panic::catch_unwind(|| panic!("secret {}", "Geheimer Satz"));
+        });
+        assert_eq!(events.len(), 1, "the panic must be captured: {events:?}");
+        let text = format!("{:?}", events[0]);
+        assert!(!text.contains("Geheimer"), "the event must not carry the panic message: {text}");
+    }
+
+    #[test]
+    fn panic_is_gated_when_errors_are_off() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(false, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            let _ = std::panic::catch_unwind(|| panic!("boom"));
+        });
+        assert!(
+            events.is_empty(),
+            "a panic captured by the SDK must pass the same gate: {events:?}"
+        );
+    }
+
+    #[test]
+    fn sub_path_dsn_parses_and_keeps_the_prefix_for_the_envelope_url() {
+        let dsn = "https://key@git-bw.thuenen.de/glitchtip/1"
+            .parse::<Dsn>()
+            .expect("the sub-path DSN parses");
+        let envelope_url = dsn.envelope_api_url();
+        assert!(
+            envelope_url.as_str().starts_with("https://git-bw.thuenen.de/glitchtip/"),
+            "the envelope URL keeps the /glitchtip/ prefix: {envelope_url}"
+        );
+    }
+
+    #[test]
+    fn deletion_request_is_sent_with_the_url_set_and_both_switches_off() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(false, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            assert!(deletion_request(), "the deletion request must be sent");
+        });
+        assert_eq!(events.len(), 1, "the deletion request must reach the wire: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.tags.get("kind").map(String::as_str), Some("deletion-request"));
+        let user = event.user.as_ref().expect("the deletion request carries the install ID");
+        assert_eq!(user.id.as_deref(), Some("test-install-id"));
+        assert!(user.ip_address.is_none(), "no IP address may be sent");
+    }
+
+    #[test]
+    fn deletion_request_is_not_sent_when_the_url_is_empty() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent_off(), "", "");
+        let events = captured(|| {
+            assert!(!deletion_request(), "nothing is sent without a URL");
+        });
+        assert!(events.is_empty(), "captured: {events:?}");
+    }
+
+    #[test]
+    fn dropped_before_is_sent_with_the_event_after_rate_limit_drops() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        set_now_for_tests(1_000_000);
+        for _ in 0..10 {
+            let events = captured(|| error("model-request", "timeout", &[]));
+            assert_eq!(events.len(), 1, "the first ten of the hour are sent");
+        }
+        for _ in 0..2 {
+            let events = captured(|| error("model-request", "timeout", &[]));
+            assert!(events.is_empty(), "the eleventh and further events of the hour are dropped");
+        }
+        set_now_for_tests(1_000_000 + 3601);
+        let events = captured(|| error("model-request", "timeout", &[]));
+        assert_eq!(events.len(), 1, "the next event after the hour is sent: {events:?}");
+        assert_eq!(
+            events[0].extra.get("dropped_before").and_then(|v| v.as_u64()),
+            Some(2),
+            "the event carries the number of events it stands for"
+        );
+        clear_now_for_tests();
+    }
+}

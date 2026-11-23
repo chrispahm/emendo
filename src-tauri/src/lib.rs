@@ -1333,7 +1333,45 @@ fn save_config(
     if let Ok(mut health) = state.health.lock() {
         *health = Health::default();
     }
+    // Telemetry: re-bind the client when the URL or a switch changed, and
+    // refresh the tags. Telemetry must never keep the save from succeeding.
+    let preset = parse_preset(PRESET);
+    let previous_consent = telemetry_consent(&previous, preset.as_ref());
+    let new_consent = telemetry_consent(&config, preset.as_ref());
+    if previous_consent.url != new_consent.url
+        || previous_consent.errors != new_consent.errors
+        || previous_consent.extended != new_consent.extended
+    {
+        telemetry::configure(new_consent, &telemetry_install_id(&app), env!("CARGO_PKG_VERSION"));
+    }
+    telemetry::set_tag("languagetool", &languagetool_fingerprint_of(&config));
+    telemetry::set_tag("model", &config.model);
+    telemetry::set_tag("prompt", &prompt_fingerprint_of(&config));
     Ok(config)
+}
+
+/// The consent the telemetry client is bound to: the effective URL (the saved
+/// one when there is one, else the preset's, else empty) and the user's
+/// switches. The preset may supply the URL, never the switches.
+fn telemetry_consent(config: &AppConfig, preset: Option<&AppConfig>) -> telemetry::filter::Consent {
+    telemetry::filter::Consent {
+        url: effective_telemetry_url(config, preset),
+        errors: config.telemetry_errors,
+        extended: config.telemetry_extended,
+    }
+}
+
+/// The install's ID, read from the config directory — empty when the
+/// directory is unavailable, because a telemetry failure never reaches the
+/// user.
+fn telemetry_install_id(app: &AppHandle) -> String {
+    match app.path().app_config_dir() {
+        Ok(dir) => telemetry::identity::install_id(&dir),
+        Err(error) => {
+            log!("[emendo] install-id-unavailable error={}", telemetry::scrub::short_error(&error));
+            String::new()
+        }
+    }
 }
 
 /// What the settings page shows about telemetry: this install's ID (a UUID
@@ -2305,15 +2343,19 @@ async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) 
 
 /// Identifies the LanguageTool configuration, so its cached results are only
 /// reused for the same server and categories. Empty when it is turned off.
-#[tauri::command]
-fn languagetool_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
-    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+fn languagetool_fingerprint_of(config: &AppConfig) -> String {
     if !config.languagetool_enabled || config.languagetool_url.trim().is_empty() {
-        return Ok(String::new());
+        return String::new();
     }
     let enabled: Vec<&str> = config.categories.iter().filter(|c| c.enabled).map(|c| c.id.as_str()).collect();
     let source = format!("{}\n{}", languagetool_endpoint(&config.languagetool_url), enabled.join(","));
-    Ok(format!("{:016x}", fnv1a(&source)))
+    format!("{:016x}", fnv1a(&source))
+}
+
+#[tauri::command]
+fn languagetool_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    Ok(languagetool_fingerprint_of(&config))
 }
 
 /// Bump when the request format changes in a way that changes results.
@@ -2327,10 +2369,9 @@ fn fnv1a(text: &str) -> u64 {
 }
 
 /// Identifies everything that shapes a result — server, model, prompts — so
-/// cached results are only reused for the same configuration.
-#[tauri::command]
-fn prompt_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
-    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+/// cached results are only reused for the same configuration. The prompt
+/// text itself never leaves the machine; only this fingerprint does.
+fn prompt_fingerprint_of(config: &AppConfig) -> String {
     // With LanguageTool on, the model is told not to repeat its findings, so
     // its results are incomplete without them.
     let languagetool = config.languagetool_enabled && !config.languagetool_url.trim().is_empty();
@@ -2340,7 +2381,13 @@ fn prompt_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
         config.model,
         system_prompt(&config.categories)
     );
-    Ok(format!("{:016x}", fnv1a(&source)))
+    format!("{:016x}", fnv1a(&source))
+}
+
+#[tauri::command]
+fn prompt_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    Ok(prompt_fingerprint_of(&config))
 }
 
 fn result_cache_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -2799,6 +2846,11 @@ fn local_time(seconds: u64) -> String {
 
 /// Updates the per-app menu entries for the app in front.
 fn update_app_items(app: &AppHandle, status: Option<platform::AppStatus>) {
+    // Telemetry tag: the app in front (bundle id). Empty when there is none.
+    telemetry::set_tag(
+        "app",
+        status.as_ref().map(|s| s.bundle_id.as_str()).unwrap_or(""),
+    );
     let tray = app.state::<Tray>();
     let (toggle, toggle_enabled, snooze, snooze_enabled) = match &status {
         None => (t("tray.off_in_this_app"), false, t("tray.off_for_hour"), false),
@@ -3452,6 +3504,14 @@ pub fn run() {
             i18n::set_language(i18n::resolve(""));
             let config = load_config(&app.handle());
             i18n::set_language(i18n::resolve(&config.language));
+            // Telemetry: bound to the effective configuration, with the UI
+            // language as a tag. A telemetry failure never keeps the app up.
+            telemetry::configure(
+                telemetry_consent(&config, parse_preset(PRESET).as_ref()),
+                &telemetry_install_id(&app.handle()),
+                env!("CARGO_PKG_VERSION"),
+            );
+            telemetry::set_tag("ui_language", &i18n::language());
             title_settings_window(app.handle());
             apply_start_at_login(config.start_at_login);
             check_for_update(app.handle().clone());
@@ -3526,7 +3586,10 @@ pub fn run() {
             let app_handle = app.handle().clone();
             platform::start_monitor(
                 app.handle().clone(),
-                move |field| follow_field(&handle, field.bounds),
+                move |field| {
+                    telemetry::set_tag("field_role", &field.role);
+                    follow_field(&handle, field.bounds);
+                },
                 move |status| update_app_items(&app_handle, status),
             );
             Ok(())

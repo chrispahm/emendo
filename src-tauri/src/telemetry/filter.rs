@@ -8,7 +8,6 @@ use std::sync::{OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard
 /// The classes of telemetry event, as far as the user's consent is
 /// concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Used by the report sending, added in a follow-up task.
 pub enum EventClass {
     /// Error reports: need the `telemetry_errors` switch.
     Error,
@@ -22,7 +21,6 @@ pub enum EventClass {
 
 /// What the user consented to: where to send, and which switches are on.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // Used by the report sending, added in a follow-up task.
 pub struct Consent {
     /// The GlitchTip DSN. Empty (or whitespace only): nothing is sent,
     /// whatever the switches say.
@@ -66,21 +64,18 @@ fn consent_write() -> RwLockWriteGuard<'static, Consent> {
 }
 
 /// Set the process-wide consent.
-#[allow(dead_code)] // Called by the settings save, added in a follow-up task.
 pub fn set_consent(consent: Consent) {
     *consent_write() = consent;
 }
 
 /// The process-wide consent, to hand to `allowed`. A clone: the lock is
 /// held only for the copy, so the sending never blocks on the settings.
-#[allow(dead_code)] // Called by the report sending, added in a follow-up task.
 pub fn current() -> Consent {
     consent_read().clone()
 }
 
 /// Whether events of `class` may be sent at all under `consent`. An empty
 /// (or whitespace-only) url blocks every class.
-#[allow(dead_code)] // Called by the report sending, added in a follow-up task.
 pub fn allowed(consent: &Consent, class: EventClass) -> bool {
     let url_set = !consent.url.trim().is_empty();
     match class {
@@ -91,18 +86,15 @@ pub fn allowed(consent: &Consent, class: EventClass) -> bool {
 }
 
 /// How many events of one kind the rolling window holds.
-#[allow(dead_code)] // Used by the report sending, added in a follow-up task.
 const LIMIT: usize = 10;
 
 /// The length of the rolling window, in seconds.
-#[allow(dead_code)] // Used by the report sending, added in a follow-up task.
 const WINDOW_SECS: u64 = 3600;
 
 /// At most `LIMIT` events of one kind leave per rolling hour; the rest are
 /// counted, and the next admitted event carries the number it stands for.
 /// The kinds are independent.
 #[derive(Default)]
-#[allow(dead_code)] // Used by the report sending, added in a follow-up task.
 pub struct RateLimit {
     /// The seconds-since-epoch timestamps of the admitted events per kind,
     /// oldest first; only the events inside the rolling hour are kept.
@@ -113,7 +105,6 @@ pub struct RateLimit {
 
 /// The verdict of `RateLimit::admit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)] // Used by the report sending, added in a follow-up task.
 pub enum Admit {
     /// Send the event; `dropped_before` is the number of dropped events of
     /// this kind it stands for (usually 0).
@@ -126,7 +117,6 @@ impl RateLimit {
     /// Whether the event of `kind` at `now_secs` may be sent: it may, when
     /// fewer than `LIMIT` events of that kind were admitted in the last
     /// `WINDOW_SECS` seconds.
-    #[allow(dead_code)] // Called by the report sending, added in a follow-up task.
     pub fn admit(&mut self, kind: &str, now_secs: u64) -> Admit {
         let admitted = self.admitted.entry(kind.to_string()).or_default();
         // An event leaves the window as soon as it is an hour old. A
@@ -222,8 +212,12 @@ mod tests {
     /// live consent, not the one from init time.
     #[test]
     fn filter_reads_current_settings_after_change() {
-        // The consent is process-wide and the tests run in parallel: save
-        // the state the other tests expect and put it back afterwards.
+        // The consent is process-wide and the tests run in parallel: take the
+        // same lock the client tests hold, so the two cannot race.
+        let _guard = crate::telemetry::TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Save the state the other tests expect and put it back afterwards.
         let saved = current();
         set_consent(Consent {
             url: "x".to_string(),

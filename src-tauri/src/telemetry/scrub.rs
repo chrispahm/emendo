@@ -1,7 +1,6 @@
 //! Scrubbing applied to log lines before they are sent anywhere.
 
 /// Replace this machine's home directory with `~` (log lines contain paths).
-#[allow(dead_code)] // Called by the report sending, added in a follow-up task.
 pub fn home(text: &str) -> String {
     let Some(home) = home_dir() else {
         return text.to_string();

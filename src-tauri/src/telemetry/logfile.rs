@@ -137,7 +137,6 @@ pub fn write_line(line: &str) {
 }
 
 /// The last up-to-200 lines of the process-wide log state, oldest first.
-#[allow(dead_code)] // Called by the report sending, added in a follow-up task.
 pub fn recent() -> Vec<String> {
     state().recent()
 }
