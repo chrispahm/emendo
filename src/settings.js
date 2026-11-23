@@ -3,7 +3,7 @@ import { languageName, languages, setLanguage, t, translate } from "./i18n.js";
 import { IMPROVE } from "./rewrite.js";
 import { checker, refreshFingerprint } from "./monitor.js";
 import { app, state } from "./state.js";
-import { createSaveQueue, listForSave, mergeWords, needsCacheReset, validateField } from "./settings-model.js";
+import { PROVIDERS, baseUrlFor, createSaveQueue, listForSave, mergeWords, needsCacheReset, providerFor, validateField } from "./settings-model.js";
 import { formatShortcut, heldModifiers, recordShortcut } from "./shortcut.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 
@@ -104,10 +104,15 @@ export function renderSettings() {
         <section class="page" id="page-model" role="tabpanel" aria-labelledby="tab-model" hidden>
           <h1 class="page-title" data-i18n="nav.model"></h1>
           <div class="group">
+            <div class="row">
+              <label class="row-text" for="provider-select"><span class="row-label" data-i18n="backend.provider"></span></label>
+              <select id="provider-select" name="provider"></select>
+            </div>
             <label class="row stacked"><span class="row-label" data-i18n="backend.base_url"></span><input name="base_url" type="url" spellcheck="false" />${fieldError("base_url")}</label>
-            <label class="row stacked"><span class="row-label" data-i18n="backend.model"></span><span class="row-desc" data-i18n="backend.model.hint"></span><input name="model" type="text" spellcheck="false" data-i18n-placeholder="backend.model.placeholder" /></label>
-            <label class="row stacked"><span class="row-label" data-i18n="backend.api_key"></span><span class="row-desc" data-i18n="backend.api_key.hint"></span><input name="api_key" type="password" autocomplete="off" data-i18n-placeholder="backend.api_key.placeholder" /></label>
+            <label class="row stacked"><span class="row-label" data-i18n="backend.model"></span><span class="row-desc" id="model-hint"></span><input name="model" type="text" spellcheck="false" list="model-options" autocomplete="off" /><datalist id="model-options"></datalist></label>
+            <label class="row stacked"><span class="row-label" data-i18n="backend.api_key"></span><span class="row-desc" id="api-key-hint"></span><input name="api_key" type="password" autocomplete="off" data-i18n-placeholder="backend.api_key.placeholder" /></label>
           </div>
+          <p class="group-note" id="provider-note" hidden></p>
           <div class="group">
             <label class="row"><span class="row-text"><span class="row-label" data-i18n="backend.debounce"></span>${fieldError("debounce_ms")}</span><input class="number" name="debounce_ms" type="number" min="200" max="2000" step="50" /></label>
             <label class="row"><span class="row-text"><span class="row-label" data-i18n="backend.temperature"></span>${fieldError("temperature")}</span><input class="number" name="temperature" type="number" min="0" max="1" step="0.1" /></label>
@@ -176,6 +181,7 @@ export function renderSettings() {
   `;
 
   const form = document.querySelector("#config-form");
+  renderProviderSelect();
   form.elements.base_url.value = state.config.base_url;
   form.elements.model.value = state.config.model;
   form.elements.api_key.value = state.config.api_key || "";
@@ -204,6 +210,17 @@ export function renderSettings() {
     renderExcludedApps();
     scheduleSave();
   });
+  // Runs before the form's change listener below, so the save carries the new URL.
+  form.elements.provider.addEventListener("change", () => {
+    form.elements.base_url.value = baseUrlFor(form.elements.provider.value, form.elements.base_url.value);
+    showFieldError("base_url", null);
+    form.elements.model.value = "";
+    renderProviderHints();
+    void refreshModels();
+  });
+  for (const name of ["base_url", "api_key"]) form.elements[name].addEventListener("change", () => void refreshModels());
+  renderProviderHints();
+  void refreshModels();
   // Auto-save: switches, menus and colours on change; text fields when they
   // lose focus or on Enter (both fire "change").
   form.addEventListener("change", (event) => {
@@ -279,6 +296,8 @@ function translateSettings() {
   translate(app);
   document.querySelectorAll(".list-row").forEach(updateSummary);
   renderLanguageSelect();
+  renderProviderSelect();
+  renderProviderHints();
   renderDefaultAction();
   renderExcludedApps();
   renderShortcuts();
@@ -287,6 +306,59 @@ function translateSettings() {
   updateDiagnosticsUI();
   setSaveStatus(...(state.saveStatus || [null]));
   for (const node of document.querySelectorAll(".field-error:not([hidden])")) showFieldError(node.dataset.for, JSON.parse(node.dataset.error));
+}
+
+/** The provider menu, keeping the choice shown. */
+function renderProviderSelect() {
+  const select = document.querySelector("#provider-select");
+  if (!select) return;
+  const chosen = select.value || providerFor(state.config.provider).id;
+  select.innerHTML = PROVIDERS.map(({ id, name }) => `<option value="${id}">${escapeHtml(name || t(`backend.provider.${id}`))}</option>`).join("");
+  select.value = chosen;
+}
+
+/** What the server last listed under /models: null while unknown, else { models } or { error }. */
+let modelList = null;
+
+/** Hints under the model and API key fields and the note below them, for the chosen provider. */
+function renderProviderHints() {
+  const form = document.querySelector("#config-form");
+  if (!form) return;
+  const provider = providerFor(form.elements.provider.value);
+  const hint = [t(provider.modelRequired ? "backend.model.required" : "backend.model.hint")];
+  if (modelList?.models) hint.push(t("backend.model.found", { count: modelList.models.length }));
+  if (modelList?.error) hint.push(t("backend.model.unavailable"));
+  document.querySelector("#model-hint").textContent = hint.join(" · ");
+  document.querySelector("#model-hint").title = modelList?.error || "";
+  form.elements.model.placeholder = provider.modelRequired ? "" : t("backend.model.placeholder");
+  document.querySelector("#api-key-hint").textContent = t(provider.cloud ? "backend.api_key.required" : "backend.api_key.hint");
+  const note = document.querySelector("#provider-note");
+  const text = provider.cloud ? t("backend.cloud_note", { provider: provider.name }) : provider.id === "ollama" ? t("backend.ollama_note") : "";
+  note.textContent = text;
+  note.hidden = !text;
+}
+
+/** Offers the models the server in the form lists as suggestions for the model field. */
+let modelRequest = 0;
+async function refreshModels() {
+  const form = document.querySelector("#config-form");
+  if (!form) return;
+  const request = ++modelRequest;
+  const baseUrl = form.elements.base_url.value.trim();
+  let result;
+  if (validateField("base_url", baseUrl)) {
+    result = null;
+  } else {
+    try {
+      result = { models: await invoke("list_models", { provider: form.elements.provider.value, baseUrl, apiKey: form.elements.api_key.value }) };
+    } catch (error) {
+      result = { error: String(error) };
+    }
+  }
+  if (request !== modelRequest) return; // a newer request replaced this one
+  modelList = result;
+  document.querySelector("#model-options").innerHTML = (result?.models || []).map((id) => `<option value="${escapeHtml(id)}"></option>`).join("");
+  renderProviderHints();
 }
 
 /** Options of the default-action menu: Improve and the modes switched on in the form. */
@@ -683,6 +755,7 @@ function readConfig(form) {
     languagetoolEnabled = Boolean(state.config.languagetool_enabled);
   }
   return {
+    provider: form.elements.provider.value,
     base_url: field("base_url"),
     model: form.elements.model.value.trim(),
     api_key: form.elements.api_key.value,

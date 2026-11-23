@@ -47,7 +47,7 @@ fn eval_requests() {
         underlines: Mutex::new(Underlines::default()),
         detected_model: Mutex::new(None),
         requests: Mutex::new(std::collections::HashMap::new()),
-        schema_unsupported: Mutex::new(Vec::new()),
+        unsupported_params: Mutex::new(std::collections::HashSet::new()),
         health: Mutex::new(Health::default()),
         shortcut_errors: Mutex::new(std::collections::HashMap::new()),
     };

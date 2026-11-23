@@ -26,6 +26,34 @@ export function textOnAccent(hex) {
   return whiteContrast >= 3 ? "#ffffff" : "#000000";
 }
 
+/**
+ * Servers the settings know, with the base URL to start from. `cloud`
+ * providers get the user's texts, so the settings say so; `modelRequired`
+ * ones list many models, so none is picked automatically (as in Rust's
+ * `Provider::dialect`). `custom` keeps whatever URL is entered.
+ */
+export const PROVIDERS = [
+  { id: "custom", url: null },
+  { id: "ollama", name: "Ollama", url: "http://localhost:11434/v1/", modelRequired: true },
+  { id: "llamacpp", name: "llama.cpp", url: "http://localhost:8080/v1/" },
+  { id: "lmstudio", name: "LM Studio", url: "http://localhost:1234/v1/", modelRequired: true },
+  { id: "openai", name: "OpenAI", url: "https://api.openai.com/v1/", modelRequired: true, cloud: true },
+  { id: "anthropic", name: "Anthropic", url: "https://api.anthropic.com/v1/", modelRequired: true, cloud: true },
+  { id: "gemini", name: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai/", modelRequired: true, cloud: true },
+  { id: "mistral", name: "Mistral", url: "https://api.mistral.ai/v1/", modelRequired: true, cloud: true },
+  { id: "openrouter", name: "OpenRouter", url: "https://openrouter.ai/api/v1/", modelRequired: true, cloud: true },
+];
+
+/** The provider with `id`; unknown ids (and none) are a custom server. */
+export function providerFor(id) {
+  return PROVIDERS.find((provider) => provider.id === id) || PROVIDERS[0];
+}
+
+/** The base URL after switching to provider `id`: its own, or for a custom server the one entered. */
+export function baseUrlFor(id, current) {
+  return providerFor(id).url ?? current;
+}
+
 const RANGES = {
   debounce_ms: { min: 200, max: 2000, integer: true },
   temperature: { min: 0, max: 1, integer: false },

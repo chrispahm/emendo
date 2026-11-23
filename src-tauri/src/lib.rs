@@ -117,6 +117,10 @@ const DEFAULT_LANGUAGETOOL_URL: &str = "http://134.110.30.47:8105";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// Which kind of server `base_url` points to; picks the request details
+    /// it understands (see `Provider::dialect`).
+    #[serde(default)]
+    pub provider: Provider,
     pub base_url: String,
     pub model: String,
     #[serde(default)]
@@ -164,6 +168,63 @@ pub struct AppConfig {
     /// registers them first: `save_config` keeps the saved ones.
     #[serde(default)]
     pub shortcuts: Shortcuts,
+}
+
+/// The kind of server the language model runs on. All of them answer
+/// OpenAI-style chat completions; they differ in the optional request fields
+/// they accept. Unknown values (a newer version's) read as `Custom`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    Ollama,
+    Llamacpp,
+    Lmstudio,
+    Openai,
+    Anthropic,
+    Gemini,
+    Mistral,
+    Openrouter,
+    /// vLLM, SGLang or any other OpenAI-compatible server. Last, as serde
+    /// wants for the variant that takes unknown values.
+    #[default]
+    #[serde(other)]
+    Custom,
+}
+
+/// What a provider's chat-completions endpoint understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Dialect {
+    /// Send `chat_template_kwargs.enable_thinking = false` (vLLM, SGLang and
+    /// llama.cpp read it; OpenAI rejects unknown fields).
+    thinking_kwargs: bool,
+    /// Send the token limit as `max_completion_tokens` (OpenAI's reasoning
+    /// models refuse `max_tokens`).
+    max_completion_tokens: bool,
+    /// Ask reasoning models to think little (`reasoning_effort`); models
+    /// that do not reason reject it and are then asked without.
+    low_reasoning: bool,
+    /// The server lists many models: the first one is no sensible default.
+    model_required: bool,
+    /// Also authenticate with `x-api-key` (Anthropic's model list wants it).
+    anthropic_headers: bool,
+}
+
+impl Provider {
+    fn dialect(self) -> Dialect {
+        let base = Dialect {
+            thinking_kwargs: false,
+            max_completion_tokens: false,
+            low_reasoning: false,
+            model_required: true,
+            anthropic_headers: false,
+        };
+        match self {
+            Provider::Custom | Provider::Llamacpp => Dialect { thinking_kwargs: true, model_required: false, ..base },
+            Provider::Openai => Dialect { max_completion_tokens: true, low_reasoning: true, ..base },
+            Provider::Anthropic => Dialect { anthropic_headers: true, ..base },
+            Provider::Ollama | Provider::Lmstudio | Provider::Gemini | Provider::Mistral | Provider::Openrouter => base,
+        }
+    }
 }
 
 /// A global keyboard shortcut. `keys` is an accelerator as global-hotkey
@@ -370,6 +431,7 @@ fn default_temperature() -> f32 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            provider: Provider::Custom,
             base_url: DEFAULT_BASE_URL.to_string(),
             // Empty: use the first model the server lists (see resolve_model).
             model: String::new(),
@@ -398,8 +460,8 @@ struct AppState {
     underlines: Mutex<Underlines>,
     /// Running checks that can be cancelled, by request id.
     requests: Mutex<std::collections::HashMap<u64, futures_util::future::AbortHandle>>,
-    /// Base URLs whose server rejected `response_format` (JSON schema).
-    schema_unsupported: Mutex<Vec<String>>,
+    /// Optional request fields a server rejected: (base URL, model, field).
+    unsupported_params: Mutex<std::collections::HashSet<(String, String, &'static str)>>,
     /// Model found on the server when none is configured: (base URL, model).
     detected_model: Mutex<Option<(String, String)>>,
     /// What the language model's and LanguageTool's servers last answered.
@@ -1531,34 +1593,82 @@ fn models_endpoint(base_url: &str) -> String {
     format!("{}/models", base_url.trim_end_matches('/'))
 }
 
+/// Adds the API key, if any, to a request to the language model's server.
+fn authorize(builder: reqwest::RequestBuilder, provider: Provider, api_key: &str) -> reqwest::RequestBuilder {
+    let key = api_key.trim();
+    if key.is_empty() {
+        return builder;
+    }
+    let builder = builder.bearer_auth(key);
+    if provider.dialect().anthropic_headers {
+        builder.header("x-api-key", key).header("anthropic-version", "2023-06-01")
+    } else {
+        builder
+    }
+}
+
+/// Models that cannot write text (embeddings, speech, images…), which the
+/// big providers list next to the chat models.
+fn is_chat_model(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    !["embed", "tts", "whisper", "dall-e", "moderation", "transcribe", "realtime", "audio", "image", "rerank"]
+        .iter()
+        .any(|word| id.contains(word))
+}
+
+/// The chat models a server lists under `/models`.
+async fn fetch_models(client: &Client, provider: Provider, base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+    let request = authorize(client.get(models_endpoint(base_url)), provider, api_key);
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("Could not list the server's models: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(format!("Could not list the server's models: {status} {body}"));
+    }
+    let models: ModelList = response
+        .json()
+        .await
+        .map_err(|e| format!("Invalid model list from the server: {e}"))?;
+    Ok(models.data.into_iter().map(|model| model.id).filter(|id| is_chat_model(id)).collect())
+}
+
+/// The models the settings offer for a server not saved yet.
+#[tauri::command]
+async fn list_models(
+    state: State<'_, AppState>,
+    provider: Provider,
+    base_url: String,
+    api_key: String,
+) -> Result<Vec<String>, String> {
+    let mut models = fetch_models(&state.client, provider, &base_url, &api_key).await?;
+    models.sort();
+    models.dedup();
+    Ok(models)
+}
+
 /// The configured model, or — when none is set — the first model the server
-/// lists under `/models` (most on-premise servers serve exactly one).
+/// lists under `/models` (most on-premise servers serve exactly one). Servers
+/// that list many need a model in the settings.
 async fn resolve_model(state: &AppState, config: &AppConfig) -> Result<String, String> {
     if !config.model.trim().is_empty() {
         return Ok(config.model.trim().to_string());
+    }
+    if config.provider.dialect().model_required {
+        return Err(t("error.model_required"));
     }
     if let Some((base_url, model)) = state.detected_model.lock().map_err(|_| "model mutex poisoned")?.clone() {
         if base_url == config.base_url {
             return Ok(model);
         }
     }
-    let mut request = state.client.get(models_endpoint(&config.base_url));
-    if !config.api_key.trim().is_empty() {
-        request = request.bearer_auth(config.api_key.trim());
-    }
-    let models: ModelList = request
-        .send()
-        .await
-        .map_err(|e| format!("Could not list the server's models: {e}"))?
-        .json()
-        .await
-        .map_err(|e| format!("Invalid model list from the server: {e}"))?;
-    let model = models
-        .data
+    let model = fetch_models(&state.client, config.provider, &config.base_url, &config.api_key)
+        .await?
         .into_iter()
         .next()
-        .ok_or("The server lists no models; set a model ID in the settings")?
-        .id;
+        .ok_or("The server lists no models; set a model ID in the settings")?;
     *state.detected_model.lock().map_err(|_| "model mutex poisoned")? =
         Some((config.base_url.clone(), model.clone()));
     Ok(model)
@@ -1687,9 +1797,35 @@ async fn chat_json(
     result
 }
 
+/// Request fields a server may not know. One it rejects is remembered (per
+/// base URL and model) and left out from then on.
+const OPTIONAL_PARAMS: [&str; 4] = ["response_format", "chat_template_kwargs", "temperature", "reasoning_effort"];
+
+/// Which optional field a 400/422 answer complains about: the `param` of an
+/// OpenAI-style error, else the first sent field its text names. Without a
+/// name the JSON schema is the usual suspect (vLLM builds without guided
+/// decoding answer so).
+fn rejected_param(body: &str, sent: &[&'static str]) -> Option<&'static str> {
+    let named = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| value["error"]["param"].as_str().map(str::to_string));
+    if let Some(param) = named.and_then(|name| sent.iter().copied().find(|sent| *sent == name)) {
+        return Some(param);
+    }
+    let mentions = |param: &str| match param {
+        "response_format" => ["response_format", "json_schema", "guided"].iter().any(|word| body.contains(word)),
+        other => body.contains(other),
+    };
+    sent.iter()
+        .copied()
+        .find(|param| mentions(param))
+        .or_else(|| sent.contains(&"response_format").then_some("response_format"))
+}
+
 /// One chat completion that should answer with JSON matching `schema`.
-/// Servers that reject `response_format` are remembered and asked without it.
-/// With `on_partial` the answer is streamed and reported as it grows.
+/// Optional fields a server rejects are remembered and the request is sent
+/// again without them. With `on_partial` the answer is streamed and reported
+/// as it grows.
 async fn chat_json_once(
     state: &AppState,
     config: &AppConfig,
@@ -1701,39 +1837,53 @@ async fn chat_json_once(
 ) -> Result<String, String> {
     let endpoint = chat_completions_endpoint(&config.base_url);
     let model = resolve_model(state, config).await?;
-    // A null schema asks for plain text (rewrites), not JSON.
-    let use_schema = !schema.is_null()
-        && !state
-        .schema_unsupported
-        .lock()
-        .map_err(|_| "schema mutex poisoned")?
-        .contains(&config.base_url);
+    let dialect = config.provider.dialect();
+    let unsupported: Vec<&'static str> = {
+        let known = state.unsupported_params.lock().map_err(|_| "params mutex poisoned")?;
+        OPTIONAL_PARAMS
+            .into_iter()
+            .filter(|param| known.contains(&(config.base_url.clone(), model.clone(), *param)))
+            .collect()
+    };
+    let wanted = |param: &str| !unsupported.contains(&param);
     let mut request = serde_json::json!({
         "model": model,
         "messages": [
             { "role": "system", "content": system },
             { "role": "user", "content": user },
         ],
-        "temperature": config.temperature,
-        "max_tokens": max_tokens,
-        // Turns off the "thinking" phase of reasoning models (Qwen3 etc.;
-        // understood by vLLM and SGLang). With thinking on, longer texts used
-        // the whole token budget and the answers were ~5x slower.
-        "chat_template_kwargs": { "enable_thinking": false },
     });
-    if on_partial.is_some() {
-        request["stream"] = serde_json::json!(true);
+    let token_field = if dialect.max_completion_tokens { "max_completion_tokens" } else { "max_tokens" };
+    request[token_field] = serde_json::json!(max_tokens);
+    let mut sent: Vec<&'static str> = Vec::new();
+    if wanted("temperature") {
+        request["temperature"] = serde_json::json!(config.temperature);
+        sent.push("temperature");
     }
+    // Turns off the "thinking" phase of reasoning models (Qwen3 etc.;
+    // understood by vLLM, SGLang and llama.cpp). With thinking on, longer
+    // texts used the whole token budget and the answers were ~5x slower.
+    if dialect.thinking_kwargs && wanted("chat_template_kwargs") {
+        request["chat_template_kwargs"] = serde_json::json!({ "enable_thinking": false });
+        sent.push("chat_template_kwargs");
+    }
+    if dialect.low_reasoning && wanted("reasoning_effort") {
+        request["reasoning_effort"] = serde_json::json!("low");
+        sent.push("reasoning_effort");
+    }
+    // A null schema asks for plain text (rewrites), not JSON.
+    let use_schema = !schema.is_null() && wanted("response_format");
     if use_schema {
         request["response_format"] = serde_json::json!({
             "type": "json_schema",
             "json_schema": { "name": "answer", "schema": schema, "strict": true },
         });
+        sent.push("response_format");
     }
-    let mut builder = state.client.post(&endpoint).json(&request);
-    if !config.api_key.trim().is_empty() {
-        builder = builder.bearer_auth(config.api_key.trim());
+    if on_partial.is_some() {
+        request["stream"] = serde_json::json!(true);
     }
+    let builder = authorize(state.client.post(&endpoint).json(&request), config.provider, &config.api_key);
     let response = builder
         .send()
         .await
@@ -1758,14 +1908,16 @@ async fn chat_json_once(
         .await
         .map_err(|e| format!("Could not read backend response: {e}"))?;
     log!("[emendo] backend-response status={} bytes={} schema={}", status, body.len(), use_schema);
-    if use_schema && (status.as_u16() == 400 || status.as_u16() == 422) {
-        log!("[emendo] server rejected response_format; retrying without schema");
-        state
-            .schema_unsupported
-            .lock()
-            .map_err(|_| "schema mutex poisoned")?
-            .push(config.base_url.clone());
-        return Box::pin(chat_json_once(state, config, system, user, serde_json::Value::Null, max_tokens, on_partial)).await;
+    if status.as_u16() == 400 || status.as_u16() == 422 {
+        if let Some(param) = rejected_param(&body, &sent) {
+            log!("[emendo] server rejected {param}; retrying without it");
+            state
+                .unsupported_params
+                .lock()
+                .map_err(|_| "params mutex poisoned")?
+                .insert((config.base_url.clone(), model.clone(), param));
+            return Box::pin(chat_json_once(state, config, system, user, schema, max_tokens, on_partial)).await;
+        }
     }
     if !status.is_success() {
         return Err(format!("Backend returned {status}: {body}"));
@@ -3324,13 +3476,14 @@ pub fn run() {
             underlines: Mutex::new(Underlines::default()),
             detected_model: Mutex::new(None),
             requests: Mutex::new(std::collections::HashMap::new()),
-            schema_unsupported: Mutex::new(Vec::new()),
+            unsupported_params: Mutex::new(std::collections::HashSet::new()),
             health: Mutex::new(Health::default()),
             shortcut_errors: Mutex::new(std::collections::HashMap::new()),
         })
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            list_models,
             get_language,
             set_language,
             add_to_dictionary,
@@ -3469,6 +3622,49 @@ mod eval;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_reads_old_and_unknown_settings_as_custom() {
+        let old: AppConfig = serde_json::from_str(r#"{"base_url":"http://x/v1/","model":""}"#).unwrap();
+        assert_eq!(old.provider, Provider::Custom);
+        let newer: AppConfig = serde_json::from_str(r#"{"provider":"someday","base_url":"http://x/v1/","model":""}"#).unwrap();
+        assert_eq!(newer.provider, Provider::Custom);
+        let ollama: AppConfig = serde_json::from_str(r#"{"provider":"ollama","base_url":"http://x/v1/","model":""}"#).unwrap();
+        assert_eq!(ollama.provider, Provider::Ollama);
+        assert_eq!(serde_json::to_value(Provider::Llamacpp).unwrap(), "llamacpp");
+    }
+
+    #[test]
+    fn dialects_send_only_what_the_server_knows() {
+        assert!(Provider::Custom.dialect().thinking_kwargs);
+        assert!(!Provider::Custom.dialect().model_required);
+        assert!(!Provider::Openai.dialect().thinking_kwargs);
+        assert!(Provider::Openai.dialect().max_completion_tokens);
+        assert!(Provider::Ollama.dialect().model_required);
+        assert!(Provider::Anthropic.dialect().anthropic_headers);
+    }
+
+    #[test]
+    fn rejected_param_names_the_field_to_drop() {
+        let sent = ["temperature", "chat_template_kwargs", "response_format"];
+        let openai = r#"{"error":{"message":"Unsupported value: 'temperature' does not support 0.1 with this model.","param":"temperature"}}"#;
+        assert_eq!(rejected_param(openai, &sent), Some("temperature"));
+        let unknown = r#"{"error":{"message":"Unrecognized request argument supplied: chat_template_kwargs","param":null}}"#;
+        assert_eq!(rejected_param(unknown, &sent), Some("chat_template_kwargs"));
+        assert_eq!(rejected_param("guided decoding is not available", &sent), Some("response_format"));
+        // Unnamed: the schema, as before; without one sent, a real error.
+        assert_eq!(rejected_param("Bad Request", &sent), Some("response_format"));
+        assert_eq!(rejected_param("Bad Request", &["temperature"]), None);
+    }
+
+    #[test]
+    fn model_lists_skip_models_that_cannot_chat() {
+        assert!(is_chat_model("gpt-4.1-mini"));
+        assert!(is_chat_model("qwen3:8b"));
+        assert!(!is_chat_model("text-embedding-3-small"));
+        assert!(!is_chat_model("nomic-embed-text:latest"));
+        assert!(!is_chat_model("whisper-1"));
+    }
 
     #[test]
     #[cfg(target_os = "macos")]

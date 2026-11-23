@@ -69,7 +69,7 @@ const MOCK_SHORTCUT = params.get("os") === "windows" || /Windows/.test(navigator
 const mockShortcuts = [{ action: "improve", shortcut: { keys: MOCK_SHORTCUT, key: "E" }, default: { keys: MOCK_SHORTCUT, key: "E" }, error: null }];
 
 const mockCommands = {
-  get_config: () => ({ base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "", start_at_login: true }),
+  get_config: () => ({ provider: params.get("provider") || "custom", base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "", start_at_login: true }),
   add_to_dictionary: () => null,
   // ?lang=de shows the UI in German.
   get_language: () => ({ setting: params.get("lang") || "", resolved: params.get("lang") || "en", system: "en" }),
@@ -78,6 +78,11 @@ const mockCommands = {
     return null;
   },
   save_config: ({ config }) => config,
+  list_models: async ({ baseUrl }) => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    if (baseUrl.includes("unreachable")) throw "Could not list the server's models: connection refused";
+    return ["gemma3:12b", "llama3.1:8b", "qwen3:8b"];
+  },
   get_accessibility_status: () => true,
   get_process_path: () => "(browser mock)",
   get_appearance: () => ({ accent: params.get("accent"), nativeMaterial: false }),

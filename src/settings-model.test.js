@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createSaveQueue, detectOs, listForSave, mergeWords, needsCacheReset, readableOn, textOnAccent, validateField } from "./settings-model.js";
+import { baseUrlFor, createSaveQueue, detectOs, providerFor, listForSave, mergeWords, needsCacheReset, readableOn, textOnAccent, validateField } from "./settings-model.js";
 
 test("detectOs reads the user agent and honours the override", () => {
   assert.equal(detectOs("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"), "macos");
@@ -122,4 +122,12 @@ test("readableOn darkens or lightens an accent until text in it is readable", ()
 test("listForSave reports which new row got which id", () => {
   const rows = [saved[0], { id: "", name: "Ton", color: "#000000", prompt: "Ton.", enabled: true }];
   assert.deepEqual(listForSave(rows, saved).assigned, [[1, "ton"]]);
+});
+
+test("providers fill in their base URL; a custom server keeps the one entered", () => {
+  assert.equal(baseUrlFor("ollama", "http://134.110.30.46:49157/v1/"), "http://localhost:11434/v1/");
+  assert.equal(baseUrlFor("custom", "http://localhost:11434/v1/"), "http://localhost:11434/v1/");
+  assert.equal(providerFor("someday").id, "custom");
+  assert.equal(providerFor(undefined).id, "custom");
+  assert.equal(providerFor("openai").cloud, true);
 });
