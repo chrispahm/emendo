@@ -704,6 +704,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-updater",
  "tauri-utils",
+ "uuid",
  "windows",
 ]
 

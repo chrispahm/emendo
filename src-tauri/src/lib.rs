@@ -174,6 +174,21 @@ pub struct AppConfig {
     /// registers them first: `save_config` keeps the saved ones.
     #[serde(default)]
     pub shortcuts: Shortcuts,
+    /// The GlitchTip DSN for opt-in telemetry; `None` sends nothing,
+    /// whatever the switches say. `None` (never saved) means the preset's
+    /// value applies; a saved value — even an empty one — wins.
+    #[serde(default)]
+    pub telemetry_url: Option<String>,
+    /// Send error reports (error class, status, durations — no text).
+    #[serde(default)]
+    pub telemetry_errors: bool,
+    /// Send the extended suggestion feedback (applied/ignored/edited) too;
+    /// independent of the error reports.
+    #[serde(default)]
+    pub telemetry_extended: bool,
+    /// The user has answered the one-time question, so it is not shown again.
+    #[serde(default)]
+    pub telemetry_asked: bool,
 }
 
 /// A global keyboard shortcut. `keys` is an accelerator as global-hotkey
@@ -397,6 +412,10 @@ impl Default for AppConfig {
             translate_language: String::new(),
             start_at_login: true,
             shortcuts: Shortcuts::default(),
+            telemetry_url: None,
+            telemetry_errors: false,
+            telemetry_extended: false,
+            telemetry_asked: false,
         }
     }
 }
@@ -1209,12 +1228,31 @@ fn parse_preset(json: &str) -> Option<AppConfig> {
             dictionary: Vec::new(),
             language: String::new(),
             translate_language: String::new(),
+            // The preset is organisation-managed: it may supply the telemetry
+            // URL, but turning the sending on is the user's decision alone.
+            telemetry_errors: false,
+            telemetry_extended: false,
+            telemetry_asked: false,
             ..config
         }),
         Err(error) => {
             log!("[emendo] preset-invalid error={}", telemetry::scrub::short_error(&error));
             None
         }
+    }
+}
+
+/// The telemetry URL to send to: the saved one when there is one (`Some`),
+/// else the preset's, else empty. Trimmed; with it empty nothing is sent,
+/// whatever the switches say.
+fn effective_telemetry_url(saved: &AppConfig, preset: Option<&AppConfig>) -> String {
+    match &saved.telemetry_url {
+        Some(url) => url.trim().to_string(),
+        None => preset
+            .and_then(|preset| preset.telemetry_url.as_deref())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string(),
     }
 }
 
@@ -1296,6 +1334,31 @@ fn save_config(
         *health = Health::default();
     }
     Ok(config)
+}
+
+/// What the settings page shows about telemetry: this install's ID (a UUID
+/// v4 kept in the config directory) and the URL reports are sent to. A
+/// telemetry failure never reaches the user: without a resolvable config
+/// directory the install ID is empty and the failure only in the log.
+#[derive(Debug, Clone, Serialize)]
+pub struct TelemetryInfo {
+    pub install_id: String,
+    pub url: String,
+}
+
+#[tauri::command]
+fn get_telemetry_info(app: AppHandle, state: State<'_, AppState>) -> TelemetryInfo {
+    let saved = state.config.lock().expect("config mutex poisoned");
+    TelemetryInfo {
+        install_id: match app.path().app_config_dir() {
+            Ok(dir) => telemetry::identity::install_id(&dir),
+            Err(error) => {
+                log!("[emendo] install-id-unavailable error={}", telemetry::scrub::short_error(&error));
+                String::new()
+            }
+        },
+        url: effective_telemetry_url(&saved, parse_preset(PRESET).as_ref()),
+    }
 }
 
 /// Registers Emendo to start at login, or removes it. Also run at every start,
@@ -3342,6 +3405,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
+            get_telemetry_info,
             get_language,
             set_language,
             add_to_dictionary,
@@ -3548,6 +3612,63 @@ mod tests {
         if !PRESET.trim().is_empty() {
             assert!(parse_preset(PRESET).is_some(), "src-tauri/preset/settings.json does not parse");
         }
+    }
+
+    #[test]
+    fn preset_cannot_switch_telemetry_on() {
+        // The preset is organisation-managed: it may supply the URL, but
+        // turning the sending on is the user's decision alone.
+        let preset = parse_preset(
+            r#"{"base_url":"http://llm:8000/v1","model":"m",
+                "telemetry_errors":true,"telemetry_extended":true,"telemetry_asked":true,
+                "telemetry_url":"https://k@h/glitchtip/1"}"#,
+        )
+        .expect("valid preset");
+        assert!(!preset.telemetry_errors, "the preset must not switch error reports on");
+        assert!(!preset.telemetry_extended, "the preset must not switch extended feedback on");
+        assert!(!preset.telemetry_asked, "the preset must not mark the question as asked");
+        assert_eq!(
+            preset.telemetry_url.as_deref(),
+            Some("https://k@h/glitchtip/1"),
+            "the preset's URL is kept"
+        );
+    }
+
+    #[test]
+    fn missing_url_falls_back_to_preset() {
+        // `None` (never saved) means the preset's URL applies at every start.
+        let preset = AppConfig {
+            telemetry_url: Some("a".into()),
+            ..AppConfig::default()
+        };
+        let saved = AppConfig::default();
+        assert_eq!(saved.telemetry_url, None);
+        assert_eq!(effective_telemetry_url(&saved, Some(&preset)), "a");
+        assert_eq!(effective_telemetry_url(&saved, None), "", "without a preset the URL stays empty");
+    }
+
+    #[test]
+    fn saved_empty_url_wins_over_preset() {
+        // The form sends `null` while the field is untouched and `""` once the
+        // user has cleared it: only `None` falls back to the preset.
+        let saved = AppConfig {
+            telemetry_url: Some(String::new()),
+            ..AppConfig::default()
+        };
+        let preset = AppConfig {
+            telemetry_url: Some("a".into()),
+            ..AppConfig::default()
+        };
+        assert_eq!(effective_telemetry_url(&saved, Some(&preset)), "");
+    }
+
+    #[test]
+    fn telemetry_defaults_are_off() {
+        let config = AppConfig::default();
+        assert_eq!(config.telemetry_url, None);
+        assert!(!config.telemetry_errors);
+        assert!(!config.telemetry_extended);
+        assert!(!config.telemetry_asked);
     }
 
     #[test]
