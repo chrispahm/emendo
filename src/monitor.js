@@ -4,6 +4,7 @@ import { t } from "./i18n.js";
 import { IMPROVE, fixPlan, improveSelection, improveTarget, isRewritable } from "./rewrite.js";
 import { fieldSummary, isEditing, noteDictionary, onLanguageChanged, renderExcludedApps, renderSettings, setDiagnostic, updatePermissionUI } from "./settings.js";
 import { loadLanguage, state } from "./state.js";
+import { reportFailure } from "./telemetry.js";
 import { diagnosticError, timestamp } from "./ui.js";
 
 export const checker = createChecker({
@@ -16,7 +17,10 @@ export const checker = createChecker({
 function scheduleCacheSave() {
   clearTimeout(state.cacheSaveTimer);
   state.cacheSaveTimer = setTimeout(() => {
-    invoke("save_result_cache", { data: JSON.stringify(checker.entries()) }).catch((error) => console.warn("[emendo] saving results failed", error));
+    invoke("save_result_cache", { data: JSON.stringify(checker.entries()) }).catch((error) => {
+      console.warn("[emendo] saving results failed", error);
+      reportFailure("saving-results", error);
+    });
   }, 10_000);
 }
 
@@ -90,12 +94,18 @@ async function publishOverlay() {
   const spanSignature = JSON.stringify(spans);
   if (spanSignature !== state.lastUnderlines) {
     state.lastUnderlines = spanSignature;
-    invoke("set_underlines", { spans }).catch((error) => console.warn("[emendo] set_underlines failed", error));
+    invoke("set_underlines", { spans }).catch((error) => {
+      console.warn("[emendo] set_underlines failed", error);
+      reportFailure("set-underlines", error);
+    });
   }
   const handleSignature = JSON.stringify(selection);
   if (handleSignature !== state.lastHandle) {
     state.lastHandle = handleSignature;
-    invoke("set_selection_handle", { selection }).catch((error) => console.warn("[emendo] set_selection_handle failed", error));
+    invoke("set_selection_handle", { selection }).catch((error) => {
+      console.warn("[emendo] set_selection_handle failed", error);
+      reportFailure("set-selection-handle", error);
+    });
   }
 }
 
@@ -210,6 +220,7 @@ async function improveByShortcut() {
     if (coverage !== "done") say("shortcut.applied_partial", { count: edits.length });
   } catch (error) {
     console.warn("[emendo] improve shortcut failed", error);
+    reportFailure("improve-shortcut", error);
     say("rewrite.apply_failed", { error: diagnosticError(error) });
   } finally {
     improving = false;
@@ -291,6 +302,7 @@ export async function initMain() {
     checker.load(JSON.parse(await invoke("load_result_cache")));
   } catch (error) {
     console.warn("[emendo] loading results failed", error);
+    reportFailure("loading-results", error);
   }
   // Start from a clean overlay and the field that is focused right now (also
   // after a dev hot reload, which wipes both windows' state).

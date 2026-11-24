@@ -118,6 +118,7 @@ const mockCommands = {
   },
   set_document_state: () => null,
   notify: () => null,
+  report_event: () => null,
   apply_fix: () => null,
   show_overlay: () => null,
   hide_overlay: () => null,

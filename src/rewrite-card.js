@@ -3,6 +3,7 @@ import { getLanguage, t } from "./i18n.js";
 import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, defaultTarget, fillLanguage, fixPlan, improveSelection, needsLanguage, wordDiff } from "./rewrite.js";
 import { fitExpandedCard, overlay, renderOverlayState, setOverlayExpanded } from "./overlay.js";
 import { app, state } from "./state.js";
+import { reportFailure } from "./telemetry.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 
 /* ---------- Rewrite card at the selection ----------
@@ -326,7 +327,10 @@ export function onRewriteClick(button) {
           rw.copied = false;
           if (overlay.rw === rw) refreshRewriteCard();
         }, 1500);
-      }).catch((error) => console.warn("[emendo] copy failed", error));
+      }).catch((error) => {
+        console.warn("[emendo] copy failed", error);
+        reportFailure("copy", error);
+      });
       break;
     }
     case "again":
@@ -344,13 +348,19 @@ export function onRewriteChange(event) {
   if (select.dataset.action === "more" && select.value) switchTab(select.value);
   if (select.dataset.action === "language") {
     rw.language = select.value;
-    void invoke("update_rewrite_settings", { translateLanguage: select.value }).catch((error) => console.warn("[emendo] saving the language failed", error));
+    void invoke("update_rewrite_settings", { translateLanguage: select.value }).catch((error) => {
+      console.warn("[emendo] saving the language failed", error);
+      reportFailure("update-rewrite-settings", error);
+    });
     if (state.overlay.rewrite) state.overlay.rewrite.translateLanguage = select.value;
     refreshRewriteCard();
     requestModeResult();
   }
   if (select.dataset.action === "default") {
-    void invoke("update_rewrite_settings", { defaultAction: select.value }).catch((error) => console.warn("[emendo] saving the default action failed", error));
+    void invoke("update_rewrite_settings", { defaultAction: select.value }).catch((error) => {
+      console.warn("[emendo] saving the default action failed", error);
+      reportFailure("update-rewrite-settings", error);
+    });
     if (state.overlay.rewrite) state.overlay.rewrite.defaultAction = select.value;
     refreshRewriteCard();
   }
@@ -421,6 +431,7 @@ async function acceptRewrite() {
     }
   } catch (error) {
     console.warn("[emendo] applying the rewrite failed", error);
+    reportFailure("apply-rewrite", error);
     rw.applying = false;
     rw.error = t("rewrite.apply_failed", { error: diagnosticError(error) });
     // What the card shows no longer matches the text: nothing to accept again.

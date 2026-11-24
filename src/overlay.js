@@ -2,6 +2,7 @@ import { emit, emitTo, invoke, listen } from "./bridge.js";
 import { getLanguage, setLanguage, t } from "./i18n.js";
 import { SELECTION_KEY, closeRevision, endRewrite, onRewriteChange, onRewriteClick, onRewritePartial, openSelectionCard, renderRewriteCard, submitRevision } from "./rewrite-card.js";
 import { app, loadLanguage, state } from "./state.js";
+import { reportFailure } from "./telemetry.js";
 import { ICONS, escapeHtml } from "./ui.js";
 
 export const overlay = {
@@ -121,6 +122,7 @@ export async function fitExpandedCard({ force = false } = {}) {
     if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
   } catch (error) {
     console.warn("[emendo] overlay resize failed", error);
+    reportFailure("overlay-resize", error);
   }
 }
 
@@ -147,6 +149,7 @@ export async function setOverlayExpanded(expanded) {
     if (import.meta.env.DEV && expanded) requestAnimationFrame(() => window.__devLayout?.());
   } catch (error) {
     console.warn("[emendo] overlay resize failed", error);
+    reportFailure("overlay-resize", error);
     overlay.expanded = false;
   } finally {
     app.dataset.mode = overlay.expanded ? "expanded" : "collapsed";
@@ -234,7 +237,10 @@ function addToDictionary(issue) {
   state.overlay = { ...state.overlay, issues: state.overlay.issues.filter((other) => !sameWord(other)) };
   overlay.holdOpen = true;
   renderOverlayState();
-  invoke("add_to_dictionary", { word }).catch((error) => console.warn("[emendo] adding to the dictionary failed", error));
+  invoke("add_to_dictionary", { word }).catch((error) => {
+    console.warn("[emendo] adding to the dictionary failed", error);
+    reportFailure("add-to-dictionary", error);
+  });
 }
 
 export function renderOverlayState() {

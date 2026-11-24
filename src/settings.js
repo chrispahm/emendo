@@ -5,6 +5,7 @@ import { checker, refreshFingerprint } from "./monitor.js";
 import { app, state } from "./state.js";
 import { createSaveQueue, listForSave, mergeWords, needsCacheReset, validateField } from "./settings-model.js";
 import { formatShortcut, heldModifiers, recordShortcut } from "./shortcut.js";
+import { reportFailure } from "./telemetry.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 
 /** Sets a status: a translation key, or a function returning the text (for composed ones). */
@@ -355,6 +356,7 @@ async function loadShortcuts() {
     shortcuts = await invoke("get_shortcuts");
   } catch (error) {
     console.warn("[emendo] loading the shortcuts failed", error);
+    reportFailure("loading-shortcuts", error);
   }
   renderShortcuts();
 }

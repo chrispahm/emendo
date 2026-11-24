@@ -1943,6 +1943,78 @@ fn report_backend_failure(status: Option<u16>, err: &str, ms: u64) {
     report_failure("model-request", status, err, ms);
 }
 
+/// A report from a webview (`report_event`): its own uncaught errors and
+/// failures, and the extended outcome events. Rust never trusts the webview:
+/// every value is validated before anything is sent; the consent filter and
+/// the rate limit are applied by the client's gate like for every other
+/// event.
+#[tauri::command]
+fn report_event(kind: String, data: serde_json::Value) {
+    match kind.as_str() {
+        "webview-error" | "webview-failure" => report_webview_failure(&kind, &data),
+        "suggestion-outcome" | "rewrite-outcome" | "verify-verdict" => {
+            if data.is_object() {
+                telemetry::extended(&kind, data);
+            } else {
+                log!("[emendo] report-event-dropped kind={kind} reason=non-object");
+            }
+        }
+        _ => {
+            // The kind is named in the log line only when it is a word of its
+            // own; the data is never logged.
+            if is_report_word(&kind) {
+                log!("[emendo] report-event-unknown kind={kind}");
+            } else {
+                log!("[emendo] report-event-unknown kind=invalid");
+            }
+        }
+    }
+}
+
+/// What a webview may send as a value of its own: a word of
+/// `^[A-Za-z0-9_.-]{1,60}$`.
+fn is_report_word(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 60
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+/// The webview error and failure reports: keep `site`, `class`, `window`
+/// and `name` (words) and `frames` (positions, at most 20 of at most 200
+/// characters, home-scrubbed); drop every other value — above all a
+/// `message`, which can carry typed text. The event's class is `class` when
+/// it is a word, else `name`, else "other".
+fn report_webview_failure(kind: &str, data: &serde_json::Value) {
+    let Some(object) = data.as_object() else {
+        log!("[emendo] report-event-dropped kind={kind} reason=non-object");
+        return;
+    };
+    let word = |key: &str| -> Option<String> {
+        object.get(key).and_then(|value| value.as_str()).filter(|value| is_report_word(value)).map(str::to_string)
+    };
+    let class = word("class").or_else(|| word("name")).unwrap_or_else(|| telemetry::class::OTHER.to_string());
+    let mut fields: Vec<(&str, serde_json::Value)> = Vec::new();
+    for key in ["site", "class", "window", "name"] {
+        if let Some(value) = word(key) {
+            fields.push((key, serde_json::json!(value)));
+        }
+    }
+    if let Some(frames) = object.get("frames").and_then(|value| value.as_array()) {
+        let frames: Vec<String> = frames
+            .iter()
+            .filter_map(|frame| frame.as_str())
+            .take(20)
+            .map(|frame| telemetry::scrub::home(&frame.chars().take(200).collect::<String>()))
+            .collect();
+        if !frames.is_empty() {
+            fields.push(("frames", serde_json::json!(frames)));
+        }
+    }
+    telemetry::error(kind, &class, &fields);
+}
+
 /// A problem LanguageTool already reported for the text being checked.
 #[derive(Debug, Deserialize)]
 struct KnownIssue {
@@ -3581,6 +3653,7 @@ pub fn run() {
             get_config,
             save_config,
             get_telemetry_info,
+            report_event,
             get_language,
             set_language,
             add_to_dictionary,

@@ -696,6 +696,144 @@ mod tests {
     }
 
     #[test]
+    fn report_event_error_kind_keeps_only_the_allowed_keys() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            crate::report_event(
+                "webview-error".to_string(),
+                json!({
+                    "window": "overlay",
+                    "name": "TypeError",
+                    "frames": ["http://127.0.0.1:1420/src/overlay.js:12:34"],
+                    "message": "Geheimer Satz",
+                    "stack": "Error: Geheimer Satz",
+                }),
+            );
+        });
+        assert_eq!(events.len(), 1, "the event must be sent: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.tags.get("kind").map(String::as_str), Some("webview-error"));
+        assert_eq!(event.extra.get("window").and_then(|v| v.as_str()), Some("overlay"));
+        assert_eq!(event.extra.get("name").and_then(|v| v.as_str()), Some("TypeError"));
+        assert_eq!(
+            event.extra.get("frames").and_then(|v| v.as_array()),
+            Some(&vec![json!("http://127.0.0.1:1420/src/overlay.js:12:34")]),
+            "the frames are kept: {event:?}"
+        );
+        // Without a class of its own the error's name becomes the class, so
+        // different JS errors become different issues.
+        assert_eq!(
+            event.fingerprint.iter().map(|part| part.as_ref()).collect::<Vec<_>>(),
+            vec!["webview-error", "TypeError"],
+            "the fingerprint is the kind and the error's name"
+        );
+        let text = format!("{event:?}");
+        assert!(
+            !text.contains("Geheimer"),
+            "an extra key like the message never reaches the event: {text}"
+        );
+    }
+
+    #[test]
+    fn report_event_failure_kind_keeps_site_class_and_window() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            crate::report_event(
+                "webview-failure".to_string(),
+                json!({
+                    "site": "overlay-resize",
+                    "class": "timeout",
+                    "window": "overlay",
+                    "message": "Geheimer Satz",
+                }),
+            );
+        });
+        assert_eq!(events.len(), 1, "the event must be sent: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.tags.get("kind").map(String::as_str), Some("webview-failure"));
+        assert_eq!(event.extra.get("site").and_then(|v| v.as_str()), Some("overlay-resize"));
+        assert_eq!(event.extra.get("class").and_then(|v| v.as_str()), Some("timeout"));
+        assert_eq!(event.extra.get("window").and_then(|v| v.as_str()), Some("overlay"));
+        assert_eq!(
+            event.fingerprint.iter().map(|part| part.as_ref()).collect::<Vec<_>>(),
+            vec!["webview-failure", "timeout"],
+            "the fingerprint is the kind and the class"
+        );
+        assert!(!format!("{event:?}").contains("Geheimer"));
+        // Words that do not match (spaces, over 60 characters) are dropped,
+        // and without a valid class or name the class is "other".
+        let too_long = "x".repeat(61);
+        let events = captured(|| {
+            crate::report_event(
+                "webview-failure".to_string(),
+                json!({ "site": "a site with spaces", "class": too_long }),
+            );
+        });
+        assert_eq!(events.len(), 1, "the event still goes out: {events:?}");
+        let event = &events[0];
+        assert!(event.extra.get("site").is_none(), "an invalid word is dropped: {event:?}");
+        assert!(event.extra.get("class").is_none(), "an invalid word is dropped: {event:?}");
+        assert_eq!(
+            event.fingerprint.iter().map(|part| part.as_ref()).collect::<Vec<_>>(),
+            vec!["webview-failure", "other"],
+            "without a valid class or name the class is other"
+        );
+    }
+
+    #[test]
+    fn report_event_unknown_kind_is_dropped() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        // Both switches on: the kind alone keeps the event out.
+        configure(consent(true, true), "test-install-id", "0.1.0");
+        for kind in ["bogus-kind", "bad kind with spaces and a message: Geheimer Satz"] {
+            let events = captured(|| {
+                crate::report_event(kind.to_string(), json!({ "message": "Geheimer Satz" }));
+            });
+            assert!(events.is_empty(), "an unknown kind is dropped: {events:?}");
+        }
+        // A non-object payload is dropped for the error kinds as well.
+        let events = captured(|| {
+            crate::report_event("webview-error".to_string(), json!("Geheimer Satz"));
+        });
+        assert!(events.is_empty(), "a non-object payload is dropped: {events:?}");
+    }
+
+    #[test]
+    fn report_event_extended_kind_passes_the_data_through() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(false, true), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            crate::report_event("suggestion-outcome".to_string(), suggestion_data("applied"));
+        });
+        assert_eq!(events.len(), 1, "the extended event must pass the command: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.tags.get("kind").map(String::as_str), Some("suggestion-outcome"));
+        assert_eq!(event.extra.get("segment").and_then(|v| v.as_str()), Some("Geheimer Satz"));
+        assert_eq!(event.extra.get("outcome").and_then(|v| v.as_str()), Some("applied"));
+        // A non-object payload is dropped.
+        let events = captured(|| {
+            crate::report_event("suggestion-outcome".to_string(), json!("Geheimer Satz"));
+        });
+        assert!(events.is_empty(), "a non-object payload is dropped: {events:?}");
+        // The consent filter still applies to the command's events.
+        set_consent(consent(true, false));
+        let events = captured(|| {
+            crate::report_event("suggestion-outcome".to_string(), suggestion_data("ignored"));
+        });
+        assert!(events.is_empty(), "the extended switch still gates the command: {events:?}");
+    }
+
+    #[test]
     fn warning_is_a_warning_level_event_gated_like_an_error_event() {
         let _guard = locked();
         let _off = ClientOff;
