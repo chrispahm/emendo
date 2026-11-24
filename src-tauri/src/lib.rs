@@ -2030,6 +2030,14 @@ async fn chat_json_once(
         request["reasoning_effort"] = serde_json::json!("low");
         sent.push("reasoning_effort");
     }
+    // The eval (src/eval.rs) can add or replace request fields, e.g.
+    // EMENDO_EVAL_EXTRA_BODY='{"reasoning_effort":"none"}'.
+    #[cfg(test)]
+    if let Some(serde_json::Value::Object(extra)) = std::env::var("EMENDO_EVAL_EXTRA_BODY").ok().and_then(|v| serde_json::from_str(&v).ok()) {
+        for (key, value) in extra {
+            request[key] = value;
+        }
+    }
     // A null schema asks for plain text (rewrites), not JSON.
     let use_schema = !schema.is_null() && wanted("response_format");
     if use_schema {
