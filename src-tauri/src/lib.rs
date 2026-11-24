@@ -1139,7 +1139,10 @@ fn follow_field(app: &AppHandle, field: Rect) {
         Ok(direction) => {
             let _ = app.emit_to("overlay", "overlay-direction", direction);
         }
-        Err(error) => log!("[emendo] overlay-follow-failed error={}", telemetry::scrub::short_error(&error)),
+        Err(error) => {
+            log!("[emendo] overlay-follow-failed error={}", telemetry::scrub::short_error(&error));
+            telemetry::error("overlay", telemetry::class::OTHER, &[]);
+        }
     }
 }
 
@@ -1441,7 +1444,8 @@ fn check_for_update(app: AppHandle) {
             }
             Err(error) => {
                 // The error is not logged: it can carry text from the server.
-                log!("[emendo] update check failed class={}", telemetry::scrub::error_class(&error));
+                log!("[emendo] update check failed class={}", telemetry::class::of_message(&error));
+                telemetry::error("update", telemetry::class::of_message(&error), &[]);
                 return;
             }
         };
@@ -1455,7 +1459,10 @@ fn check_for_update(app: AppHandle) {
         match update.download_and_install(|_, _| {}, || {}).await {
             // Windows: the installer has already ended this process.
             Ok(()) => app.restart(),
-            Err(error) => log!("[emendo] update failed class={}", telemetry::scrub::error_class(&error)),
+            Err(error) => {
+                log!("[emendo] update failed class={}", telemetry::class::of_message(&error));
+                telemetry::error("update", telemetry::class::of_message(&error), &[])
+            }
         }
     });
 }
@@ -1905,6 +1912,37 @@ async fn chat_json_once(
     Ok(content)
 }
 
+/// The HTTP status of a model-call failure, parsed out of the error string
+/// ("Backend returned {status}: …"). Only the caller's explicit status wins
+/// over this: callers that know the status pass it explicitly.
+fn backend_status(err: &str) -> Option<u16> {
+    let rest = err.strip_prefix("Backend returned ")?;
+    let digits: String = rest.chars().take_while(|&c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Reports one failure of a model call: `kind` comes from the caller, the
+/// class from the explicit status (or the status parsed out of the error
+/// string), the fields from what the caller knows. The error string itself is
+/// never sent: it can carry remote/user-derived text.
+fn report_failure(kind: &str, status: Option<u16>, err: &str, ms: u64) {
+    let status = status.or_else(|| backend_status(err));
+    let class = match status {
+        Some(code) => telemetry::class::of_status(code),
+        None => telemetry::class::of_message(&err).to_string(),
+    };
+    let mut fields: Vec<(&str, serde_json::Value)> = vec![("ms", serde_json::json!(ms))];
+    if let Some(code) = status {
+        fields.push(("status", serde_json::json!(code)));
+    }
+    telemetry::error(kind, &class, &fields);
+}
+
+/// Reports a model-request failure (the kind every model call reports under).
+fn report_backend_failure(status: Option<u16>, err: &str, ms: u64) {
+    report_failure("model-request", status, err, ms);
+}
+
 /// A problem LanguageTool already reported for the text being checked.
 #[derive(Debug, Deserialize)]
 struct KnownIssue {
@@ -2064,6 +2102,7 @@ async fn check_text(
         log!("[emendo] check-partial request={request_id} issues={}", issues.len());
         let _ = app.emit_to("main", "check-partial", PartialCheck { request_id, issues });
     };
+    let started = std::time::Instant::now();
     let request = chat_json(
         &state,
         &config,
@@ -2080,24 +2119,37 @@ async fn check_text(
             requests.remove(&id);
         }
     }
+    let ms = started.elapsed().as_millis() as u64;
     let content = match result {
-        Ok(content) => content?,
+        Ok(Ok(content)) => content,
+        Ok(Err(error)) => {
+            report_backend_failure(None, &error, ms);
+            return Err(error);
+        }
         Err(_) => {
             log!("[emendo] check-cancelled request={:?}", request_id);
             return Err("cancelled".into());
         }
     };
-    let mut analysis = parse_analysis(&content)?;
+    let mut analysis = match parse_analysis(&content) {
+        Ok(analysis) => analysis,
+        Err(error) => {
+            telemetry::error("model-request", telemetry::class::SCHEMA, &[("ms", serde_json::json!(ms))]);
+            return Err(error);
+        }
+    };
     let reported = analysis.issues.len();
     analysis.issues = resolve_issues(&text, analysis.issues);
     for issue in &mut analysis.issues {
         issue.category = normalize_category(issue.category.as_deref(), &config.categories);
     }
     if analysis.issues.len() != reported {
+        let dropped = reported - analysis.issues.len();
         log!(
             "[emendo] dropped-issues count={} (original not found or no-op)",
-            reported - analysis.issues.len()
+            dropped
         );
+        telemetry::warning("dropped-issues", "not-found", &[("count", serde_json::json!(dropped))]);
     }
     log!("[emendo] analysis-complete issues={}", analysis.issues.len());
     Ok(analysis)
@@ -2172,13 +2224,19 @@ async fn rewrite_text(
     let message = dated(rewrite_message(&text, &instruction), now_for_model().as_deref());
     // A translation can be longer than the text; tokens are fewer than chars.
     let max_tokens = (256 + 2 * text.chars().count() as u32).min(8192);
+    let started = std::time::Instant::now();
     let request = chat_json(&state, &config, REWRITE_SYSTEM, &message, serde_json::Value::Null, max_tokens, Some(&on_partial));
     let result = futures_util::future::Abortable::new(request, registration).await;
     if let Ok(mut requests) = state.requests.lock() {
         requests.remove(&request_id);
     }
+    let ms = started.elapsed().as_millis() as u64;
     match result {
-        Ok(content) => Ok(clean_rewrite(&content?, &text)),
+        Ok(Ok(content)) => Ok(clean_rewrite(&content, &text)),
+        Ok(Err(error)) => {
+            report_failure("rewrite-request", None, &error, ms);
+            Err(error)
+        }
         Err(_) => {
             log!("[emendo] rewrite-cancelled request={request_id}");
             Err("cancelled".into())
@@ -2328,18 +2386,37 @@ async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) 
             ("preferredLanguages", LANGUAGETOOL_LANGUAGES),
         ])
         .send()
-        .await
-        .map_err(|e| format!("LanguageTool request failed: {e}"))?;
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(e) => {
+            telemetry::error("languagetool-request", telemetry::class::of_reqwest(&e), &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+            return Err(format!("LanguageTool request failed: {e}"));
+        }
+    };
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Could not read LanguageTool response: {e}"))?;
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(e) => {
+            telemetry::error("languagetool-request", telemetry::class::of_reqwest(&e), &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+            return Err(format!("Could not read LanguageTool response: {e}"));
+        }
+    };
     if !status.is_success() {
+        telemetry::error(
+            "languagetool-request",
+            telemetry::class::of_status(status.as_u16()).as_str(),
+            &[("ms", serde_json::json!(started.elapsed().as_millis() as u64)), ("status", serde_json::json!(status.as_u16()))],
+        );
         return Err(format!("LanguageTool returned {status}: {}", body.chars().take(200).collect::<String>()));
     }
-    let parsed: LanguageToolResponse =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid LanguageTool response: {e}"))?;
+    let parsed: LanguageToolResponse = match serde_json::from_str(&body) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            telemetry::error("languagetool-request", telemetry::class::JSON, &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+            return Err(format!("Invalid LanguageTool response: {e}"));
+        }
+    };
     let issues = languagetool_issues(text, parsed, &config.categories);
     log!(
         "[emendo] languagetool chars={} issues={} ms={} rules={}",
@@ -2477,12 +2554,24 @@ Return compact JSON: {\"explanations\":[\"...\"]} with exactly one entry per cha
         "required": ["explanations"],
         "additionalProperties": false
     });
-    let content = chat_json(&state, &config, system, &user, schema, 60 + 50 * items.len() as u32, None).await?;
+    let started = std::time::Instant::now();
+    let content = match chat_json(&state, &config, system, &user, schema, 60 + 50 * items.len() as u32, None).await {
+        Ok(content) => content,
+        Err(error) => {
+            report_backend_failure(None, &error, started.elapsed().as_millis() as u64);
+            return Err(error);
+        }
+    };
     let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let mut explanations = serde_json::from_str::<Explanations>(cleaned)
+    let mut explanations = match serde_json::from_str::<Explanations>(cleaned)
         .or_else(|_| serde_json::from_str::<Explanations>(&escape_control_characters(cleaned)))
-        .map_err(|e| format!("Invalid explanations: {e}"))?
-        .explanations;
+    {
+        Ok(explanations) => explanations.explanations,
+        Err(e) => {
+            telemetry::error("model-request", telemetry::class::SCHEMA, &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+            return Err(format!("Invalid explanations: {e}"));
+        }
+    };
     explanations.resize(items.len(), String::new());
     Ok(explanations)
 }
@@ -2584,12 +2673,24 @@ async fn verify_findings(
     let started = std::time::Instant::now();
     let message = dated(verify_message(&text, &findings), now_for_model().as_deref());
     let max_tokens = 40 + 40 * findings.len() as u32;
-    let content = chat_json(&state, &config, VERIFY_PROMPT, &message, schema, max_tokens, None).await?;
+    let content = match chat_json(&state, &config, VERIFY_PROMPT, &message, schema, max_tokens, None).await {
+        Ok(content) => content,
+        Err(error) => {
+            report_failure("verify-request", None, &error, started.elapsed().as_millis() as u64);
+            return Err(error);
+        }
+    };
+    let ms = started.elapsed().as_millis() as u64;
     let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let verdicts = serde_json::from_str::<Verdicts>(cleaned)
-        .map_err(|e| format!("Invalid verdicts: {e}"))?
-        .findings;
+    let verdicts = match serde_json::from_str::<Verdicts>(cleaned) {
+        Ok(verdicts) => verdicts.findings,
+        Err(e) => {
+            telemetry::error("verify-request", telemetry::class::SCHEMA, &[("ms", serde_json::json!(ms))]);
+            return Err(format!("Invalid verdicts: {e}"));
+        }
+    };
     if verdicts.len() != findings.len() {
+        telemetry::error("verify-request", telemetry::class::SCHEMA, &[("ms", serde_json::json!(ms))]);
         return Err(format!("Expected {} verdicts, got {}", findings.len(), verdicts.len()));
     }
     let rules = |ok: bool| {
@@ -2724,6 +2825,9 @@ fn apply_fix(
         started.elapsed(),
         result.as_ref().err().map(|e| format!(" error={}", telemetry::scrub::short_error(e))).unwrap_or_default()
     );
+    if result.is_err() {
+        telemetry::error("apply-fix", telemetry::class::OTHER, &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+    }
     result
 }
 
@@ -2977,6 +3081,7 @@ fn register_shortcuts(app: &AppHandle, shortcuts: &Shortcuts) {
         log!("[emendo] shortcut action={action} keys={:?} ok={}", setting.keys, result.is_ok());
         if let Err(error) = result {
             log!("[emendo] shortcut-register failed action={action} error={}", telemetry::scrub::short_error(&error));
+            telemetry::error("shortcut", telemetry::class::OTHER, &[]);
             errors.insert(action.to_string(), t("shortcut.taken"));
         }
     }
@@ -3602,13 +3707,17 @@ pub fn run() {
                         platform::make_overlay_panel(ns_window);
                         platform::raise_panel_level(ns_window);
                     }
-                    Err(error) => log!("[emendo] overlay-panel-failed error={}", telemetry::scrub::short_error(&error)),
+                    Err(error) => {
+                        log!("[emendo] overlay-panel-failed error={}", telemetry::scrub::short_error(&error));
+                        telemetry::error("overlay", telemetry::class::OTHER, &[]);
+                    }
                 }
                 if NATIVE_MATERIAL {
                     // Active even though Emendo never is: the card must not look dimmed.
                     let effects = EffectsBuilder::new().effect(Effect::Popover).state(EffectState::Active).radius(12.0).build();
                     if let Err(error) = overlay.set_effects(effects) {
                         log!("[emendo] card-material-failed error={}", telemetry::scrub::short_error(&error));
+                        telemetry::error("overlay", telemetry::class::OTHER, &[]);
                     }
                 }
             }
@@ -3618,6 +3727,7 @@ pub fn run() {
                     let effects = EffectsBuilder::new().effect(effect).state(EffectState::FollowsWindowActiveState).build();
                     if let Err(error) = main.set_effects(effects) {
                         log!("[emendo] sidebar-material-failed error={}", telemetry::scrub::short_error(&error));
+                        telemetry::error("overlay", telemetry::class::OTHER, &[]);
                     }
                 }
             }

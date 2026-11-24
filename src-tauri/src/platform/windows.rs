@@ -879,6 +879,7 @@ pub fn start_monitor(
             Ok(automation) => automation,
             Err(error) => {
                 log!("[emendo] uia-unavailable error={}", crate::telemetry::scrub::short_error(&error));
+                crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("uia-unavailable"))]);
                 return;
             }
         };
@@ -963,6 +964,7 @@ pub fn start_monitor(
                             );
                             if let Err(error) = app.emit("field-update", snapshot) {
                                 log!("[emendo] field-update-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
+                                crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("field-update-emit-failed"))]);
                             }
                         } else if last_geometry != Some(geometry) {
                             last_geometry = Some(geometry);
@@ -980,6 +982,7 @@ pub fn start_monitor(
                             log!("[emendo] field-cleared");
                             if let Err(error) = app.emit("field-cleared", true) {
                                 log!("[emendo] field-cleared-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
+                                crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("field-cleared-emit-failed"))]);
                             }
                         }
                     }
@@ -988,6 +991,7 @@ pub fn start_monitor(
             // Windows needs no permission for UI Automation.
             if let Err(error) = app.emit("accessibility-status", true) {
                 log!("[emendo] accessibility-status-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
+                crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("accessibility-status-emit-failed"))]);
             }
             if Instant::now() >= next_discovery {
                 next_discovery = Instant::now() + DISCOVERY;
@@ -1258,6 +1262,7 @@ fn fill(field: &mut [u16], text: &str) {
 pub fn notify(title: &str, body: &str) {
     let Some(window) = tray_window() else {
         log!("[emendo] notify failed: no tray window");
+        crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("notify-failed"))]);
         return;
     };
     let mut data = NOTIFYICONDATAW {
@@ -1276,6 +1281,7 @@ pub fn notify(title: &str, body: &str) {
         }
     }
     log!("[emendo] notify failed: tray icon not found");
+    crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("notify-failed"))]);
 }
 static ON_ACTIVATE: OnceLock<Box<dyn Fn(i32) + Send + Sync>> = OnceLock::new();
 
@@ -1321,6 +1327,7 @@ pub fn watch_app_activation(on_activate: impl Fn(i32) + Send + Sync + 'static) {
         );
         if hook.is_invalid() {
             log!("[emendo] activation-watch unavailable");
+            crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("activation-watch-unavailable"))]);
             return;
         }
         log!("[emendo] activation-watch started");

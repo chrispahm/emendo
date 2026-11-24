@@ -65,6 +65,7 @@ pub fn watch_appearance(on_change: impl Fn() + Send + Sync + 'static) {
             let mut handle = HKEY::default();
             if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(key.as_ptr()), None, KEY_NOTIFY, &mut handle).is_err() {
                 log!("[emendo] appearance watch unavailable key={}", String::from_utf16_lossy(&key));
+                crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("appearance-watch-unavailable"))]);
                 return;
             }
             // Blocks until a value under the key is written.

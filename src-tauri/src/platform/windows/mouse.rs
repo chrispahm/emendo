@@ -123,6 +123,7 @@ pub fn start_scroll_watch() {
             Ok(_) => log!("[emendo] scroll-watch started"),
             Err(error) => {
                 log!("[emendo] scroll-watch unavailable error={}", crate::telemetry::scrub::short_error(&error));
+                crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("scroll-watch-unavailable"))]);
                 return;
             }
         }

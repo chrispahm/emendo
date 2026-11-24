@@ -261,14 +261,14 @@ pub fn set_tag(key: &str, value: &str) {
 /// The event every `error` sends: level error, `tags.kind`, the `{kind,
 /// class}` fingerprint, the given breadcrumbs, the fields as extra. The
 /// breadcrumb source is the only difference between the two `error`s.
-fn error_event(kind: &str, class: &str, fields: &[(&str, serde_json::Value)], breadcrumbs: Values<Breadcrumb>) -> Event<'static> {
+fn error_event(kind: &str, class: &str, fields: &[(&str, serde_json::Value)], breadcrumbs: Values<Breadcrumb>, level: Level) -> Event<'static> {
     let mut extra: Map<String, serde_json::Value> = Map::default();
     for (key, value) in fields {
         extra.insert(key.to_string(), value.clone());
     }
     Event {
         event_id: random_uuid(),
-        level: Level::Error,
+        level,
         fingerprint: error_fingerprint(kind, class),
         tags: event_tags(kind),
         breadcrumbs,
@@ -278,17 +278,31 @@ fn error_event(kind: &str, class: &str, fields: &[(&str, serde_json::Value)], br
     }
 }
 
+/// Sends one of the error-class events: the kind's level is `Error` or
+/// `Warning` (the consent switch and the rate limit see both as the Error
+/// class — only the Info level is the extended class).
+fn send_event(kind: &str, class: &str, fields: &[(&str, serde_json::Value)], breadcrumbs: Values<Breadcrumb>, level: Level) {
+    let _ = sentry::capture_event(error_event(kind, class, fields, breadcrumbs, level));
+}
+
 /// Sends an error event: level error, `tags.kind`, `{kind, class}` fingerprint,
 /// the recent log lines as breadcrumbs, the fields as extra.
 pub fn error(kind: &str, class: &str, fields: &[(&str, serde_json::Value)]) {
-    let _ = sentry::capture_event(error_event(kind, class, fields, recent_breadcrumbs()));
+    send_event(kind, class, fields, recent_breadcrumbs(), Level::Error);
 }
 
 /// Sends an error event, with the caller's lines as the breadcrumbs instead of
 /// the recent log lines (the previous run's tail, for the unexpected-exit
 /// report). The lines get `scrub::home`, the same as the recent lines do.
 pub fn error_with_breadcrumbs(kind: &str, class: &str, fields: &[(&str, serde_json::Value)], lines: Vec<String>) {
-    let _ = sentry::capture_event(error_event(kind, class, fields, breadcrumbs_from(lines)));
+    send_event(kind, class, fields, breadcrumbs_from(lines), Level::Error);
+}
+
+/// Sends a warning-level event: the same class, fingerprint, gate and rate
+/// limit as an error event (only the level differs) — the level the brief
+/// wants for `dropped-issues`.
+pub fn warning(kind: &str, class: &str, fields: &[(&str, serde_json::Value)]) {
+    send_event(kind, class, fields, recent_breadcrumbs(), Level::Warning);
 }
 
 /// Sends an extended event: level info, `tags.kind`,
@@ -647,5 +661,56 @@ mod tests {
             "the event carries the number of events it stands for"
         );
         clear_now_for_tests();
+    }
+
+    #[test]
+    fn error_event_carries_class_not_message() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            crate::report_backend_failure(
+                Some(400),
+                "Backend returned 400: {\"detail\":\"Der Geheimsatz\"}",
+                42,
+            );
+        });
+        assert_eq!(events.len(), 1, "the event must be sent: {events:?}");
+        let event = &events[0];
+        assert_eq!(
+            event.tags.get("kind").map(String::as_str),
+            Some("model-request"),
+            "the event is the model-request kind: {event:?}"
+        );
+        assert_eq!(
+            event.extra.get("status").and_then(|v| v.as_u64()),
+            Some(400),
+            "the HTTP status goes in the event: {event:?}"
+        );
+        let text = format!("{event:?}");
+        assert!(
+            !text.contains("Geheimsatz"),
+            "the event or its breadcrumbs must never carry the server body: {text}"
+        );
+    }
+
+    #[test]
+    fn warning_is_a_warning_level_event_gated_like_an_error_event() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        // The extended switch alone must not admit it: the warning is an
+        // Error-class event (like every kind but the deletion request).
+        configure(consent(false, true), "test-install-id", "0.1.0");
+        let events = captured(|| warning("dropped-issues", "not-found", &[("count", json!(3))]));
+        assert!(events.is_empty(), "the warning must not go out on the extended switch alone: {events:?}");
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        let events = captured(|| warning("dropped-issues", "not-found", &[("count", json!(3))]));
+        assert_eq!(events.len(), 1, "the warning goes out with the errors switch on: {events:?}");
+        let event = &events[0];
+        assert_eq!(event.level, Level::Warning, "the warning level is warning: {event:?}");
+        assert_eq!(event.tags.get("kind").map(String::as_str), Some("dropped-issues"));
+        assert_eq!(event.extra.get("count").and_then(|v| v.as_u64()), Some(3));
     }
 }

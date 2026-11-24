@@ -8,38 +8,6 @@ pub fn home(text: &str) -> String {
     home_with(text, &home)
 }
 
-/// A class word for a remote or user-derived error (timeout, connect, status,
-/// decode, json, error). The message itself is read in memory here and never
-/// logged or sent anywhere.
-pub fn error_class(e: &dyn std::fmt::Display) -> &'static str {
-    let text = e.to_string().to_ascii_lowercase();
-    if text.contains("timeout") || text.contains("timed out") {
-        "timeout"
-    } else if text.contains("status") {
-        "status"
-    } else if text.contains("json")
-        || text.contains("serde")
-        || text.contains("invalid type")
-        || text.contains("invalid value")
-        || text.contains("unexpected token")
-        || text.contains("expected value")
-        || text.contains("missing field")
-    {
-        "json"
-    } else if text.contains("connect")
-        || text.contains("sending")
-        || text.contains("dns")
-        || text.contains("network")
-        || text.contains("connection")
-    {
-        "connect"
-    } else if text.contains("decod") || text.contains("deserial") || text.contains("parse") {
-        "decode"
-    } else {
-        "error"
-    }
-}
-
 /// The first line of an error's message, at most 200 characters.
 /// Only for local errors (OS/file errors, window/material/Tauri errors,
 /// shortcut registration): an error string that can carry remote or
@@ -90,7 +58,7 @@ fn home_with(text: &str, home: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{error_class, home_with, short_error};
+    use super::{home_with, short_error};
 
     #[test]
     fn home_dir_becomes_tilde() {
@@ -102,18 +70,6 @@ mod tests {
         assert_eq!(home_with("opened /Users/alice/Documents/note.md", "/Users/alice"), "opened ~/Documents/note.md");
         // A directory that merely starts with it is left alone:
         assert_eq!(home_with("/Users/alice2/x", "/Users/alice"), "/Users/alice2/x");
-    }
-
-    #[test]
-    fn error_class_names_the_failure_without_the_message() {
-        // The message is never logged: only the class word is.
-        assert_eq!(error_class(&"error sending request for url (https://example.com)"), "connect");
-        assert_eq!(error_class(&"request timed out"), "timeout");
-        assert_eq!(error_class(&"server returned an error status (404 Not Found)"), "status");
-        assert_eq!(error_class(&"invalid type: string at line 1 column 5"), "json");
-        assert_eq!(error_class(&"error decoding response body"), "decode");
-        assert_eq!(error_class(&"something unexpected"), "error");
-        assert_eq!(error_class(&""), "error");
     }
 
     #[test]
