@@ -133,6 +133,13 @@ angeführten String sind alle nginx-`$`-Variablen bereits als `\$` escaped.
 
 ## DSN in den Preset
 
+Achtung: Das UI zeigt die DSN **ohne** den Sub-Pfad an
+(`https://<key>@git-bw.thuenen.de/<project_id>`), weil GlitchTip sie nur aus
+`GLITCHTIP_DOMAIN` baut. Mit dieser DSN gingen die Events an GitLab. Den Pfad
+in `GLITCHTIP_DOMAIN` aufzunehmen hilft nicht: An mehreren Stellen hängt
+GlitchTip Pfade, die den Präfix schon enthalten, an diese Domain an, und der
+Präfix stünde dann doppelt da. Also `/glitchtip` von Hand einfügen.
+
 Die DSN des Projekts in der Form
 `https://<key>@git-bw.thuenen.de/glitchtip/<project_id>` kommt als
 `telemetry_url` in den Preset: lokal in `src-tauri/preset/settings.json`
