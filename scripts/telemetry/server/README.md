@@ -14,13 +14,21 @@ mit dem Namen `glitchtip` geben — die nginx-Location würde sie verdecken.
 
 ## Einrichtung
 
-Auf dem GitLab-Host (der User ist in der Gruppe `docker`; nur `mkdir` braucht
-sudo):
+Auf dem GitLab-Host (der User ist in der Gruppe `docker`; nur das Anlegen
+des Verzeichnisses braucht sudo):
 
 ```bash
 sudo mkdir -p /srv/glitchtip/postgres /srv/glitchtip/redis
-cd scripts/telemetry/server
-cp .env.example .env
+sudo chown "$USER": /srv/glitchtip
+```
+
+Das Repo liegt nicht auf dem Server: `compose.yml` und `.env.example` vom
+Laptop kopieren und `.env` daraus machen.
+
+```bash
+scp scripts/telemetry/server/compose.yml scripts/telemetry/server/.env.example gitlab:/srv/glitchtip/
+ssh gitlab
+cd /srv/glitchtip && cp .env.example .env && chmod 600 .env
 ```
 
 `.env` ausfüllen:
@@ -47,29 +55,37 @@ steht unter *Projekt-Einstellungen → Client Keys (SDK Setup)*.
 
 ## Spike: Sub-Pfad, nur lokal
 
-Ob der nginx den Präfix `/glitchtip` behalten oder abstreifen muss, lässt sich
-aus der Dokumentation nicht ableiten: `BASE_PATH=/glitchtip` setzt
-`FORCE_SCRIPT_NAME` von Django, und die Index-Seite schreibt `<base href>`
-darin um, sodass statische Dateien *mit* dem Präfix angefordert werden müssen.
-Die erwartete Variante ist also "Präfix behalten" — die ist in
-`spike-nginx.conf` aktiv; die "abgestreifte" Variante steht daneben
-auskommentiert (umstellen = kommentieren/entkomentieren).
+`BASE_PATH=/glitchtip` setzt `FORCE_SCRIPT_NAME` von Django; die Index-Seite
+bekommt `<base href="/glitchtip/">`, der Browser fragt die statischen Dateien
+also unter `/glitchtip/static/…` an. GlitchTip 6.2.6 liefert sie aber nur unter
+`/static/…` aus. Ergebnis des Spikes (24.11.2026): Nur die Variante
+**„Präfix abstreifen“** (`proxy_pass http://127.0.0.1:8000/;`, mit
+Schrägstrich) bedient das UI; mit „Präfix behalten“ antworten alle
+`/glitchtip/static/*` mit 404. HTML und API funktionieren mit beiden. Der
+Quellcode von GlitchTip (master) behandelt den Präfix inzwischen auch bei
+statischen Dateien — nach einem Major-Update (7) den Spike daher wiederholen.
 
-Spike starten (kein sudo, aus diesem Verzeichnis) und lokal tunneln:
+`spike-nginx.conf` startet beide Varianten nebeneinander: Port 8098 behält
+den Präfix, Port 8099 streift ihn ab. Spike starten (kein sudo, aus dem
+Verzeichnis mit der Datei) und lokal tunneln:
 
 ```bash
 docker run -d --rm --name glitchtip-spike-nginx --network host \
   -v $PWD/spike-nginx.conf:/etc/nginx/nginx.conf:ro nginx:alpine
 
-ssh -L 8099:127.0.0.1:8099 gitlab
+ssh -N -L 8099:127.0.0.1:8099 gitlab
 ```
 
-Checkliste (am Laptop: `http://127.0.0.1:8099/glitchtip/`):
+Für den Login über den Tunnel muss `http://localhost:8099` in
+`CSRF_TRUSTED_ORIGINS` stehen (danach wieder entfernen). `localhost`, nicht
+`127.0.0.1`: Nur dort nimmt der Browser die `Secure`-Cookies auch über HTTP an.
+
+Checkliste (am Laptop: `http://localhost:8099/glitchtip/`):
 
 - [ ] UI: lädt, Login funktioniert, und man kann eine Organisation und das
       Projekt `emendo` anlegen.
 - [ ] Ingestion: `sentry-cli send-event` mit der Spike-DSN
-      (`http://<key>@127.0.0.1:8099/glitchtip/<project-id>`) oder das
+      (`http://<key>@localhost:8099/glitchtip/<project-id>`) oder das
       Minimal-Envelope unten taucht im UI auf.
 - [ ] Löschung: siehe unten "Löschen nach Install-ID" — die Antwort ist dort
       dokumentiert.
@@ -80,7 +96,7 @@ Minimal-Envelope für den Ingestion-Check (Projektkennung anpassen, hier `1`):
 EVENT='{"event_id":"b24df618f5cf4e3c9b96f1e4e8f0d2c1","timestamp":"2026-01-01T00:00:00.000000Z","level":"info","message":"glitchtip-spike"}'
 ENVELOPE=$(printf '{"sent_at":"2026-01-01T00:00:00.000000Z","project_id":1,"sdk":{"name":"sentry.test","version":"1"}}\n{"type":"event","length":132}\n%s' "$EVENT")
 curl -sS -X POST --data-binary "$ENVELOPE" \
-  http://127.0.0.1:8099/glitchtip/api/1/envelope/
+  http://localhost:8099/glitchtip/api/1/envelope/
 ```
 
 `200` oder `202` plus das Event im UI bedeutet: Ingestion funktioniert.
@@ -162,9 +178,11 @@ Das Token wird unter *User Settings → API Tokens* angelegt und braucht den
 Scope `event:write` oder `event:admin`. `query=key:value` filtert auf
 Issue-Tags; bei der Ingestion wird das `user.id` des Events zum Tag
 `user.id`. Weil ein Issue ansonsten die Events aller Installationen
-gruppiert, setzt Emendo das Fingerprint jedes Events auf
-`["{{ default }}", <install-id>]`, sodass jedes Issue nur die Events
-einer einzigen Installation enthält — dieser Aufruf löscht dann exakt
+gruppiert, hängt Emendo die Install-ID als letzten Teil an das Fingerprint
+jedes Events (`[<kind>, <klasse>, <install-id>]`, SDK-Events ohne eigenes
+Fingerprint `["{{ default }}", <install-id>]`), sodass jedes Issue nur die
+Events einer einzigen Installation enthält (im Spike geprüft: gleiche Fehler
+zweier Installationen landen in zwei Issues, jedes mit dem Tag `user.id`) — dieser Aufruf löscht dann exakt
 die Daten dieser Installation. Alle Events verschwinden ohnehin nach
 30 Tagen automatisch (siehe unten).
 

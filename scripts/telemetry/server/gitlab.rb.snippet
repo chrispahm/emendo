@@ -6,4 +6,8 @@
 # Inside a Ruby double-quoted string every nginx $ variable must be escaped
 # as \$; otherwise Ruby would interpolate it. The line below is valid Ruby as
 # pasted: it evaluates to the nginx location block with a trailing newline.
-nginx['custom_gitlab_server_config'] = "location ^~ /glitchtip/ {\n  proxy_pass http://127.0.0.1:8000;\n  proxy_set_header Host \$host;\n  proxy_set_header X-Forwarded-Proto \$scheme;\n  proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n  proxy_set_header X-Real-IP \$remote_addr;\n  client_max_body_size 20m;\n}\n"
+#
+# The trailing slash on proxy_pass strips the /glitchtip prefix: GlitchTip 6
+# (checked with 6.2.6 in the spike) builds its links with BASE_PATH but serves
+# its static files only without it, so keeping the prefix breaks the UI.
+nginx['custom_gitlab_server_config'] = "location ^~ /glitchtip/ {\n  proxy_pass http://127.0.0.1:8000/;\n  proxy_set_header Host \$host;\n  proxy_set_header X-Forwarded-Proto \$scheme;\n  proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;\n  proxy_set_header X-Real-IP \$remote_addr;\n  client_max_body_size 20m;\n}\n"
