@@ -596,6 +596,9 @@ function startRecording(button) {
   delete shortcutMessages[action];
   renderShortcuts();
   button.querySelector("span").textContent = t("shortcuts.recording");
+  // WebKit (the app's webview) does not focus a button on click; the key
+  // presses only reach it, and focusout only ends recording, once it has focus.
+  button.focus();
   void invoke("pause_shortcuts", { paused: true }).catch(() => {});
 }
 
@@ -630,6 +633,9 @@ function wireShortcuts(list) {
   list.addEventListener("focusout", (event) => {
     if (recording && event.target === recording.button) stopRecording();
   });
+  // Leaving the window keeps the button focused: end recording, or every
+  // shortcut would stay paused.
+  window.addEventListener("blur", () => stopRecording());
   list.addEventListener("keydown", (event) => {
     if (!recording || event.target !== recording.button) return;
     const plain = !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey;
