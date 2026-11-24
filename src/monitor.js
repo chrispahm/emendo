@@ -97,6 +97,8 @@ async function publishOverlay() {
     fieldBounds: field.bounds,
     selection: selection && { ...selection, coverage: checker.coverage(selection.start, selection.end) },
     rewrite,
+    // Reported by the rewrite card only while extended telemetry is on.
+    telemetryExtended: Boolean(state.config?.telemetry_extended),
   };
   const signature = JSON.stringify(payload);
   if (!state.overlayVisible || signature !== state.lastPublished) {
