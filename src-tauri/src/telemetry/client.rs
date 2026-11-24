@@ -79,9 +79,9 @@ fn event_tags(kind: &str) -> Map<String, String> {
     tags
 }
 
-/// The breadcrumbs the error carries: the recent log lines, home-scrubbed.
-fn recent_breadcrumbs() -> Values<Breadcrumb> {
-    logfile::recent()
+/// The breadcrumbs from the given lines, home-scrubbed.
+fn breadcrumbs_from(lines: Vec<String>) -> Values<Breadcrumb> {
+    lines
         .into_iter()
         .map(|line| Breadcrumb {
             timestamp: SystemTime::now(),
@@ -92,6 +92,11 @@ fn recent_breadcrumbs() -> Values<Breadcrumb> {
             data: Map::default(),
         })
         .collect()
+}
+
+/// The breadcrumbs the error carries: the recent log lines, home-scrubbed.
+fn recent_breadcrumbs() -> Values<Breadcrumb> {
+    breadcrumbs_from(logfile::recent())
 }
 
 /// `{kind, class}` for an error.
@@ -152,6 +157,12 @@ fn gate_and_scrub(mut event: Event<'static>) -> Option<Event<'static>> {
                     event.extra.insert("dropped_before".to_string(), json!(dropped_before));
                 }
             }
+        }
+        // The SDK's own events (panics) carry no breadcrumbs: give them the
+        // recent log lines, the same way `error` does. An event built by this
+        // module carries its own breadcrumbs — or none on purpose.
+        if !event.tags.contains_key("kind") && event.breadcrumbs.is_empty() {
+            event.breadcrumbs = recent_breadcrumbs();
         }
     }
     // Scrub the message and the string values of extra.
@@ -247,24 +258,37 @@ pub fn set_tag(key: &str, value: &str) {
     });
 }
 
-/// Sends an error event: level error, `tags.kind`, `{kind, class}` fingerprint,
-/// the recent log lines as breadcrumbs, the fields as extra.
-pub fn error(kind: &str, class: &str, fields: &[(&str, serde_json::Value)]) {
+/// The event every `error` sends: level error, `tags.kind`, the `{kind,
+/// class}` fingerprint, the given breadcrumbs, the fields as extra. The
+/// breadcrumb source is the only difference between the two `error`s.
+fn error_event(kind: &str, class: &str, fields: &[(&str, serde_json::Value)], breadcrumbs: Values<Breadcrumb>) -> Event<'static> {
     let mut extra: Map<String, serde_json::Value> = Map::default();
     for (key, value) in fields {
         extra.insert(key.to_string(), value.clone());
     }
-    let event = Event {
+    Event {
         event_id: random_uuid(),
         level: Level::Error,
         fingerprint: error_fingerprint(kind, class),
         tags: event_tags(kind),
-        breadcrumbs: recent_breadcrumbs(),
+        breadcrumbs,
         extra,
         user: user(),
         ..Default::default()
-    };
-    let _ = sentry::capture_event(event);
+    }
+}
+
+/// Sends an error event: level error, `tags.kind`, `{kind, class}` fingerprint,
+/// the recent log lines as breadcrumbs, the fields as extra.
+pub fn error(kind: &str, class: &str, fields: &[(&str, serde_json::Value)]) {
+    let _ = sentry::capture_event(error_event(kind, class, fields, recent_breadcrumbs()));
+}
+
+/// Sends an error event, with the caller's lines as the breadcrumbs instead of
+/// the recent log lines (the previous run's tail, for the unexpected-exit
+/// report). The lines get `scrub::home`, the same as the recent lines do.
+pub fn error_with_breadcrumbs(kind: &str, class: &str, fields: &[(&str, serde_json::Value)], lines: Vec<String>) {
+    let _ = sentry::capture_event(error_event(kind, class, fields, breadcrumbs_from(lines)));
 }
 
 /// Sends an extended event: level info, `tags.kind`,
@@ -489,6 +513,44 @@ mod tests {
         });
         assert_eq!(events.len(), 1, "the panic must be captured: {events:?}");
         assert_eq!(events[0].level, Level::Fatal, "a panic is fatal");
+    }
+
+    #[test]
+    fn captured_panic_carries_the_recent_log_lines() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        log!("[emendo] the line right before the panic");
+        let events = captured(|| {
+            let _ = std::panic::catch_unwind(|| panic!("boom"));
+        });
+        assert_eq!(events.len(), 1, "the panic must be captured: {events:?}");
+        let messages: Vec<&str> = events[0].breadcrumbs.iter().filter_map(|b| b.message.as_deref()).collect();
+        assert!(
+            messages.iter().any(|m| m.ends_with("[emendo] the line right before the panic")),
+            "the panic must carry the line logged just before it: {messages:?}"
+        );
+    }
+
+    #[test]
+    fn error_with_breadcrumbs_sends_the_given_lines_as_breadcrumbs() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            error_with_breadcrumbs(
+                "unexpected-exit",
+                "exit",
+                &[("previous_version", json!("0.1.0"))],
+                vec!["first line".to_string(), "second line".to_string()],
+            );
+        });
+        assert_eq!(events.len(), 1, "captured: {events:?}");
+        assert_eq!(events[0].tags.get("kind").map(String::as_str), Some("unexpected-exit"));
+        let messages: Vec<&str> = events[0].breadcrumbs.iter().filter_map(|b| b.message.as_deref()).collect();
+        assert_eq!(messages, vec!["first line", "second line"], "the breadcrumbs are the given lines, in order");
     }
 
     #[test]

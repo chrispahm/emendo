@@ -143,7 +143,6 @@ pub fn recent() -> Vec<String> {
 
 /// The last `max` lines of `dir/emendo.log`, to be read before this run
 /// writes to it. Missing or empty file: no lines.
-#[allow(dead_code)] // Called by the report sending, added in a follow-up task.
 pub fn previous_tail(dir: &Path, max: usize) -> Vec<String> {
     let Ok(content) = fs::read_to_string(dir.join(LOG_NAME)) else {
         return Vec::new();
@@ -151,9 +150,17 @@ pub fn previous_tail(dir: &Path, max: usize) -> Vec<String> {
     content.lines().rev().take(max).collect::<Vec<_>>().into_iter().rev().map(String::from).collect()
 }
 
+/// The modification time of `dir/emendo.log` in seconds since the epoch —
+/// the last line of the previous run, which is what the uptime is derived
+/// from. Missing or unreadable: `None`.
+pub fn previous_mtime(dir: &Path) -> Option<u64> {
+    let modified = fs::metadata(dir.join(LOG_NAME)).ok()?.modified().ok()?;
+    modified.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{previous_tail, Log, PathBuf};
+    use super::{previous_mtime, previous_tail, Log, PathBuf};
     use std::fmt::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -232,5 +239,15 @@ mod tests {
         std::fs::write(dir.join("emendo.log"), content).expect("write emendo.log");
         assert_eq!(previous_tail(&dir, 3), vec!["line-8", "line-9", "line-10"]);
         assert_eq!(previous_tail(&fresh_dir(), 3), Vec::<String>::new());
+    }
+
+    #[test]
+    fn previous_mtime_reads_the_file() {
+        let dir = fresh_dir();
+        assert_eq!(previous_mtime(&dir), None, "a missing file has no modification time");
+        std::fs::write(dir.join("emendo.log"), "line").expect("write emendo.log");
+        let mtime = previous_mtime(&dir).expect("the file has a modification time");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        assert!(mtime <= now && mtime > now - 60, "the mtime is the file's own: {mtime} (now {now})");
     }
 }

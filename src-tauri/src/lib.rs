@@ -51,6 +51,11 @@ fn native_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::
     }
 }
 
+/// The seconds since the epoch, for the exit marker.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
+}
+
 /// Local time as `2026-10-13 09:29:01.123`.
 fn timestamp() -> String {
     let now = std::time::SystemTime::now()
@@ -1442,6 +1447,11 @@ fn check_for_update(app: AppHandle) {
         };
         log!("[emendo] update from={} to={}", update.current_version, update.version);
         platform::notify("Emendo", &tf("notify.updating", &[("version", &update.version)]));
+        // The update restarts the app: the marker must not report it as an
+        // unexpected exit.
+        if let Ok(dir) = app.path().app_data_dir() {
+            telemetry::marker::clean_exit(&dir);
+        }
         match update.download_and_install(|_, _| {}, || {}).await {
             // Windows: the installer has already ended this process.
             Ok(()) => app.restart(),
@@ -3154,7 +3164,15 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "app_toggle" => toggle_front_app(app),
             "app_snooze" => snooze_front_app(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                // A clean quit: no unexpected-exit report on the next start.
+                // A flush of pending telemetry belongs here (added in a
+                // follow-up task).
+                if let Ok(dir) = app.path().app_data_dir() {
+                    telemetry::marker::clean_exit(&dir);
+                }
+                app.exit(0)
+            }
             _ => {}
         })
         .build(app)?;
@@ -3493,12 +3511,35 @@ pub fn run() {
             pause_shortcuts,
         ])
         .setup(|app| {
+            // The previous run's marker, log tail and the log file's
+            // modification time are read before the log file is opened:
+            // `init` flushes this run's buffered lines into it, which would
+            // turn the tail into this run's own lines. Telemetry must never
+            // keep the app from starting.
+            let app_data_dir = match app.path().app_data_dir() {
+                Ok(dir) => Some(dir),
+                Err(error) => {
+                    log!("[emendo] data-dir-unavailable error={}", telemetry::scrub::short_error(&error));
+                    None
+                }
+            };
+            let previous_run = app_data_dir
+                .as_ref()
+                .and_then(|dir| telemetry::marker::start(dir, env!("CARGO_PKG_VERSION"), now_secs()));
+            let app_log_dir = match app.path().app_log_dir() {
+                Ok(dir) => Some(dir),
+                Err(error) => {
+                    log!("[emendo] log-dir-unavailable error={}", telemetry::scrub::short_error(&error));
+                    None
+                }
+            };
+            let previous_tail = app_log_dir.as_ref().map(|dir| telemetry::logfile::previous_tail(dir, 200)).unwrap_or_default();
+            let previous_log_mtime = app_log_dir.as_ref().and_then(|dir| telemetry::logfile::previous_mtime(dir));
             // Lines logged before this call are already in the ring. Telemetry
             // must never keep the app from starting: with a missing log dir the
             // app just goes on without a log file.
-            match app.path().app_log_dir() {
-                Ok(dir) => telemetry::logfile::init(&dir),
-                Err(error) => log!("[emendo] log-dir-unavailable error={}", telemetry::scrub::short_error(&error)),
+            if let Some(dir) = &app_log_dir {
+                telemetry::logfile::init(dir);
             }
             // Before loading: a new configuration's categories are named in it.
             i18n::set_language(i18n::resolve(""));
@@ -3512,6 +3553,32 @@ pub fn run() {
                 env!("CARGO_PKG_VERSION"),
             );
             telemetry::set_tag("ui_language", &i18n::language());
+            // A run that did not exit cleanly is reported, with the previous
+            // run's log tail as breadcrumbs. The event goes through the
+            // consent gate like any other event; the log line says so either
+            // way.
+            if let Some(previous) = previous_run {
+                // The uptime is the previous run's last log line (its
+                // modification time) minus the time it started. Unknown start
+                // or missing/earlier mtime: no uptime.
+                let uptime_s = match previous_log_mtime {
+                    Some(mtime) if previous.started > 0 && mtime >= previous.started => Some(mtime - previous.started),
+                    _ => None,
+                };
+                let mut fields: Vec<(&str, serde_json::Value)> = vec![
+                    ("previous_version", serde_json::json!(previous.version)),
+                    ("previous_pid", serde_json::json!(previous.pid)),
+                ];
+                if let Some(uptime_s) = uptime_s {
+                    fields.push(("uptime_s", serde_json::json!(uptime_s)));
+                }
+                telemetry::error_with_breadcrumbs("unexpected-exit", "exit", &fields, previous_tail);
+                log!(
+                    "[emendo] unexpected-exit previous_version={}{}",
+                    previous.version,
+                    uptime_s.map(|uptime| format!(" uptime_s={uptime}")).unwrap_or_default()
+                );
+            }
             title_settings_window(app.handle());
             apply_start_at_login(config.start_at_login);
             check_for_update(app.handle().clone());
@@ -3604,8 +3671,17 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Emendo");
+        .build(tauri::generate_context!())
+        .expect("error while running Emendo")
+        .run(|app, event| {
+            // A clean exit: the marker is removed, so the next start does not
+            // report this run as an unexpected exit.
+            if let tauri::RunEvent::Exit = event {
+                if let Ok(dir) = app.path().app_data_dir() {
+                    telemetry::marker::clean_exit(&dir);
+                }
+            }
+        });
 }
 
 #[cfg(test)]

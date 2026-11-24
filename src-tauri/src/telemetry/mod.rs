@@ -5,9 +5,10 @@ pub mod client;
 pub mod filter;
 pub mod identity;
 pub mod logfile;
+pub mod marker;
 pub mod scrub;
 
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub use client::{configure, deletion_request, error, extended, set_tag};
+pub use client::{configure, deletion_request, error, error_with_breadcrumbs, extended, set_tag};
