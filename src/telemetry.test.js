@@ -33,6 +33,25 @@ test("frames keep the position without origin and query string", () => {
   assert.deepEqual(frames, ["/src/overlay.js:12:34", "/src/bridge.js:3:7", "/opt/app/main.js:1:1", "<anonymous>:5:6"]);
 });
 
+test("WebKit stacks have no message line: every line is a frame", () => {
+  const error = new Error("boom");
+  error.stack = [
+    "fitExpandedCard@tauri://localhost/assets/index-abc.js:12:345",
+    "async*initOverlay@tauri://localhost/assets/index-abc.js:99:1",
+    "@tauri://localhost/assets/index-abc.js:1:2",
+  ].join("\n");
+  const { name, frames } = sanitizeError(error);
+  assert.equal(name, "Error");
+  assert.deepEqual(frames, ["/assets/index-abc.js:12:345", "/assets/index-abc.js:99:1", "/assets/index-abc.js:1:2"]);
+});
+
+test("a message that looks like a position is not read into the frames", () => {
+  const report = sanitizeError(new Error("see x.js:1:2 Geheimer"));
+  assert.equal(report.name, "Error");
+  assert.doesNotMatch(JSON.stringify(report), /Geheimer/);
+  assert.doesNotMatch(JSON.stringify(report), /x\.js:1:2/);
+});
+
 test("frames are capped at twenty", () => {
   const error = new Error("boom");
   const lines = ["Error: boom"];

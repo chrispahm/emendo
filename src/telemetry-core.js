@@ -14,22 +14,36 @@ export function classOf(error) {
   return "other";
 }
 
-/// One stack frame, `file:line:col`, the origin (`scheme://host[:port]`,
-/// the host empty as in `file:///…`) and any query string stripped — or
-/// null when the line carries no position.
+/// One stack frame, `file:line:col`. WebKit (JSC) frames carry the function
+/// name in front of the URL (`fn@url`, `async*fn@url`, `@url`); it is
+/// dropped. The origin (`scheme://host[:port]`, the host empty as in
+/// `file:///…`) and any query or hash is stripped — or null when the line
+/// carries no position.
 function frameOf(line) {
   const match = line.match(/([^\s()]+):(\d+):(\d+)/);
   if (!match) return null;
-  const file = match[1].replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*(?=\/)/, "").replace(/\?.*$/, "");
+  let file = match[1];
+  // The function name ends at the last "@" that starts the URL.
+  const at = file.lastIndexOf("@");
+  if (at !== -1) {
+    const url = file.slice(at + 1);
+    if (url.includes("://") || url.startsWith("/")) file = url;
+  }
+  file = file.replace(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/]*(?=\/)/, "").replace(/[?#].*$/, "");
   return `${file}:${match[2]}:${match[3]}`;
 }
 
-/// The positions of a stack's frames, at most 20. The first line (the
-/// message) is never read.
-function framesOf(stack) {
+/// The positions of a stack's frames, at most 20. V8's first line is the
+/// message (the error's name, the message after a ":"): it is skipped, so
+/// the message is never read. WebKit (JSC) stacks have no message line;
+/// every line is a frame and nothing is skipped.
+function framesOf(stack, name) {
   if (typeof stack !== "string") return [];
+  const lines = stack.split("\n");
+  const first = lines[0];
+  const isMessage = name !== "" && (first === name || first.startsWith(name + ":"));
   const frames = [];
-  for (const line of stack.split("\n").slice(1)) {
+  for (const line of isMessage ? lines.slice(1) : lines) {
     const frame = frameOf(line);
     if (!frame) continue;
     frames.push(frame);
@@ -46,7 +60,7 @@ export function sanitizeError(error) {
   try {
     if (error instanceof Error) {
       const name = typeof error.name === "string" && error.name ? error.name : "Error";
-      return { name, frames: framesOf(error.stack) };
+      return { name, frames: framesOf(error.stack, name) };
     }
     if (error == null || typeof error === "string") return { name: "unknown", frames: [] };
     return { name: typeof error, frames: [] };
