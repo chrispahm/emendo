@@ -1,8 +1,13 @@
 import { emit, emitTo, invoke, listen } from "./bridge.js";
 import { getLanguage, setLanguage, t } from "./i18n.js";
 import { SELECTION_KEY, closeRevision, endRewrite, onRewriteChange, onRewriteClick, onRewritePartial, openSelectionCard, renderRewriteCard, submitRevision } from "./rewrite-card.js";
+import { identityOf, outcomeIssue } from "./outcomes.js";
 import { app, loadLanguage, state } from "./state.js";
+import { reportFailure } from "./telemetry.js";
 import { ICONS, escapeHtml } from "./ui.js";
+
+/** The card's word for a suggestion: the same identity the main window computes. */
+const outcomeOf = (issue, outcome) => ({ identity: identityOf(outcomeIssue(issue)), outcome });
 
 export const overlay = {
   expanded: false,
@@ -121,6 +126,7 @@ export async function fitExpandedCard({ force = false } = {}) {
     if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
   } catch (error) {
     console.warn("[emendo] overlay resize failed", error);
+    reportFailure("overlay-resize", error);
   }
 }
 
@@ -147,6 +153,7 @@ export async function setOverlayExpanded(expanded) {
     if (import.meta.env.DEV && expanded) requestAnimationFrame(() => window.__devLayout?.());
   } catch (error) {
     console.warn("[emendo] overlay resize failed", error);
+    reportFailure("overlay-resize", error);
     overlay.expanded = false;
   } finally {
     app.dataset.mode = overlay.expanded ? "expanded" : "collapsed";
@@ -224,6 +231,9 @@ function ignoreIssue(issue) {
   state.overlay = { ...state.overlay, issues: state.overlay.issues.filter((other) => other !== issue) };
   overlay.holdOpen = true;
   renderOverlayState();
+  // The record is resolved before the checker hears of the dismissal, so
+  // the next observe cannot close it as edited or rechecked first.
+  void emitTo("main", "issue-outcome", outcomeOf(issue, "ignored"));
   void emitTo("main", "issue-ignored", { segmentText: issue.segmentText, start: issue.start, end: issue.end, replacement: issue.replacement });
 }
 
@@ -231,10 +241,17 @@ function ignoreIssue(issue) {
 function addToDictionary(issue) {
   const word = issue.segmentText.slice(issue.start, issue.end);
   const sameWord = (other) => other.spelling && other.segmentText.slice(other.start, other.end) === word;
+  // Every hidden spelling finding of the word closes as "dictionary".
+  state.overlay.issues.filter(sameWord).forEach((other) => {
+    void emitTo("main", "issue-outcome", outcomeOf(other, "dictionary"));
+  });
   state.overlay = { ...state.overlay, issues: state.overlay.issues.filter((other) => !sameWord(other)) };
   overlay.holdOpen = true;
   renderOverlayState();
-  invoke("add_to_dictionary", { word }).catch((error) => console.warn("[emendo] adding to the dictionary failed", error));
+  invoke("add_to_dictionary", { word }).catch((error) => {
+    console.warn("[emendo] adding to the dictionary failed", error);
+    reportFailure("add-to-dictionary", error);
+  });
 }
 
 export function renderOverlayState() {
@@ -282,6 +299,14 @@ export function renderOverlayState() {
       }).join("")}
     </ol>`;
   overlay.listed = listed;
+  // The card shows these suggestions now; the record may be seen more than
+  // once (again when the explanation arrives) — `seen` only sets flags.
+  for (const issue of listed) {
+    void emitTo("main", "issue-seen", {
+      identity: identityOf(outcomeIssue(issue)),
+      explained: Boolean(issue.message || overlay.explanations.get(explanationKey(issue))),
+    });
+  }
   if (overlay.expanded && app.dataset.mode !== "resizing") requestExplanations(listed);
   if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
 }
@@ -318,6 +343,10 @@ async function applyIssue(issue, button) {
   // Show the result immediately; the main window publishes the full state next.
   state.overlay = { ...state.overlay, issues: state.overlay.issues.filter((other) => other !== issue) };
   renderOverlayState();
+  // The outcome goes out before the fix: the record is resolved before the
+  // checker's next observe could close it as edited or rechecked first.
+  // (Nothing is reported when the fix failed: the suggestion is still open.)
+  void emitTo("main", "issue-outcome", outcomeOf(issue, "applied"));
   void emitTo("main", "fix-applied", { segmentStart: issue.segmentStart, oldText: issue.segmentText, newText, remaining });
 }
 

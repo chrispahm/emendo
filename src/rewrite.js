@@ -178,6 +178,19 @@ function mergeRuns(runs) {
   return merged;
 }
 
+/**
+ * The one outcome of a rewrite card session, by priority: applied (the fix was
+ * written), then copied, then retried (another output replaced this one), then
+ * closed. `null` when nothing was ever shown.
+ */
+export function rewriteOutcome(events) {
+  if (!events?.includes("shown")) return null;
+  for (const outcome of ["applied", "copied", "retried", "closed"]) {
+    if (events.includes(outcome)) return outcome;
+  }
+  return null;
+}
+
 /** Target languages of a translation, as BCP 47 codes. */
 export const TARGET_LANGUAGES = ["de", "en-US", "en-GB", "fr", "es", "it", "nl", "pl", "pt", "cs", "da", "sv", "uk"];
 

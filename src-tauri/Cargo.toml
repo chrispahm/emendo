@@ -30,6 +30,10 @@ png = "0.17"
 futures-util = "0.3"
 libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Already in the tree (via cfb/infer); the `v4` feature adds the randomness
+# the install ID is generated from.
+uuid = { version = "1", features = ["v4"] }
+sentry = { version = "0.46", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls"] }
 tauri-plugin-updater = "=2.8.1"
 # Pinned to the last release that still works with Tauri 2.3 (2.3.0 needs 2.6).
 tauri-plugin-global-shortcut = "=2.2.1"
@@ -59,3 +63,6 @@ windows = { version = "0.60", features = [
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"
 objc2 = "0.6"
+
+[dev-dependencies]
+sentry = { version = "0.46", default-features = false, features = ["backtrace", "contexts", "panic", "reqwest", "rustls", "test"] }

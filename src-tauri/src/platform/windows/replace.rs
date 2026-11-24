@@ -388,17 +388,15 @@ fn apply_hunk(
     if typed && arrived(typing_attempts(hunk.text.len())) {
         return Ok("typed");
     }
-    // What the app made of it, around the first difference (local log only).
+    // Why the field did not end where expected: without any text — only
+    // lengths and the position of the first difference.
     let read = read_span(uia, field, segment_start, expected_length + 40).unwrap_or_default();
     let (want, got): (Vec<char>, Vec<char>) = (expected.chars().collect(), read.chars().collect());
     let first = want.iter().zip(&got).take_while(|(a, b)| a == b).count();
-    let excerpt = |chars: &[char]| chars[first.saturating_sub(20).min(chars.len())..(first + 20).min(chars.len())].iter().collect::<String>();
     log!(
-        "[emendo] replace-mismatch typed={typed} part={:?}→{:?} at={first} expected={:?} read={:?}",
-        original,
-        text,
-        excerpt(&want),
-        excerpt(&got)
+        "[emendo] replace-mismatch typed={typed} at={first} expected_len={} read_len={}",
+        expected.chars().count(),
+        read.chars().count()
     );
     Err(t("fix.rejected"))
 }

@@ -464,7 +464,13 @@ pub fn notify(title: &str, body: &str) {
             .args([&title, &body])
             .status();
         if !status.as_ref().is_ok_and(|status| status.success()) {
-            log!("[emendo] notify failed status={status:?}");
+            // Exit code or a local OS error; never the notification text.
+            let detail = match &status {
+                Ok(exit) => format!("exit-code={}", exit.code().map_or_else(|| "?".into(), |code| code.to_string())),
+                Err(error) => crate::telemetry::scrub::short_error(error),
+            };
+            log!("[emendo] notify failed status={detail}");
+            crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("notify-failed"))]);
         }
     });
 }
@@ -1564,7 +1570,8 @@ pub fn start_monitor(
                             snapshot.caret_bounds.is_some()
                         );
                         if let Err(error) = app.emit("field-update", snapshot) {
-                            log!("[emendo] field-update-emit-failed error={error}");
+                            log!("[emendo] field-update-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
+                            crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("field-update-emit-failed"))]);
                         }
                     } else if last_geometry != Some(geometry) {
                         last_geometry = Some(geometry);
@@ -1579,7 +1586,8 @@ pub fn start_monitor(
                         had_field = false;
                         log!("[emendo] field-cleared");
                         if let Err(error) = app.emit("field-cleared", true) {
-                            log!("[emendo] field-cleared-emit-failed error={error}");
+                            log!("[emendo] field-cleared-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
+                            crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("field-cleared-emit-failed"))]);
                         }
                     }
                 }
@@ -1590,7 +1598,8 @@ pub fn start_monitor(
                 last_trusted = Some(trusted);
             }
             if let Err(error) = app.emit("accessibility-status", trusted) {
-                log!("[emendo] accessibility-status-emit-failed error={error}");
+                log!("[emendo] accessibility-status-emit-failed error={}", crate::telemetry::scrub::short_error(&error));
+                crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("accessibility-status-emit-failed"))]);
             }
             thread::sleep(Duration::from_millis(250));
         }
@@ -2116,10 +2125,12 @@ pub fn start_scroll_watch() {
         let mut tap = CGEventTapCreate(SESSION_TAP, HEAD_INSERT, DEFAULT, MASK, scroll_tap_callback, ptr::null_mut());
         if tap.is_null() {
             log!("[emendo] click-watch unavailable, watching scrolling only");
+            crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("click-watch-unavailable"))]);
             tap = CGEventTapCreate(SESSION_TAP, HEAD_INSERT, LISTEN_ONLY, MASK, scroll_tap_callback, ptr::null_mut());
         }
         if tap.is_null() {
             log!("[emendo] scroll-watch unavailable (event tap refused)");
+            crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("scroll-watch-unavailable"))]);
             return;
         }
         SCROLL_TAP.store(tap as *mut c_void, Ordering::Relaxed);

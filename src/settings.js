@@ -1,10 +1,11 @@
 import { emitTo, invoke } from "./bridge.js";
 import { languageName, languages, setLanguage, t, translate } from "./i18n.js";
 import { IMPROVE } from "./rewrite.js";
-import { checker, refreshFingerprint } from "./monitor.js";
+import { checker, refreshFingerprint, syncOutcomeTracker } from "./monitor.js";
 import { app, state } from "./state.js";
-import { PROVIDERS, baseUrlFor, createSaveQueue, listForSave, mergeWords, needsCacheReset, providerFor, validateField } from "./settings-model.js";
+import { PROVIDERS, baseUrlFor, createSaveQueue, listForSave, mergeWords, needsCacheReset, providerFor, telemetryUrlToSave, validateField } from "./settings-model.js";
 import { formatShortcut, heldModifiers, recordShortcut } from "./shortcut.js";
+import { reportFailure } from "./telemetry.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 
 /** Sets a status: a translation key, or a function returning the text (for composed ones). */
@@ -52,6 +53,12 @@ const PAGES = [
 const PAGE_KEY = "emendo.page";
 
 const fieldError = (name) => `<p class="field-error" data-for="${name}" hidden></p>`;
+
+// The telemetry URL field was edited in this window at least once: its value is
+// then saved as-is — even an empty one — instead of the preset's.
+let urlEdited = false;
+// The consent dialog was answered (in this session): telemetry_asked saves as true.
+let consentAnswered = false;
 
 export function renderSettings() {
   document.documentElement.classList.add("settings-window");
@@ -175,9 +182,32 @@ export function renderSettings() {
             <div class="row stacked"><span id="process-path" class="row-desc mono"></span></div>
           </div>
           <p class="group-note" data-i18n="diagnostics.quicktest"></p>
+          <p class="group-caption" data-i18n="telemetry.title"></p>
+          <div class="group">
+            <label class="row stacked"><span class="row-label" data-i18n="telemetry.url"></span><input name="telemetry_url" type="url" spellcheck="false" placeholder="https://key@host/glitchtip/1" /></label>
+            <label class="row"><span class="row-text"><span class="row-label" data-i18n="telemetry.errors"></span><span class="row-desc" data-i18n="telemetry.errors.hint"></span></span><input id="telemetry-errors" name="telemetry_errors" type="checkbox" role="switch" /></label>
+            <label class="row"><span class="row-text"><span class="row-label" data-i18n="telemetry.extended"></span><span class="row-desc" data-i18n="telemetry.extended.hint"></span></span><input id="telemetry-extended" name="telemetry_extended" type="checkbox" role="switch" /></label>
+            <div class="row"><span class="row-label" data-i18n="telemetry.install_id"></span><span id="telemetry-install-id" class="row-value mono"></span></div>
+            <div class="row"><span class="row-text"><span id="telemetry-deletion-status" class="row-desc" role="status"></span></span><button id="telemetry-deletion" class="button" type="button" data-i18n="telemetry.deletion"></button></div>
+            <details class="row privacy-details" id="telemetry-privacy-details">
+              <summary data-i18n="telemetry.privacy"></summary>
+              <div class="privacy-notice" id="telemetry-privacy"></div>
+            </details>
+          </div>
         </section>
       </form>
     </div>
+    <dialog id="consent-dialog" class="consent-dialog" aria-labelledby="consent-title">
+      <h2 id="consent-title" class="consent-title" data-i18n="telemetry.consent.title"></h2>
+      <label class="consent-row"><span class="consent-row-text"><span class="consent-row-label" data-i18n="telemetry.errors"></span><span class="consent-row-hint" data-i18n="telemetry.errors.hint"></span></span><input id="consent-errors" type="checkbox" role="switch" /></label>
+      <label class="consent-row"><span class="consent-row-text"><span class="consent-row-label" data-i18n="telemetry.extended"></span><span class="consent-row-hint" data-i18n="telemetry.extended.hint"></span></span><input id="consent-extended" type="checkbox" role="switch" /></label>
+      <button id="consent-privacy-toggle" class="consent-privacy-toggle" type="button" aria-expanded="false" data-i18n="telemetry.privacy"></button>
+      <div id="consent-privacy" class="privacy-notice" hidden></div>
+      <div class="consent-buttons">
+        <button id="consent-later" class="button" type="button" data-i18n="telemetry.consent.later"></button>
+        <button id="consent-save" class="button primary" type="button" data-i18n="telemetry.consent.save"></button>
+      </div>
+    </dialog>
   `;
 
   const form = document.querySelector("#config-form");
@@ -190,6 +220,11 @@ export function renderSettings() {
   form.elements.languagetool_enabled.checked = Boolean(state.config.languagetool_enabled);
   form.elements.start_at_login.checked = state.config.start_at_login !== false;
   form.elements.languagetool_url.value = state.config.languagetool_url || "";
+  // The telemetry URL shows the saved one, or the preset's while nothing was saved.
+  form.elements.telemetry_url.value = state.config.telemetry_url ?? state.telemetry?.url ?? "";
+  form.elements.telemetry_errors.checked = Boolean(state.config.telemetry_errors);
+  form.elements.telemetry_extended.checked = Boolean(state.config.telemetry_extended);
+  document.querySelector("#telemetry-install-id").textContent = state.telemetry?.install_id ?? "";
   renderDictionary();
   renderCategories(state.config.categories || []);
   renderModes(state.config.rewrite_modes || []);
@@ -261,6 +296,18 @@ export function renderSettings() {
   document.querySelector("#language-select").addEventListener("change", (event) => void changeLanguage(event.target.value));
   document.querySelector("#permission-button").addEventListener("click", () => invoke("open_accessibility_settings"));
   document.querySelector("#test-overlay-button").addEventListener("click", testOverlay);
+  // Telemetry: the switches follow the shown URL; the first edit of the URL
+  // makes its value the saved one from now on.
+  const telemetryUrlField = form.elements.telemetry_url;
+  telemetryUrlField.addEventListener("input", () => {
+    urlEdited = true;
+    updateTelemetryControls();
+  });
+  const deletionButton = document.querySelector("#telemetry-deletion");
+  deletionButton.addEventListener("click", () => void requestDeletion(deletionButton));
+  renderPrivacyNotice(document.getElementById("telemetry-privacy"));
+  wireConsentDialog();
+  updateTelemetryControls();
   wireShortcuts(document.querySelector("#shortcut-list"));
   void loadShortcuts();
   void invoke("get_process_path").then((path) => {
@@ -273,6 +320,7 @@ export function renderSettings() {
   } catch {}
   showPage(PAGES.some(({ id }) => id === page) ? page : "general");
   translateSettings();
+  maybeShowConsent();
 }
 
 let currentPage = "general";
@@ -291,6 +339,93 @@ function showPage(id) {
   } catch {}
 }
 
+/** The privacy notice, one escaped paragraph per part. */
+function renderPrivacyNotice(root) {
+  if (!root) return;
+  root.replaceChildren();
+  for (const paragraph of t("telemetry.privacy.body").split("\n\n")) {
+    const p = document.createElement("p");
+    p.textContent = paragraph;
+    root.appendChild(p);
+  }
+}
+
+/** Disables what a missing server would leave useless: the switches and the erasure request. */
+function updateTelemetryControls() {
+  const form = document.querySelector("#config-form");
+  if (!form) return;
+  const hasUrl = form.elements.telemetry_url.value.trim() !== "";
+  form.elements.telemetry_errors.disabled = !hasUrl;
+  form.elements.telemetry_extended.disabled = !hasUrl;
+  const button = document.getElementById("telemetry-deletion");
+  if (button) button.disabled = !hasUrl;
+}
+
+/** The one-click erasure request: the status line says what happened. */
+async function requestDeletion(button) {
+  const status = document.getElementById("telemetry-deletion-status");
+  button.disabled = true;
+  try {
+    await invoke("request_deletion");
+    status.textContent = t("telemetry.deletion.sent");
+  } catch (error) {
+    status.textContent = String(error);
+  } finally {
+    updateTelemetryControls();
+  }
+}
+
+function wireConsentDialog() {
+  const dialog = document.getElementById("consent-dialog");
+  if (!dialog) return;
+  const privacy = document.getElementById("consent-privacy");
+  const toggle = document.getElementById("consent-privacy-toggle");
+  toggle.addEventListener("click", () => {
+    privacy.hidden = !privacy.hidden;
+    toggle.setAttribute("aria-expanded", String(!privacy.hidden));
+  });
+  document.getElementById("consent-save").addEventListener("click", () => {
+    const form = document.querySelector("#config-form");
+    form.elements.telemetry_errors.checked = document.getElementById("consent-errors").checked;
+    form.elements.telemetry_extended.checked = document.getElementById("consent-extended").checked;
+    consentAnswered = true;
+    dialog.close();
+    updateTelemetryControls();
+    void scheduleSave();
+  });
+  document.getElementById("consent-later").addEventListener("click", () => {
+    consentAnswered = true;
+    dialog.close();
+    void scheduleSave();
+  });
+}
+
+/** Opens the consent dialog with unticked switches and a fresh privacy notice. */
+function openConsent() {
+  const dialog = document.getElementById("consent-dialog");
+  const switches = dialog.querySelectorAll("input[role=switch]");
+  const hasUrl = document.querySelector("#config-form")?.elements.telemetry_url.value.trim() !== "";
+  for (const switchInput of switches) {
+    switchInput.checked = false;
+    switchInput.disabled = !hasUrl;
+  }
+  const privacy = document.getElementById("consent-privacy");
+  privacy.hidden = true;
+  const toggle = document.getElementById("consent-privacy-toggle");
+  toggle.setAttribute("aria-expanded", "false");
+  renderPrivacyNotice(privacy);
+  renderPrivacyNotice(document.getElementById("telemetry-privacy"));
+  dialog.showModal();
+}
+
+/** Asks on a first run with an effective URL, or via ?consent=1 in the browser mock. */
+function maybeShowConsent() {
+  const forced = new URLSearchParams(location.search).get("consent") === "1";
+  if (forced || (state.telemetry?.url && !state.config.telemetry_asked)) {
+    openConsent();
+  }
+}
+
 /** Puts the settings window into the current language, keeping what the user typed. */
 function translateSettings() {
   translate(app);
@@ -306,6 +441,9 @@ function translateSettings() {
   updateDiagnosticsUI();
   setSaveStatus(...(state.saveStatus || [null]));
   for (const node of document.querySelectorAll(".field-error:not([hidden])")) showFieldError(node.dataset.for, JSON.parse(node.dataset.error));
+  renderPrivacyNotice(document.getElementById("telemetry-privacy"));
+  renderPrivacyNotice(document.getElementById("consent-privacy"));
+  updateTelemetryControls();
 }
 
 /** The provider menu, keeping the choice shown. */
@@ -427,6 +565,7 @@ async function loadShortcuts() {
     shortcuts = await invoke("get_shortcuts");
   } catch (error) {
     console.warn("[emendo] loading the shortcuts failed", error);
+    reportFailure("loading-shortcuts", error);
   }
   renderShortcuts();
 }
@@ -774,6 +913,12 @@ function readConfig(form) {
     excluded_apps: state.config.excluded_apps || [],
     // Switched right away by its own menu.
     language: state.language.setting,
+    // Telemetry: the URL is saved as-is once edited (even empty); untouched
+    // means the saved value — null: the preset's applies at every start.
+    telemetry_url: telemetryUrlToSave(urlEdited, form.elements.telemetry_url.value, state.config.telemetry_url ?? null),
+    telemetry_errors: form.elements.telemetry_errors.checked,
+    telemetry_extended: form.elements.telemetry_extended.checked,
+    telemetry_asked: Boolean(state.config.telemetry_asked) || consentAnswered,
   };
 }
 
@@ -786,6 +931,8 @@ export async function scheduleSave() {
   try {
     const saved = await saveQueue.push(config);
     state.config = saved;
+    // The extended switch saved with the form creates or drops the tracker.
+    syncOutcomeTracker();
     addedWords = addedWords.filter((word) => !(saved.dictionary || []).includes(word));
     renderDictionary();
     // New modes got their ids: offer them as the default action.

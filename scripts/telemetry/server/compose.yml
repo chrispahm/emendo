@@ -1,0 +1,56 @@
+# GlitchTip 6 (self-hosted Sentry fork) on the GitLab host.
+#
+# - All secrets and app settings live in `.env` in this directory: copy
+#   `.env.example` to `.env` and fill it in. Never commit `.env`. Compose
+#   interpolates `${POSTGRES_PASSWORD}` from `.env` on its own; the web
+#   service additionally gets every `.env` variable through `env_file`.
+# - GlitchTip is only reachable through GitLab's nginx; its port is bound to
+#   127.0.0.1.
+# - Data lives in /srv/glitchtip/{postgres,redis}.
+# - Setup, spike, backup, update and deletion: see README.md.
+
+services:
+  postgres:
+    image: postgres:18
+    # GlitchTip needs to lock more tables than Postgres allows by default:
+    command: -c max_locks_per_transaction=512
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: glitchtip
+    volumes:
+      # Since postgres:18 the image keeps its data in /var/lib/postgresql/18/docker,
+      # so the host dir mounts at /var/lib/postgresql (mounting
+      # /var/lib/postgresql/data would make a fresh database exit with an error):
+      - /srv/glitchtip/postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d glitchtip"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  redis:
+    image: valkey/valkey:9
+    command: --save 60 1 --loglevel warning
+    volumes:
+      - /srv/glitchtip/redis:/data
+    restart: unless-stopped
+
+  web:
+    image: glitchtip/glitchtip:6
+    env_file:
+      - .env
+    environment:
+      SERVER_ROLE: all_in_one
+      # Built from .env (user `postgres`, database `glitchtip`, host = service name):
+      DATABASE_URL: "postgres://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/glitchtip"
+      VALKEY_HOST: redis
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_started
+    restart: unless-stopped

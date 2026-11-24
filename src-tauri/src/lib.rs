@@ -10,15 +10,19 @@ use tauri::{
 };
 
 /// `eprintln!` with the local time in front, so the dev log shows when
-/// things happened (e.g. how long before a hang a panic occurred).
+/// things happened (e.g. how long before a hang a panic occurred), with the
+/// same line kept in the rotating log file and the in-memory ring.
 macro_rules! log {
-    ($($arg:tt)*) => {
-        eprintln!("{} {}", $crate::timestamp(), format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        let line = format!("{} {}", $crate::timestamp(), format_args!($($arg)*));
+        eprintln!("{line}");
+        $crate::telemetry::logfile::write_line(&line)
+    }};
 }
 
 mod i18n;
 mod platform;
+mod telemetry;
 use i18n::{t, tf};
 use platform::Rect;
 
@@ -45,6 +49,11 @@ fn native_window<R: tauri::Runtime>(window: &tauri::WebviewWindow<R>) -> tauri::
         let _ = window;
         Err(tauri::Error::WindowNotFound)
     }
+}
+
+/// The seconds since the epoch, for the exit marker.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default()
 }
 
 /// Local time as `2026-10-13 09:29:01.123`.
@@ -97,12 +106,18 @@ fn dated(message: String, now: Option<&str>) -> String {
 }
 
 /// Panics go to the log in one timestamped line (with a backtrace when
-/// RUST_BACKTRACE is set) instead of the default untimed message.
+/// RUST_BACKTRACE is set) instead of the default untimed message. Only the
+/// thread and the file:line of the panic are logged — never the payload,
+/// which may carry text of any kind.
 fn log_panics() {
     std::panic::set_hook(Box::new(|info| {
         let thread = std::thread::current();
         let name = thread.name().unwrap_or("unnamed");
-        log!("[emendo] panic thread={name} {info}");
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_else(|| "unknown".into());
+        log!("[emendo] panic thread={name} location={location}");
         let backtrace = std::backtrace::Backtrace::capture();
         if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
             eprintln!("{backtrace}");
@@ -168,6 +183,21 @@ pub struct AppConfig {
     /// registers them first: `save_config` keeps the saved ones.
     #[serde(default)]
     pub shortcuts: Shortcuts,
+    /// The GlitchTip DSN for opt-in telemetry; `None` sends nothing,
+    /// whatever the switches say. `None` (never saved) means the preset's
+    /// value applies; a saved value — even an empty one — wins.
+    #[serde(default)]
+    pub telemetry_url: Option<String>,
+    /// Send error reports (error class, status, durations — no text).
+    #[serde(default)]
+    pub telemetry_errors: bool,
+    /// Send the extended suggestion feedback (applied/ignored/edited) too;
+    /// independent of the error reports.
+    #[serde(default)]
+    pub telemetry_extended: bool,
+    /// The user has answered the one-time question, so it is not shown again.
+    #[serde(default)]
+    pub telemetry_asked: bool,
 }
 
 /// The kind of server the language model runs on. All of them answer
@@ -449,6 +479,10 @@ impl Default for AppConfig {
             translate_language: String::new(),
             start_at_login: true,
             shortcuts: Shortcuts::default(),
+            telemetry_url: None,
+            telemetry_errors: false,
+            telemetry_extended: false,
+            telemetry_asked: false,
         }
     }
 }
@@ -1167,7 +1201,10 @@ fn follow_field(app: &AppHandle, field: Rect) {
         Ok(direction) => {
             let _ = app.emit_to("overlay", "overlay-direction", direction);
         }
-        Err(error) => log!("[emendo] overlay-follow-failed error={error}"),
+        Err(error) => {
+            log!("[emendo] overlay-follow-failed error={}", telemetry::scrub::short_error(&error));
+            telemetry::error("overlay", telemetry::class::OTHER, &[]);
+        }
     }
 }
 
@@ -1261,23 +1298,58 @@ fn parse_preset(json: &str) -> Option<AppConfig> {
             dictionary: Vec::new(),
             language: String::new(),
             translate_language: String::new(),
+            // The preset is organisation-managed: it may supply the telemetry
+            // URL, but turning the sending on is the user's decision alone.
+            telemetry_errors: false,
+            telemetry_extended: false,
+            telemetry_asked: false,
             ..config
         }),
         Err(error) => {
-            log!("[emendo] preset-invalid error={error}");
+            log!("[emendo] preset-invalid error={}", telemetry::scrub::short_error(&error));
             None
         }
     }
 }
 
+/// The telemetry URL to send to: the saved one when there is one (`Some`),
+/// else the preset's, else empty. Trimmed; with it empty nothing is sent,
+/// whatever the switches say.
+fn effective_telemetry_url(saved: &AppConfig, preset: Option<&AppConfig>) -> String {
+    match &saved.telemetry_url {
+        Some(url) => url.trim().to_string(),
+        None => preset
+            .and_then(|preset| preset.telemetry_url.as_deref())
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
 /// The saved settings; without them the preset, else the built-in defaults.
 fn load_config(app: &AppHandle) -> AppConfig {
-    config_path(app)
+    let saved = config_path(app)
         .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .or_else(|| parse_preset(PRESET))
-        .unwrap_or_default()
+        .and_then(|path| fs::read_to_string(path).ok());
+    initial_config(saved.as_deref(), parse_preset(PRESET))
+}
+
+/// The configuration the app starts with: the saved settings when there is a
+/// readable, valid one; otherwise the preset — with the telemetry URL unset,
+/// so the first save does not pin the preset's URL (the effective URL still
+/// comes from the preset through `effective_telemetry_url`). A preset-free
+/// fallback is the built-in defaults.
+fn initial_config(saved_json: Option<&str>, preset: Option<AppConfig>) -> AppConfig {
+    if let Some(config) = saved_json.and_then(|json| serde_json::from_str(json).ok()) {
+        return config;
+    }
+    match preset {
+        Some(mut config) => {
+            config.telemetry_url = None;
+            config
+        }
+        None => AppConfig::default(),
+    }
 }
 
 #[tauri::command]
@@ -1347,7 +1419,83 @@ fn save_config(
     if let Ok(mut health) = state.health.lock() {
         *health = Health::default();
     }
+    // Telemetry: re-bind the client when the URL or a switch changed, and
+    // refresh the tags. Telemetry must never keep the save from succeeding.
+    let preset = parse_preset(PRESET);
+    let previous_consent = telemetry_consent(&previous, preset.as_ref());
+    let new_consent = telemetry_consent(&config, preset.as_ref());
+    if previous_consent.url != new_consent.url
+        || previous_consent.errors != new_consent.errors
+        || previous_consent.extended != new_consent.extended
+    {
+        telemetry::configure(new_consent, &telemetry_install_id(&app), env!("CARGO_PKG_VERSION"));
+    }
+    telemetry::set_tag("languagetool", &languagetool_fingerprint_of(&config));
+    telemetry::set_tag("model", &config.model);
+    telemetry::set_tag("prompt", &prompt_fingerprint_of(&config));
+    // The disabled tray item mirrors the extended switch.
+    sync_telemetry_tray_item(&app);
     Ok(config)
+}
+
+/// The consent the telemetry client is bound to: the effective URL (the saved
+/// one when there is one, else the preset's, else empty) and the user's
+/// switches. The preset may supply the URL, never the switches.
+fn telemetry_consent(config: &AppConfig, preset: Option<&AppConfig>) -> telemetry::filter::Consent {
+    telemetry::filter::Consent {
+        url: effective_telemetry_url(config, preset),
+        errors: config.telemetry_errors,
+        extended: config.telemetry_extended,
+    }
+}
+
+/// The install's ID, read from the config directory — empty when the
+/// directory is unavailable, because a telemetry failure never reaches the
+/// user.
+fn telemetry_install_id(app: &AppHandle) -> String {
+    match app.path().app_config_dir() {
+        Ok(dir) => telemetry::identity::install_id(&dir),
+        Err(error) => {
+            log!("[emendo] install-id-unavailable error={}", telemetry::scrub::short_error(&error));
+            String::new()
+        }
+    }
+}
+
+/// What the settings page shows about telemetry: this install's ID (a UUID
+/// v4 kept in the config directory) and the URL reports are sent to. A
+/// telemetry failure never reaches the user: without a resolvable config
+/// directory the install ID is empty and the failure only in the log.
+#[derive(Debug, Clone, Serialize)]
+pub struct TelemetryInfo {
+    pub install_id: String,
+    pub url: String,
+}
+
+#[tauri::command]
+fn get_telemetry_info(app: AppHandle, state: State<'_, AppState>) -> TelemetryInfo {
+    let saved = state.config.lock().expect("config mutex poisoned");
+    TelemetryInfo {
+        install_id: match app.path().app_config_dir() {
+            Ok(dir) => telemetry::identity::install_id(&dir),
+            Err(error) => {
+                log!("[emendo] install-id-unavailable error={}", telemetry::scrub::short_error(&error));
+                String::new()
+            }
+        },
+        url: effective_telemetry_url(&saved, parse_preset(PRESET).as_ref()),
+    }
+}
+
+/// Sends the erasure request: install ID only, no switch of its own. An error
+/// when it was not sent (the URL is empty or the event could not go out).
+#[tauri::command]
+fn request_deletion() -> Result<(), String> {
+    if telemetry::deletion_request() {
+        Ok(())
+    } else {
+        Err(t("telemetry.deletion.failed"))
+    }
 }
 
 /// Registers Emendo to start at login, or removes it. Also run at every start,
@@ -1360,7 +1508,7 @@ fn apply_start_at_login(enabled: bool) {
     }
     match platform::set_start_at_login(enabled) {
         Ok(()) => log!("[emendo] start-at-login={enabled}"),
-        Err(error) => log!("[emendo] start-at-login={enabled} failed error={error}"),
+        Err(error) => log!("[emendo] start-at-login={enabled} failed error={}", telemetry::scrub::short_error(&error)),
     }
 }
 
@@ -1386,16 +1534,26 @@ fn check_for_update(app: AppHandle) {
                 return;
             }
             Err(error) => {
-                log!("[emendo] update check failed error={error}");
+                // The error is not logged: it can carry text from the server.
+                log!("[emendo] update check failed class={}", telemetry::class::of_message(&error));
+                telemetry::error("update", telemetry::class::of_message(&error), &[]);
                 return;
             }
         };
         log!("[emendo] update from={} to={}", update.current_version, update.version);
         platform::notify("Emendo", &tf("notify.updating", &[("version", &update.version)]));
+        // The update restarts the app: the marker must not report it as an
+        // unexpected exit.
+        if let Ok(dir) = app.path().app_data_dir() {
+            telemetry::marker::clean_exit(&dir);
+        }
         match update.download_and_install(|_, _| {}, || {}).await {
             // Windows: the installer has already ended this process.
             Ok(()) => app.restart(),
-            Err(error) => log!("[emendo] update failed error={error}"),
+            Err(error) => {
+                log!("[emendo] update failed class={}", telemetry::class::of_message(&error));
+                telemetry::error("update", telemetry::class::of_message(&error), &[])
+            }
         }
     });
 }
@@ -1516,6 +1674,7 @@ fn apply_language(app: &AppHandle, setting: &str) {
         let _ = tray.pause.set_text(t(if paused { "tray.resume" } else { "tray.pause" }));
         let _ = tray.settings.set_text(t("tray.settings"));
         let _ = tray.quit.set_text(t("tray.quit"));
+        sync_telemetry_tray_item(app);
         let status = tray.app.lock().ok().and_then(|current| current.clone());
         update_app_items(app, status);
     }
@@ -1935,6 +2094,109 @@ async fn chat_json_once(
     Ok(content)
 }
 
+/// The HTTP status of a model-call failure, parsed out of the error string
+/// ("Backend returned {status}: …"). Only the caller's explicit status wins
+/// over this: callers that know the status pass it explicitly.
+fn backend_status(err: &str) -> Option<u16> {
+    let rest = err.strip_prefix("Backend returned ")?;
+    let digits: String = rest.chars().take_while(|&c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+/// Reports one failure of a model call: `kind` comes from the caller, the
+/// class from the explicit status (or the status parsed out of the error
+/// string), the fields from what the caller knows. The error string itself is
+/// never sent: it can carry remote/user-derived text.
+fn report_failure(kind: &str, status: Option<u16>, err: &str, ms: u64) {
+    let status = status.or_else(|| backend_status(err));
+    let class = match status {
+        Some(code) => telemetry::class::of_status(code),
+        None => telemetry::class::of_message(&err).to_string(),
+    };
+    let mut fields: Vec<(&str, serde_json::Value)> = vec![("ms", serde_json::json!(ms))];
+    if let Some(code) = status {
+        fields.push(("status", serde_json::json!(code)));
+    }
+    telemetry::error(kind, &class, &fields);
+}
+
+/// Reports a model-request failure (the kind every model call reports under).
+fn report_backend_failure(status: Option<u16>, err: &str, ms: u64) {
+    report_failure("model-request", status, err, ms);
+}
+
+/// A report from a webview (`report_event`): its own uncaught errors and
+/// failures, and the extended outcome events. Rust never trusts the webview:
+/// every value is validated before anything is sent; the consent filter and
+/// the rate limit are applied by the client's gate like for every other
+/// event.
+#[tauri::command]
+fn report_event(kind: String, data: serde_json::Value) {
+    match kind.as_str() {
+        "webview-error" | "webview-failure" => report_webview_failure(&kind, &data),
+        "suggestion-outcome" | "rewrite-outcome" | "verify-verdict" => {
+            if data.is_object() {
+                telemetry::extended(&kind, data);
+            } else {
+                log!("[emendo] report-event-dropped kind={kind} reason=non-object");
+            }
+        }
+        _ => {
+            // The kind is named in the log line only when it is a word of its
+            // own; the data is never logged.
+            if is_report_word(&kind) {
+                log!("[emendo] report-event-unknown kind={kind}");
+            } else {
+                log!("[emendo] report-event-unknown kind=invalid");
+            }
+        }
+    }
+}
+
+/// What a webview may send as a value of its own: a word of
+/// `^[A-Za-z0-9_.-]{1,60}$`.
+fn is_report_word(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 60
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+/// The webview error and failure reports: keep `site`, `class`, `window`
+/// and `name` (words) and `frames` (positions, at most 20 of at most 200
+/// characters, home-scrubbed); drop every other value — above all a
+/// `message`, which can carry typed text. The event's class is `class` when
+/// it is a word, else `name`, else "other".
+fn report_webview_failure(kind: &str, data: &serde_json::Value) {
+    let Some(object) = data.as_object() else {
+        log!("[emendo] report-event-dropped kind={kind} reason=non-object");
+        return;
+    };
+    let word = |key: &str| -> Option<String> {
+        object.get(key).and_then(|value| value.as_str()).filter(|value| is_report_word(value)).map(str::to_string)
+    };
+    let class = word("class").or_else(|| word("name")).unwrap_or_else(|| telemetry::class::OTHER.to_string());
+    let mut fields: Vec<(&str, serde_json::Value)> = Vec::new();
+    for key in ["site", "class", "window", "name"] {
+        if let Some(value) = word(key) {
+            fields.push((key, serde_json::json!(value)));
+        }
+    }
+    if let Some(frames) = object.get("frames").and_then(|value| value.as_array()) {
+        let frames: Vec<String> = frames
+            .iter()
+            .filter_map(|frame| frame.as_str())
+            .take(20)
+            .map(|frame| telemetry::scrub::home(&frame.chars().take(200).collect::<String>()))
+            .collect();
+        if !frames.is_empty() {
+            fields.push(("frames", serde_json::json!(frames)));
+        }
+    }
+    telemetry::error(kind, &class, &fields);
+}
+
 /// A problem LanguageTool already reported for the text being checked.
 #[derive(Debug, Deserialize)]
 struct KnownIssue {
@@ -2094,6 +2356,7 @@ async fn check_text(
         log!("[emendo] check-partial request={request_id} issues={}", issues.len());
         let _ = app.emit_to("main", "check-partial", PartialCheck { request_id, issues });
     };
+    let started = std::time::Instant::now();
     let request = chat_json(
         &state,
         &config,
@@ -2110,24 +2373,37 @@ async fn check_text(
             requests.remove(&id);
         }
     }
+    let ms = started.elapsed().as_millis() as u64;
     let content = match result {
-        Ok(content) => content?,
+        Ok(Ok(content)) => content,
+        Ok(Err(error)) => {
+            report_backend_failure(None, &error, ms);
+            return Err(error);
+        }
         Err(_) => {
             log!("[emendo] check-cancelled request={:?}", request_id);
             return Err("cancelled".into());
         }
     };
-    let mut analysis = parse_analysis(&content)?;
+    let mut analysis = match parse_analysis(&content) {
+        Ok(analysis) => analysis,
+        Err(error) => {
+            telemetry::error("model-request", telemetry::class::SCHEMA, &[("ms", serde_json::json!(ms))]);
+            return Err(error);
+        }
+    };
     let reported = analysis.issues.len();
     analysis.issues = resolve_issues(&text, analysis.issues);
     for issue in &mut analysis.issues {
         issue.category = normalize_category(issue.category.as_deref(), &config.categories);
     }
     if analysis.issues.len() != reported {
+        let dropped = reported - analysis.issues.len();
         log!(
             "[emendo] dropped-issues count={} (original not found or no-op)",
-            reported - analysis.issues.len()
+            dropped
         );
+        telemetry::warning("dropped-issues", "not-found", &[("count", serde_json::json!(dropped))]);
     }
     log!("[emendo] analysis-complete issues={}", analysis.issues.len());
     Ok(analysis)
@@ -2202,13 +2478,19 @@ async fn rewrite_text(
     let message = dated(rewrite_message(&text, &instruction), now_for_model().as_deref());
     // A translation can be longer than the text; tokens are fewer than chars.
     let max_tokens = (256 + 2 * text.chars().count() as u32).min(8192);
+    let started = std::time::Instant::now();
     let request = chat_json(&state, &config, REWRITE_SYSTEM, &message, serde_json::Value::Null, max_tokens, Some(&on_partial));
     let result = futures_util::future::Abortable::new(request, registration).await;
     if let Ok(mut requests) = state.requests.lock() {
         requests.remove(&request_id);
     }
+    let ms = started.elapsed().as_millis() as u64;
     match result {
-        Ok(content) => Ok(clean_rewrite(&content?, &text)),
+        Ok(Ok(content)) => Ok(clean_rewrite(&content, &text)),
+        Ok(Err(error)) => {
+            report_failure("rewrite-request", None, &error, ms);
+            Err(error)
+        }
         Err(_) => {
             log!("[emendo] rewrite-cancelled request={request_id}");
             Err("cancelled".into())
@@ -2358,18 +2640,37 @@ async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) 
             ("preferredLanguages", LANGUAGETOOL_LANGUAGES),
         ])
         .send()
-        .await
-        .map_err(|e| format!("LanguageTool request failed: {e}"))?;
+        .await;
+    let response = match response {
+        Ok(response) => response,
+        Err(e) => {
+            telemetry::error("languagetool-request", telemetry::class::of_reqwest(&e), &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+            return Err(format!("LanguageTool request failed: {e}"));
+        }
+    };
     let status = response.status();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Could not read LanguageTool response: {e}"))?;
+    let body = match response.text().await {
+        Ok(body) => body,
+        Err(e) => {
+            telemetry::error("languagetool-request", telemetry::class::of_reqwest(&e), &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+            return Err(format!("Could not read LanguageTool response: {e}"));
+        }
+    };
     if !status.is_success() {
+        telemetry::error(
+            "languagetool-request",
+            telemetry::class::of_status(status.as_u16()).as_str(),
+            &[("ms", serde_json::json!(started.elapsed().as_millis() as u64)), ("status", serde_json::json!(status.as_u16()))],
+        );
         return Err(format!("LanguageTool returned {status}: {}", body.chars().take(200).collect::<String>()));
     }
-    let parsed: LanguageToolResponse =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid LanguageTool response: {e}"))?;
+    let parsed: LanguageToolResponse = match serde_json::from_str(&body) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            telemetry::error("languagetool-request", telemetry::class::JSON, &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+            return Err(format!("Invalid LanguageTool response: {e}"));
+        }
+    };
     let issues = languagetool_issues(text, parsed, &config.categories);
     log!(
         "[emendo] languagetool chars={} issues={} ms={} rules={}",
@@ -2383,15 +2684,19 @@ async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) 
 
 /// Identifies the LanguageTool configuration, so its cached results are only
 /// reused for the same server and categories. Empty when it is turned off.
-#[tauri::command]
-fn languagetool_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
-    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+fn languagetool_fingerprint_of(config: &AppConfig) -> String {
     if !config.languagetool_enabled || config.languagetool_url.trim().is_empty() {
-        return Ok(String::new());
+        return String::new();
     }
     let enabled: Vec<&str> = config.categories.iter().filter(|c| c.enabled).map(|c| c.id.as_str()).collect();
     let source = format!("{}\n{}", languagetool_endpoint(&config.languagetool_url), enabled.join(","));
-    Ok(format!("{:016x}", fnv1a(&source)))
+    format!("{:016x}", fnv1a(&source))
+}
+
+#[tauri::command]
+fn languagetool_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    Ok(languagetool_fingerprint_of(&config))
 }
 
 /// Bump when the request format changes in a way that changes results.
@@ -2405,10 +2710,9 @@ fn fnv1a(text: &str) -> u64 {
 }
 
 /// Identifies everything that shapes a result — server, model, prompts — so
-/// cached results are only reused for the same configuration.
-#[tauri::command]
-fn prompt_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
-    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+/// cached results are only reused for the same configuration. The prompt
+/// text itself never leaves the machine; only this fingerprint does.
+fn prompt_fingerprint_of(config: &AppConfig) -> String {
     // With LanguageTool on, the model is told not to repeat its findings, so
     // its results are incomplete without them.
     let languagetool = config.languagetool_enabled && !config.languagetool_url.trim().is_empty();
@@ -2418,7 +2722,13 @@ fn prompt_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
         config.model,
         system_prompt(&config.categories)
     );
-    Ok(format!("{:016x}", fnv1a(&source)))
+    format!("{:016x}", fnv1a(&source))
+}
+
+#[tauri::command]
+fn prompt_fingerprint(state: State<'_, AppState>) -> Result<String, String> {
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    Ok(prompt_fingerprint_of(&config))
 }
 
 fn result_cache_path(app: &AppHandle) -> Result<PathBuf, String> {
@@ -2498,12 +2808,24 @@ Return compact JSON: {\"explanations\":[\"...\"]} with exactly one entry per cha
         "required": ["explanations"],
         "additionalProperties": false
     });
-    let content = chat_json(&state, &config, system, &user, schema, 60 + 50 * items.len() as u32, None).await?;
+    let started = std::time::Instant::now();
+    let content = match chat_json(&state, &config, system, &user, schema, 60 + 50 * items.len() as u32, None).await {
+        Ok(content) => content,
+        Err(error) => {
+            report_backend_failure(None, &error, started.elapsed().as_millis() as u64);
+            return Err(error);
+        }
+    };
     let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let mut explanations = serde_json::from_str::<Explanations>(cleaned)
+    let mut explanations = match serde_json::from_str::<Explanations>(cleaned)
         .or_else(|_| serde_json::from_str::<Explanations>(&escape_control_characters(cleaned)))
-        .map_err(|e| format!("Invalid explanations: {e}"))?
-        .explanations;
+    {
+        Ok(explanations) => explanations.explanations,
+        Err(e) => {
+            telemetry::error("model-request", telemetry::class::SCHEMA, &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+            return Err(format!("Invalid explanations: {e}"));
+        }
+    };
     explanations.resize(items.len(), String::new());
     Ok(explanations)
 }
@@ -2605,12 +2927,24 @@ async fn verify_findings(
     let started = std::time::Instant::now();
     let message = dated(verify_message(&text, &findings), now_for_model().as_deref());
     let max_tokens = 40 + 40 * findings.len() as u32;
-    let content = chat_json(&state, &config, VERIFY_PROMPT, &message, schema, max_tokens, None).await?;
+    let content = match chat_json(&state, &config, VERIFY_PROMPT, &message, schema, max_tokens, None).await {
+        Ok(content) => content,
+        Err(error) => {
+            report_failure("verify-request", None, &error, started.elapsed().as_millis() as u64);
+            return Err(error);
+        }
+    };
+    let ms = started.elapsed().as_millis() as u64;
     let cleaned = content.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let verdicts = serde_json::from_str::<Verdicts>(cleaned)
-        .map_err(|e| format!("Invalid verdicts: {e}"))?
-        .findings;
+    let verdicts = match serde_json::from_str::<Verdicts>(cleaned) {
+        Ok(verdicts) => verdicts.findings,
+        Err(e) => {
+            telemetry::error("verify-request", telemetry::class::SCHEMA, &[("ms", serde_json::json!(ms))]);
+            return Err(format!("Invalid verdicts: {e}"));
+        }
+    };
     if verdicts.len() != findings.len() {
+        telemetry::error("verify-request", telemetry::class::SCHEMA, &[("ms", serde_json::json!(ms))]);
         return Err(format!("Expected {} verdicts, got {}", findings.len(), verdicts.len()));
     }
     let rules = |ok: bool| {
@@ -2743,8 +3077,11 @@ fn apply_fix(
         "[emendo] apply-fix ok={} after {:?}{}",
         result.is_ok(),
         started.elapsed(),
-        result.as_ref().err().map(|e| format!(" error={e}")).unwrap_or_default()
+        result.as_ref().err().map(|e| format!(" error={}", telemetry::scrub::short_error(e))).unwrap_or_default()
     );
+    if result.is_err() {
+        telemetry::error("apply-fix", telemetry::class::OTHER, &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+    }
     result
 }
 
@@ -2863,6 +3200,12 @@ struct Tray {
     app: Mutex<Option<platform::AppStatus>>,
     settings: MenuItem<Wry>,
     quit: MenuItem<Wry>,
+    /// The menu the items live in: the telemetry item is inserted into, and
+    /// removed again, at runtime.
+    menu: Menu<Wry>,
+    /// The disabled "Extended telemetry on" item, present while the extended
+    /// switch is on (`None` otherwise).
+    telemetry: Mutex<Option<MenuItem<Wry>>>,
 }
 
 const SNOOZE_SECONDS: u64 = 60 * 60;
@@ -2877,6 +3220,11 @@ fn local_time(seconds: u64) -> String {
 
 /// Updates the per-app menu entries for the app in front.
 fn update_app_items(app: &AppHandle, status: Option<platform::AppStatus>) {
+    // Telemetry tag: the app in front (bundle id). Empty when there is none.
+    telemetry::set_tag(
+        "app",
+        status.as_ref().map(|s| s.bundle_id.as_str()).unwrap_or(""),
+    );
     let tray = app.state::<Tray>();
     let (toggle, toggle_enabled, snooze, snooze_enabled) = match &status {
         None => (t("tray.off_in_this_app"), false, t("tray.off_for_hour"), false),
@@ -2951,7 +3299,7 @@ fn toggle_front_app(app: &AppHandle) {
     platform::unsnooze_app(&status.bundle_id);
     apply_excluded_apps(&config);
     if let Err(error) = write_config(app, &config) {
-        log!("[emendo] saving excluded apps failed: {error}");
+        log!("[emendo] saving excluded apps failed: {}", telemetry::scrub::short_error(&error));
     }
     let _ = app.emit_to("main", "config-changed", &config);
     refresh_app_items(app);
@@ -2977,7 +3325,7 @@ fn register_shortcuts(app: &AppHandle, shortcuts: &Shortcuts) {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
     let manager = app.global_shortcut();
     if let Err(error) = manager.unregister_all() {
-        log!("[emendo] shortcuts-unregister failed error={error}");
+        log!("[emendo] shortcuts-unregister failed error={}", telemetry::scrub::short_error(&error));
     }
     let mut errors = std::collections::HashMap::new();
     for action in SHORTCUT_ACTIONS {
@@ -2992,7 +3340,8 @@ fn register_shortcuts(app: &AppHandle, shortcuts: &Shortcuts) {
             .and_then(|hotkey| manager.register(hotkey).map_err(|error| error.to_string()));
         log!("[emendo] shortcut action={action} keys={:?} ok={}", setting.keys, result.is_ok());
         if let Err(error) = result {
-            log!("[emendo] shortcut-register failed action={action} error={error}");
+            log!("[emendo] shortcut-register failed action={action} error={}", telemetry::scrub::short_error(&error));
+            telemetry::error("shortcut", telemetry::class::OTHER, &[]);
             errors.insert(action.to_string(), t("shortcut.taken"));
         }
     }
@@ -3127,6 +3476,52 @@ fn show_settings(app: &AppHandle) {
     }
 }
 
+/// Creates the disabled "Extended telemetry on" item and inserts it into
+/// `menu` right after the status item (index 0). Never fails the caller.
+fn insert_telemetry_item(app: &AppHandle, menu: &Menu<Wry>) -> Option<MenuItem<Wry>> {
+    let item = match MenuItem::with_id(app, "telemetry", t("tray.telemetry_extended"), false, None::<&str>) {
+        Ok(item) => item,
+        Err(error) => {
+            log!("[emendo] tray-telemetry-item-failed error={}", telemetry::scrub::short_error(&error));
+            return None;
+        }
+    };
+    if let Err(error) = menu.insert(&item, 1) {
+        log!("[emendo] tray-telemetry-item-failed error={}", telemetry::scrub::short_error(&error));
+        return None;
+    }
+    Some(item)
+}
+
+/// Shows or hides the disabled `telemetry` item to match the config, right
+/// after the status item. Idempotent: added only when absent, removed only
+/// when present, and its text refreshed on every call. Never fails the
+/// caller: a tray item must not keep the save from succeeding.
+fn sync_telemetry_tray_item(app: &AppHandle) {
+    let Some(tray) = app.try_state::<Tray>() else { return };
+    let extended = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .map(|config| config.telemetry_extended)
+        .unwrap_or(false);
+    let mut slot = tray.telemetry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match (extended, slot.take()) {
+        (true, None) => *slot = insert_telemetry_item(app, &tray.menu),
+        (true, Some(item)) => {
+            let _ = item.set_text(t("tray.telemetry_extended"));
+            *slot = Some(item);
+        }
+        (false, Some(item)) => {
+            if let Err(error) = tray.menu.remove(&item) {
+                log!("[emendo] tray-telemetry-item-failed error={}", telemetry::scrub::short_error(&error));
+            }
+            *slot = None;
+        }
+        (false, None) => {}
+    }
+}
+
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", t("tray.starting"), false, None::<&str>)?;
     let check_document = MenuItem::with_id(app, "check_document", t("tray.check_document"), false, None::<&str>)?;
@@ -3153,6 +3548,19 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             &quit,
         ],
     )?;
+    // While the extended switch is on the menu shows the disabled
+    // "Extended telemetry on" item right after the status item.
+    let telemetry_item = if app
+        .state::<AppState>()
+        .config
+        .lock()
+        .map(|config| config.telemetry_extended)
+        .unwrap_or(false)
+    {
+        insert_telemetry_item(app.handle(), &menu)
+    } else {
+        None
+    };
     // The template image is black and only macOS tints it; Windows gets it
     // drawn in the taskbar's colour.
     let icon = drawn_tray_icon(&tray_icon_image(), None).unwrap_or_else(tray_icon_image);
@@ -3180,7 +3588,12 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             }
             "app_toggle" => toggle_front_app(app),
             "app_snooze" => snooze_front_app(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                // The main window flushes its tracker, then the flush thread
+                // (this one stays free) flushes the sentry queue, cleans up
+                // the exit marker, and exits.
+                quit_with_flush(app)
+            }
             _ => {}
         })
         .build(app)?;
@@ -3195,8 +3608,57 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         app: Mutex::new(None),
         settings,
         quit,
+        menu,
+        telemetry: Mutex::new(telemetry_item),
     });
     Ok(())
+}
+
+/// The flush already in progress at quit, when there is one: the sender of
+/// the channel the flush thread waits on. A second "Quit" click sees it and
+/// is ignored.
+#[derive(Default)]
+struct QuitFlush(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+
+/// "Quit Emendo": the main window flushes its outcome tracker and answers
+/// with `telemetry_flushed`; this thread — the menu-bar event handler's thread
+/// stays free — waits for the answer with a 500 ms timeout, flushes the
+/// sentry queue with a second of grace, and then cleans up and exits.
+fn quit_with_flush(app: &AppHandle) {
+    let flush = app.state::<QuitFlush>();
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    {
+        let mut slot = flush.0.lock().expect("the quit-flush mutex is not poisoned");
+        if slot.is_some() {
+            // A flush is already pending: a second click is ignored.
+            return;
+        }
+        *slot = Some(sender);
+    }
+    let _ = app.emit_to("main", "telemetry-flush", ());
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = await_flush(&receiver, std::time::Duration::from_millis(500));
+        telemetry::flush(std::time::Duration::from_millis(1000));
+        if let Ok(dir) = handle.path().app_data_dir() {
+            telemetry::marker::clean_exit(&dir);
+        }
+        handle.exit(0)
+    });
+}
+
+/// Waits up to `timeout` for the flush signal; whether it arrived.
+fn await_flush(receiver: &std::sync::mpsc::Receiver<()>, timeout: std::time::Duration) -> bool {
+    receiver.recv_timeout(timeout).is_ok()
+}
+
+/// The main window's answer to `telemetry-flush`: its tracker has been
+/// flushed, so the flush thread may go on to the sentry queue.
+#[tauri::command]
+fn telemetry_flushed(state: State<'_, QuitFlush>) {
+    if let Some(sender) = state.0.lock().expect("the quit-flush mutex is not poisoned").take() {
+        let _ = sender.send(());
+    }
 }
 
 /// The focused field's document, as far as the menu bar cares.
@@ -3222,7 +3684,7 @@ fn set_document_state(tray: State<'_, Tray>, document: DocumentState) -> Result<
 /// A system notification from Emendo (the end of a whole-document check).
 #[tauri::command]
 fn notify(title: String, body: String) {
-    log!("[emendo] notify title={title:?} body={body:?}");
+    log!("[emendo] notify title_len={} body_len={}", title.chars().count(), body.chars().count());
     platform::notify(&title, &body);
 }
 
@@ -3480,10 +3942,15 @@ pub fn run() {
             health: Mutex::new(Health::default()),
             shortcut_errors: Mutex::new(std::collections::HashMap::new()),
         })
+        .manage(QuitFlush::default())
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
             list_models,
+            get_telemetry_info,
+            request_deletion,
+            report_event,
+            telemetry_flushed,
             get_language,
             set_language,
             add_to_dictionary,
@@ -3519,18 +3986,90 @@ pub fn run() {
             pause_shortcuts,
         ])
         .setup(|app| {
+            // The previous run's marker, log tail and the log file's
+            // modification time are read before the log file is opened:
+            // `init` flushes this run's buffered lines into it, which would
+            // turn the tail into this run's own lines. Telemetry must never
+            // keep the app from starting.
+            let app_data_dir = match app.path().app_data_dir() {
+                Ok(dir) => Some(dir),
+                Err(error) => {
+                    log!("[emendo] data-dir-unavailable error={}", telemetry::scrub::short_error(&error));
+                    None
+                }
+            };
+            let previous_run = app_data_dir
+                .as_ref()
+                .and_then(|dir| telemetry::marker::start(dir, env!("CARGO_PKG_VERSION"), now_secs()));
+            let app_log_dir = match app.path().app_log_dir() {
+                Ok(dir) => Some(dir),
+                Err(error) => {
+                    log!("[emendo] log-dir-unavailable error={}", telemetry::scrub::short_error(&error));
+                    None
+                }
+            };
+            let previous_tail = app_log_dir.as_ref().map(|dir| telemetry::logfile::previous_tail(dir, 200)).unwrap_or_default();
+            let previous_log_mtime = app_log_dir.as_ref().and_then(|dir| telemetry::logfile::previous_mtime(dir));
+            // Lines logged before this call are already in the ring. Telemetry
+            // must never keep the app from starting: with a missing log dir the
+            // app just goes on without a log file.
+            if let Some(dir) = &app_log_dir {
+                telemetry::logfile::init(dir);
+            }
             // Before loading: a new configuration's categories are named in it.
             i18n::set_language(i18n::resolve(""));
             let config = load_config(&app.handle());
             i18n::set_language(i18n::resolve(&config.language));
+            // Telemetry: bound to the effective configuration, with the UI
+            // language as a tag. A telemetry failure never keeps the app up.
+            telemetry::configure(
+                telemetry_consent(&config, parse_preset(PRESET).as_ref()),
+                &telemetry_install_id(&app.handle()),
+                env!("CARGO_PKG_VERSION"),
+            );
+            telemetry::set_tag("ui_language", &i18n::language());
+            // A run that did not exit cleanly is reported, with the previous
+            // run's log tail as breadcrumbs. The event goes through the
+            // consent gate like any other event; the log line says so either
+            // way.
+            if let Some(previous) = previous_run {
+                // The uptime is the previous run's last log line (its
+                // modification time) minus the time it started. Unknown start
+                // or missing/earlier mtime: no uptime.
+                let uptime_s = match previous_log_mtime {
+                    Some(mtime) if previous.started > 0 && mtime >= previous.started => Some(mtime - previous.started),
+                    _ => None,
+                };
+                let mut fields: Vec<(&str, serde_json::Value)> = vec![
+                    ("previous_version", serde_json::json!(previous.version)),
+                    ("previous_pid", serde_json::json!(previous.pid)),
+                ];
+                if let Some(uptime_s) = uptime_s {
+                    fields.push(("uptime_s", serde_json::json!(uptime_s)));
+                }
+                telemetry::error_with_breadcrumbs("unexpected-exit", "exit", &fields, previous_tail);
+                log!(
+                    "[emendo] unexpected-exit previous_version={}{}",
+                    previous.version,
+                    uptime_s.map(|uptime| format!(" uptime_s={uptime}")).unwrap_or_default()
+                );
+            }
             title_settings_window(app.handle());
+            // The one-time consent question: with an effective URL and no
+            // answer yet, the settings window shows itself and the frontend
+            // opens the dialog.
+            let ask_consent = {
+                let preset = parse_preset(PRESET);
+                !effective_telemetry_url(&config, preset.as_ref()).trim().is_empty()
+                    && !config.telemetry_asked
+            };
             apply_start_at_login(config.start_at_login);
             check_for_update(app.handle().clone());
             log!(
                 "[emendo] config language={} system={:?} modes={} languagetool={}",
                 i18n::language(),
                 platform::preferred_languages(),
-                config.rewrite_modes.iter().map(|mode| mode.name.as_str()).collect::<Vec<_>>().join(","),
+                config.rewrite_modes.len(),
                 config.languagetool_enabled && !config.languagetool_url.trim().is_empty()
             );
             apply_excluded_apps(&config);
@@ -3546,13 +4085,17 @@ pub fn run() {
                         platform::make_overlay_panel(ns_window);
                         platform::raise_panel_level(ns_window);
                     }
-                    Err(error) => log!("[emendo] overlay-panel-failed error={error}"),
+                    Err(error) => {
+                        log!("[emendo] overlay-panel-failed error={}", telemetry::scrub::short_error(&error));
+                        telemetry::error("overlay", telemetry::class::OTHER, &[]);
+                    }
                 }
                 if NATIVE_MATERIAL {
                     // Active even though Emendo never is: the card must not look dimmed.
                     let effects = EffectsBuilder::new().effect(Effect::Popover).state(EffectState::Active).radius(12.0).build();
                     if let Err(error) = overlay.set_effects(effects) {
-                        log!("[emendo] card-material-failed error={error}");
+                        log!("[emendo] card-material-failed error={}", telemetry::scrub::short_error(&error));
+                        telemetry::error("overlay", telemetry::class::OTHER, &[]);
                     }
                 }
             }
@@ -3561,7 +4104,8 @@ pub fn run() {
                     let effect = if cfg!(windows) { Effect::Mica } else { Effect::Sidebar };
                     let effects = EffectsBuilder::new().effect(effect).state(EffectState::FollowsWindowActiveState).build();
                     if let Err(error) = main.set_effects(effects) {
-                        log!("[emendo] sidebar-material-failed error={error}");
+                        log!("[emendo] sidebar-material-failed error={}", telemetry::scrub::short_error(&error));
+                        telemetry::error("overlay", telemetry::class::OTHER, &[]);
                     }
                 }
             }
@@ -3593,11 +4137,20 @@ pub fn run() {
             if !platform::accessibility_status() {
                 show_settings(app.handle());
             }
+            // The one-time consent question: ask when the effective URL is
+            // non-empty and the user has never answered. The frontend opens
+            // the dialog itself.
+            if ask_consent {
+                show_settings(app.handle());
+            }
             let handle = app.handle().clone();
             let app_handle = app.handle().clone();
             platform::start_monitor(
                 app.handle().clone(),
-                move |field| follow_field(&handle, field.bounds),
+                move |field| {
+                    telemetry::set_tag("field_role", &field.role);
+                    follow_field(&handle, field.bounds);
+                },
                 move |status| update_app_items(&app_handle, status),
             );
             Ok(())
@@ -3612,8 +4165,17 @@ pub fn run() {
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Emendo");
+        .build(tauri::generate_context!())
+        .expect("error while running Emendo")
+        .run(|app, event| {
+            // A clean exit: the marker is removed, so the next start does not
+            // report this run as an unexpected exit.
+            if let tauri::RunEvent::Exit = event {
+                if let Ok(dir) = app.path().app_data_dir() {
+                    telemetry::marker::clean_exit(&dir);
+                }
+            }
+        });
 }
 
 #[cfg(test)]
@@ -3664,6 +4226,34 @@ mod tests {
         assert!(!is_chat_model("text-embedding-3-small"));
         assert!(!is_chat_model("nomic-embed-text:latest"));
         assert!(!is_chat_model("whisper-1"));
+    }
+
+    #[test]
+    fn await_flush_is_true_as_soon_as_the_signal_arrives() {
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            sender.send(()).expect("the receiver is still alive");
+        });
+        let start = std::time::Instant::now();
+        assert!(await_flush(&receiver, std::time::Duration::from_secs(5)));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "the signal, not the timeout, woke the wait: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn await_flush_is_false_after_the_timeout_when_the_signal_never_comes() {
+        let (_sender, receiver) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        assert!(!await_flush(&receiver, std::time::Duration::from_millis(100)));
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(90),
+            "the full timeout elapsed: {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -3726,6 +4316,104 @@ mod tests {
         if !PRESET.trim().is_empty() {
             assert!(parse_preset(PRESET).is_some(), "src-tauri/preset/settings.json does not parse");
         }
+    }
+
+    #[test]
+    fn preset_cannot_switch_telemetry_on() {
+        // The preset is organisation-managed: it may supply the URL, but
+        // turning the sending on is the user's decision alone.
+        let preset = parse_preset(
+            r#"{"base_url":"http://llm:8000/v1","model":"m",
+                "telemetry_errors":true,"telemetry_extended":true,"telemetry_asked":true,
+                "telemetry_url":"https://k@h/glitchtip/1"}"#,
+        )
+        .expect("valid preset");
+        assert!(!preset.telemetry_errors, "the preset must not switch error reports on");
+        assert!(!preset.telemetry_extended, "the preset must not switch extended feedback on");
+        assert!(!preset.telemetry_asked, "the preset must not mark the question as asked");
+        assert_eq!(
+            preset.telemetry_url.as_deref(),
+            Some("https://k@h/glitchtip/1"),
+            "the preset's URL is kept"
+        );
+    }
+
+    #[test]
+    fn missing_url_falls_back_to_preset() {
+        // `None` (never saved) means the preset's URL applies at every start.
+        let preset = AppConfig {
+            telemetry_url: Some("a".into()),
+            ..AppConfig::default()
+        };
+        let saved = AppConfig::default();
+        assert_eq!(saved.telemetry_url, None);
+        assert_eq!(effective_telemetry_url(&saved, Some(&preset)), "a");
+        assert_eq!(effective_telemetry_url(&saved, None), "", "without a preset the URL stays empty");
+    }
+
+    #[test]
+    fn initial_config_without_saved_file_uses_preset_without_pinning_its_url() {
+        // A fresh install (or an unreadable/broken settings.json) starts from
+        // the preset, whose telemetry URL must stay unset: the form shows it,
+        // and the first save must not pin it.
+        let preset = AppConfig {
+            telemetry_url: Some("https://k@h/glitchtip/1".into()),
+            ..AppConfig::default()
+        };
+        for saved_json in [None, Some("{not json")] {
+            let config = initial_config(saved_json, Some(preset.clone()));
+            assert_eq!(config.telemetry_url, None, "saved_json={saved_json:?}");
+            assert_eq!(
+                effective_telemetry_url(&config, Some(&preset)),
+                "https://k@h/glitchtip/1",
+                "saved_json={saved_json:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn initial_config_keeps_the_saved_settings_as_they_are() {
+        // The saved file wins over the preset and is kept as it is — even a
+        // saved empty URL (the user cleared it: the preset stays out).
+        let preset = AppConfig {
+            telemetry_url: Some("https://k@h/glitchtip/2".into()),
+            ..AppConfig::default()
+        };
+        let config = initial_config(
+            Some(r#"{"base_url":"http://llm:8000/v1","model":"m","telemetry_url":""}"#),
+            Some(preset.clone()),
+        );
+        assert_eq!(config.telemetry_url, Some(String::new()));
+        assert_eq!(effective_telemetry_url(&config, Some(&preset)), "");
+        let config = initial_config(
+            Some(r#"{"base_url":"http://llm:8000/v1","model":"m","telemetry_url":"https://k@h/glitchtip/3"}"#),
+            Some(preset),
+        );
+        assert_eq!(config.telemetry_url, Some("https://k@h/glitchtip/3".into()));
+    }
+
+    #[test]
+    fn saved_empty_url_wins_over_preset() {
+        // The form sends `null` while the field is untouched and `""` once the
+        // user has cleared it: only `None` falls back to the preset.
+        let saved = AppConfig {
+            telemetry_url: Some(String::new()),
+            ..AppConfig::default()
+        };
+        let preset = AppConfig {
+            telemetry_url: Some("a".into()),
+            ..AppConfig::default()
+        };
+        assert_eq!(effective_telemetry_url(&saved, Some(&preset)), "");
+    }
+
+    #[test]
+    fn telemetry_defaults_are_off() {
+        let config = AppConfig::default();
+        assert_eq!(config.telemetry_url, None);
+        assert!(!config.telemetry_errors);
+        assert!(!config.telemetry_extended);
+        assert!(!config.telemetry_asked);
     }
 
     #[test]

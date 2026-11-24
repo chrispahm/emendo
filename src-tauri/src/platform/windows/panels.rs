@@ -107,6 +107,7 @@ pub fn make_overlay_panel(window: *mut c_void) {
     let window = HWND(window);
     if !unsafe { SetWindowSubclass(window, Some(panel_proc), SUBCLASS_ID, 0) }.as_bool() {
         log!("[emendo] panel-subclass-failed");
+        crate::telemetry::error("adapter", crate::telemetry::class::OTHER, &[("site", serde_json::json!("panel-subclass-failed"))]);
     }
     set_ex_style(window, (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0, 0);
 }

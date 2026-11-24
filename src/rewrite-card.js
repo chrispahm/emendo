@@ -1,8 +1,9 @@
 import { emitTo, invoke } from "./bridge.js";
 import { getLanguage, t } from "./i18n.js";
-import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, defaultTarget, fillLanguage, fixPlan, improveSelection, needsLanguage, wordDiff } from "./rewrite.js";
+import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, defaultTarget, fillLanguage, fixPlan, improveSelection, needsLanguage, rewriteOutcome, wordDiff } from "./rewrite.js";
 import { fitExpandedCard, overlay, renderOverlayState, setOverlayExpanded } from "./overlay.js";
 import { app, state } from "./state.js";
+import { report, reportFailure } from "./telemetry.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 
 /* ---------- Rewrite card at the selection ----------
@@ -21,6 +22,45 @@ let nextRewriteId = 1_000_000_000;
 
 const rewriteModes = () => state.overlay?.rewrite?.modes || [];
 const sameSelection = (a, b) => a && b && a.start === b.start && a.end === b.end && a.text === b.text;
+
+/**
+ * The output currently shown: one record per ready output of the current
+ * mode, opened the first time renderRewriteCard renders it. Improve recomputed
+ * as more checks come in keeps its record — the text is updated in place, not
+ * a new output. `events` starts with "shown".
+ */
+function trackReadyOutput(rw, view) {
+  const mode = rw.revision ? "revision" : rw.tab;
+  const input = view.kind === "improve" ? rw.selection.text : view.before;
+  if (rw.outcome?.mode === mode) {
+    if (rw.outcome.output !== view.text) rw.outcome.output = view.text;
+    return;
+  }
+  rw.outcome = { mode, input, output: view.text, events: ["shown"] };
+}
+
+/**
+ * Sends the shown output's record as a `rewrite-outcome`, at most once, then
+ * drops it. The decision is made at report time: extended telemetry must be
+ * on for the event to leave. The outcome is `null` when nothing was shown,
+ * and a `null` outcome is never sent.
+ */
+function reportOutcome(rw) {
+  const record = rw.outcome;
+  rw.outcome = null;
+  if (!record) return;
+  const outcome = rewriteOutcome(record.events);
+  if (!outcome) return;
+  if (!state.overlay?.telemetryExtended) return;
+  report("rewrite-outcome", { mode: record.mode, input: record.input, context: null, output: record.output, outcome });
+}
+
+/** Pushes `event` into the shown output's record and reports it. */
+function reportOutcomeWith(rw, event) {
+  if (!rw.outcome) return;
+  rw.outcome.events.push(event);
+  reportOutcome(rw);
+}
 
 export async function openSelectionCard(hover) {
   const selection = state.overlay?.selection;
@@ -43,6 +83,9 @@ export async function openSelectionCard(hover) {
     applying: false,
     error: null,
     copied: false,
+    // Record of the output currently shown (see trackReadyOutput), null when
+    // nothing was shown for this session or the record was reported.
+    outcome: null,
   };
   renderOverlayState();
   if (overlay.expanded) await fitExpandedCard({ force: true });
@@ -54,6 +97,7 @@ export async function openSelectionCard(hover) {
 export function endRewrite() {
   const rw = overlay.rw;
   if (!rw) return;
+  reportOutcomeWith(rw, "closed");
   cancelRewrite();
   if (rw.revising) void invoke("set_overlay_focus", { focus: false });
   overlay.rw = null;
@@ -234,6 +278,8 @@ export function renderRewriteCard(card) {
       </div>`;
   }
   const view = rewriteView(rw);
+  const ready = view.kind === "improve" || (view.kind === "model" && !view.streaming);
+  if (ready) trackReadyOutput(rw, view);
   const modes = rewriteModes();
   const mode = currentMode(rw);
   const defaultAction = state.overlay?.rewrite?.defaultAction || IMPROVE;
@@ -245,7 +291,6 @@ export function renderRewriteCard(card) {
   form.querySelector(".rw-send").title = t("rewrite.revise.send");
   if (signature === overlay.renderedSignature) return;
   overlay.renderedSignature = signature;
-  const ready = view.kind === "improve" || (view.kind === "model" && !view.streaming);
   const insert = !rw.revision && mode && needsLanguage(mode.prompt);
   const tabs = [{ id: IMPROVE, name: t("rewrite.improve") }, ...modes];
   card.querySelector(".rw-main").innerHTML = `
@@ -293,6 +338,7 @@ function fitTabs(card, rw) {
 function switchTab(tab) {
   const rw = overlay.rw;
   if (!rw || (rw.tab === tab && !rw.revision)) return;
+  reportOutcomeWith(rw, "retried");
   cancelRewrite();
   rw.tab = tab;
   rw.revision = null;
@@ -321,16 +367,21 @@ export function onRewriteClick(button) {
       const view = rewriteView(rw);
       invoke("copy_text", { text: view.text }).then(() => {
         rw.copied = true;
+        if (rw.outcome) rw.outcome.events.push("copied");
         refreshRewriteCard();
         setTimeout(() => {
           rw.copied = false;
           if (overlay.rw === rw) refreshRewriteCard();
         }, 1500);
-      }).catch((error) => console.warn("[emendo] copy failed", error));
+      }).catch((error) => {
+        console.warn("[emendo] copy failed", error);
+        reportFailure("copy", error);
+      });
       break;
     }
     case "again":
     case "retry":
+      if (button.dataset.action === "again") reportOutcomeWith(rw, "retried");
       if (rw.revision) requestRewrite(REVISION, rw.results.get(REVISION)?.base ?? rw.selection.text, rw.revision.instruction, button.dataset.action === "again");
       else requestModeResult({ fresh: button.dataset.action === "again" });
       break;
@@ -344,13 +395,20 @@ export function onRewriteChange(event) {
   if (select.dataset.action === "more" && select.value) switchTab(select.value);
   if (select.dataset.action === "language") {
     rw.language = select.value;
-    void invoke("update_rewrite_settings", { translateLanguage: select.value }).catch((error) => console.warn("[emendo] saving the language failed", error));
+    void invoke("update_rewrite_settings", { translateLanguage: select.value }).catch((error) => {
+      console.warn("[emendo] saving the language failed", error);
+      reportFailure("update-rewrite-settings", error);
+    });
     if (state.overlay.rewrite) state.overlay.rewrite.translateLanguage = select.value;
+    reportOutcomeWith(rw, "retried");
     refreshRewriteCard();
     requestModeResult();
   }
   if (select.dataset.action === "default") {
-    void invoke("update_rewrite_settings", { defaultAction: select.value }).catch((error) => console.warn("[emendo] saving the default action failed", error));
+    void invoke("update_rewrite_settings", { defaultAction: select.value }).catch((error) => {
+      console.warn("[emendo] saving the default action failed", error);
+      reportFailure("update-rewrite-settings", error);
+    });
     if (state.overlay.rewrite) state.overlay.rewrite.defaultAction = select.value;
     refreshRewriteCard();
   }
@@ -368,7 +426,10 @@ function openRevision() {
 export function closeRevision() {
   const rw = overlay.rw;
   if (!rw) return;
-  if (rw.revision) cancelRewrite();
+  if (rw.revision) {
+    reportOutcomeWith(rw, "closed");
+    cancelRewrite();
+  }
   rw.revising = false;
   rw.revision = null;
   rw.results.delete(REVISION);
@@ -387,6 +448,7 @@ export function submitRevision() {
   const base = view.kind === "improve" || view.kind === "model" ? view.text : rw.selection.text;
   if (base.length > REWRITE_LIMIT) return;
   input.value = "";
+  reportOutcomeWith(rw, "retried");
   rw.revision = { instruction };
   requestRewrite(REVISION, base, instruction, false);
 }
@@ -421,6 +483,7 @@ async function acceptRewrite() {
     }
   } catch (error) {
     console.warn("[emendo] applying the rewrite failed", error);
+    reportFailure("apply-rewrite", error);
     rw.applying = false;
     rw.error = t("rewrite.apply_failed", { error: diagnosticError(error) });
     // What the card shows no longer matches the text: nothing to accept again.
@@ -428,5 +491,6 @@ async function acceptRewrite() {
     refreshRewriteCard();
     return;
   }
+  reportOutcomeWith(rw, "applied");
   closeSelectionCard();
 }

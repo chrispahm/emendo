@@ -5,6 +5,8 @@ export const app = document.querySelector("#app");
 
 export const state = {
   config: null,
+  // What get_telemetry_info reports: this install's ID and the URL reports go to.
+  telemetry: null,
   accessibility: false,
   latestField: null,
   overlay: null,

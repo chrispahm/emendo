@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, improveTarget, isRewritable, wordDiff } from "./rewrite.js";
+import { applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, improveTarget, isRewritable, rewriteOutcome, wordDiff } from "./rewrite.js";
 
 const TEXT = "Ich habe das gestern gemacht weil ich zeit hatte. Das Ergebniss war gut.";
 const issue = (start, end, replacement, extra = {}) => ({ segmentStart: 100, segmentText: TEXT, start, end, replacement, ...extra });
@@ -83,4 +83,18 @@ test("the improve shortcut works on the selection, else on the caret's paragraph
   assert.equal(improveTarget({ selection: { start: 0, end: 30_000 }, selectedText: null, paragraph }), null);
   assert.equal(improveTarget({ paragraph: { start: 0, text: "  \n" } }), null);
   assert.equal(improveTarget(null), null);
+});
+
+test("rewrite outcome ranks applied, then copied, then retried, then closed", () => {
+  assert.equal(rewriteOutcome(["shown", "copied", "closed"]), "copied");
+  assert.equal(rewriteOutcome(["shown", "closed"]), "closed");
+  assert.equal(rewriteOutcome(["shown", "applied"]), "applied");
+  assert.equal(rewriteOutcome(["shown", "retried"]), "retried");
+  assert.equal(rewriteOutcome(["shown", "copied", "retried"]), "copied");
+  assert.equal(rewriteOutcome(["shown", "copied", "applied"]), "applied");
+});
+
+test("rewrite outcome is null when nothing was shown", () => {
+  assert.equal(rewriteOutcome(["closed"]), null);
+  assert.equal(rewriteOutcome([]), null);
 });

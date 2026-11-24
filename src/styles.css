@@ -193,6 +193,33 @@ input[type="checkbox"][role="switch"]:checked::after { transform: translateX(12p
 .remove { justify-self: start; border: 0; padding: 2px 0; color: var(--danger); background: transparent; font-size: var(--fs-small); }
 .remove:hover { text-decoration: underline; }
 
+/* ---------- Telemetry group and consent dialog ----------
+   The telemetry group is ordinary rows in the Diagnose page; the dialog is
+   the one-time question, modal over the settings window. */
+details.privacy-details { display: block; padding: 0; }
+details.privacy-details > summary { display: flex; align-items: center; gap: 8px; cursor: pointer; list-style: none; padding: 8px 12px; color: var(--text-secondary); font-size: var(--fs-small); user-select: none; }
+details.privacy-details > summary::-webkit-details-marker { display: none; }
+details.privacy-details > summary::before { content: "▸"; color: var(--text-tertiary); transition: transform .15s ease-out; }
+details.privacy-details[open] > summary::before { transform: rotate(90deg); }
+details.privacy-details .privacy-notice { border-top: 0.5px solid var(--separator); }
+.privacy-notice { padding: 0 12px 10px; color: var(--text-secondary); font-size: var(--fs-small); line-height: 1.5; }
+.privacy-notice p { margin: 0 0 8px; }
+.privacy-notice p:last-child { margin-bottom: 0; }
+.privacy-notice[hidden] { display: none; }
+
+dialog.consent-dialog { width: 440px; max-height: 80vh; overflow-y: auto; margin: auto; box-sizing: border-box; border: 0.5px solid var(--separator); border-radius: var(--radius-group); padding: 18px 20px; color: var(--text); background: var(--group-bg); box-shadow: 0 12px 40px var(--shadow-color); }
+dialog.consent-dialog::backdrop { background: rgba(0, 0, 0, .3); }
+.consent-title { margin: 0 0 12px; font-size: var(--fs-title); font-weight: 600; letter-spacing: -.01em; }
+.consent-row { display: flex; align-items: center; gap: 12px; padding: 8px 0; }
+.consent-row + .consent-row { border-top: 0.5px solid var(--separator); }
+.consent-row-text { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.consent-row-label { font-size: var(--fs-body); }
+.consent-row-hint { color: var(--text-secondary); font-size: var(--fs-small); line-height: 1.4; }
+.consent-privacy-toggle { display: block; width: 100%; margin-top: 4px; border: 0; padding: 6px 0; color: var(--accent-text); background: transparent; text-align: left; font-size: var(--fs-small); }
+.consent-privacy-toggle:hover { text-decoration: underline; }
+dialog.consent-dialog .privacy-notice { margin-top: 2px; padding: 8px 12px; border: 0.5px solid var(--separator); border-radius: var(--radius-control); background: var(--control-bg); }
+.consent-buttons { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+
 /* ---------- Suggestion card ----------
    Geometry mirrors the constants in src-tauri/src/lib.rs (WINDOW_PAD,
    CARD_WIDTH, CARD_MAX_HEIGHT). The card opens next to an underlined word;
