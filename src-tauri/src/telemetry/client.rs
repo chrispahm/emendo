@@ -135,7 +135,8 @@ fn scrub_extra(extra: &mut Map<String, serde_json::Value>) {
 
 /// The single gate, applied by `before_send` to every event (SDK-captured
 /// panics included): the consent filter, the error rate limit, the privacy
-/// scrub, and the no-host/no-IP rule.
+/// scrub, the no-host/no-IP rule, and the install ID as the last part of
+/// every fingerprint.
 fn gate_and_scrub(mut event: Event<'static>) -> Option<Event<'static>> {
     let class = match event.tags.get("kind").map(String::as_str) {
         Some("deletion-request") => EventClass::DeletionRequest,
@@ -185,6 +186,20 @@ fn gate_and_scrub(mut event: Event<'static>) -> Option<Event<'static>> {
     event.server_name = None;
     if let Some(user) = &mut event.user {
         user.ip_address = None;
+    }
+    // Every event of one install must stay in issues of that install alone:
+    // deleting an install's issues (by its user.id tag) then deletes its
+    // events and no other install's. The install ID is the last part of
+    // every fingerprint; an event without one of its own gets the SDK
+    // default marker first. With an empty install ID nothing is appended.
+    let install_id = install_id_slot().clone().unwrap_or_default();
+    if !install_id.trim().is_empty() {
+        let mut parts: Vec<Cow<'static, str>> = event.fingerprint.iter().cloned().collect();
+        if parts.is_empty() {
+            parts.push(Cow::Owned("{{ default }}".to_string()));
+        }
+        parts.push(Cow::Owned(install_id));
+        event.fingerprint = Cow::Owned(parts);
     }
     Some(event)
 }
@@ -464,8 +479,8 @@ mod tests {
         assert!(last_three[2].ends_with("[emendo] the third line"), "last 3: {last_three:?}");
         assert_eq!(
             event.fingerprint.iter().map(|part| part.as_ref()).collect::<Vec<_>>(),
-            vec!["model-request", "timeout"],
-            "the fingerprint is kind and class"
+            vec!["model-request", "timeout", "test-install-id"],
+            "the fingerprint is kind and class, the install ID last"
         );
         let user = event.user.as_ref().expect("the event carries a user");
         assert_eq!(user.id.as_deref(), Some("test-install-id"));
@@ -536,6 +551,23 @@ mod tests {
         });
         assert_eq!(events.len(), 1, "the panic must be captured: {events:?}");
         assert_eq!(events[0].level, Level::Fatal, "a panic is fatal");
+    }
+
+    #[test]
+    fn sdk_event_without_a_fingerprint_gets_the_default_and_the_install_id() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            let _ = std::panic::catch_unwind(|| panic!("boom"));
+        });
+        assert_eq!(events.len(), 1, "the panic must be captured: {events:?}");
+        assert_eq!(
+            events[0].fingerprint.iter().map(|part| part.as_ref()).collect::<Vec<_>>(),
+            vec!["{{ default }}", "test-install-id"],
+            "an event without a fingerprint of its own gets the default and the install ID"
+        );
     }
 
     #[test]
@@ -736,8 +768,8 @@ mod tests {
         // different JS errors become different issues.
         assert_eq!(
             event.fingerprint.iter().map(|part| part.as_ref()).collect::<Vec<_>>(),
-            vec!["webview-error", "TypeError"],
-            "the fingerprint is the kind and the error's name"
+            vec!["webview-error", "TypeError", "test-install-id"],
+            "the fingerprint is the kind and the error's name, the install ID last"
         );
         let text = format!("{event:?}");
         assert!(
@@ -771,8 +803,8 @@ mod tests {
         assert_eq!(event.extra.get("window").and_then(|v| v.as_str()), Some("overlay"));
         assert_eq!(
             event.fingerprint.iter().map(|part| part.as_ref()).collect::<Vec<_>>(),
-            vec!["webview-failure", "timeout"],
-            "the fingerprint is the kind and the class"
+            vec!["webview-failure", "timeout", "test-install-id"],
+            "the fingerprint is the kind and the class, the install ID last"
         );
         assert!(!format!("{event:?}").contains("Geheimer"));
         // Words that do not match (spaces, over 60 characters) are dropped,
@@ -790,8 +822,8 @@ mod tests {
         assert!(event.extra.get("class").is_none(), "an invalid word is dropped: {event:?}");
         assert_eq!(
             event.fingerprint.iter().map(|part| part.as_ref()).collect::<Vec<_>>(),
-            vec!["webview-failure", "other"],
-            "without a valid class or name the class is other"
+            vec!["webview-failure", "other", "test-install-id"],
+            "without a valid class or name the class is other, the install ID last"
         );
     }
 
