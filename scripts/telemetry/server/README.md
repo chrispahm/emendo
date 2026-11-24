@@ -126,7 +126,8 @@ wenn die Anwenderin oder der Anwender den jeweiligen Schalter aktiviert hat.
 ## Backup und Restore
 
 ```bash
-docker compose exec postgres pg_dump -U postgres glitchtip > /srv/glitchtip/backup-$(date +%F).sql
+# -T: kein TTY, sonst könnten CR/LF-Zeilenendungen in den Dump geraten
+docker compose exec -T postgres pg_dump -U postgres glitchtip > /srv/glitchtip/backup-$(date +%F).sql
 ```
 
 Restore (zuerst den App-Container stoppen, damit während des Restore nichts
@@ -198,3 +199,7 @@ Die lokale Log-Datei von Emendo liegt bei:
 | `postgres` | `postgres:18` | Datenbank (`max_locks_per_transaction=512`), Daten in `/srv/glitchtip/postgres` |
 | `redis` | `valkey/valkey:9` | Warteschlange und Cache, Daten in `/srv/glitchtip/redis` |
 | `web` | `glitchtip/glitchtip:6` | `SERVER_ROLE=all_in_one`; nur `127.0.0.1:8000` |
+
+Die Postgres-18-Images speichern ihre Daten in `/var/lib/postgresql/18/docker`,
+nicht mehr in `/var/lib/postgresql/data` wie in älteren Anleitungen; deshalb
+bindet `compose.yml` das Host-Verzeichnis an `/var/lib/postgresql` ein.

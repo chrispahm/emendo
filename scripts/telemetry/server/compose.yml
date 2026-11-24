@@ -19,7 +19,10 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: glitchtip
     volumes:
-      - /srv/glitchtip/postgres:/var/lib/postgresql/data
+      # Since postgres:18 the image keeps its data in /var/lib/postgresql/18/docker,
+      # so the host dir mounts at /var/lib/postgresql (mounting
+      # /var/lib/postgresql/data would make a fresh database exit with an error):
+      - /srv/glitchtip/postgres:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -d glitchtip"]
       interval: 5s
