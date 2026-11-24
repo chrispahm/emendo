@@ -1,6 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createSaveQueue, detectOs, listForSave, mergeWords, needsCacheReset, readableOn, textOnAccent, validateField } from "./settings-model.js";
+import { createSaveQueue, detectOs, listForSave, mergeWords, needsCacheReset, readableOn, textOnAccent, telemetryUrlToSave, validateField } from "./settings-model.js";
+
+test("telemetry url stays null until edited", () => {
+  assert.equal(telemetryUrlToSave(false, "x"), null);
+  assert.equal(telemetryUrlToSave(true, ""), "");
+  assert.equal(telemetryUrlToSave(true, "https://k@h/glitchtip/1"), "https://k@h/glitchtip/1");
+  assert.equal(telemetryUrlToSave(false, "x", "https://k@h/glitchtip/2"), "https://k@h/glitchtip/2");
+  assert.equal(telemetryUrlToSave(true, "  https://k@h/glitchtip/3  "), "https://k@h/glitchtip/3");
+});
 
 test("detectOs reads the user agent and honours the override", () => {
   assert.equal(detectOs("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"), "macos");

@@ -88,6 +88,15 @@ export function createSaveQueue(save) {
   };
 }
 
+/**
+ * The telemetry URL to save: while the field is untouched the saved value is
+ * kept (null: the preset's value applies at every start); once the user has
+ * edited it, the edited value is saved — even an empty one.
+ */
+export function telemetryUrlToSave(edited, value, saved = null) {
+  return edited ? value.trim() : saved;
+}
+
 /** Whether cached results are stale: the prompts or the LanguageTool setup changed. */
 export function needsCacheReset(before, after) {
   return before.prompt !== after.prompt || before.languagetool !== after.languagetool;

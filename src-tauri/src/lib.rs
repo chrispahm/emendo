@@ -1266,12 +1266,28 @@ fn effective_telemetry_url(saved: &AppConfig, preset: Option<&AppConfig>) -> Str
 
 /// The saved settings; without them the preset, else the built-in defaults.
 fn load_config(app: &AppHandle) -> AppConfig {
-    config_path(app)
+    let saved = config_path(app)
         .ok()
-        .and_then(|path| fs::read_to_string(path).ok())
-        .and_then(|json| serde_json::from_str(&json).ok())
-        .or_else(|| parse_preset(PRESET))
-        .unwrap_or_default()
+        .and_then(|path| fs::read_to_string(path).ok());
+    initial_config(saved.as_deref(), parse_preset(PRESET))
+}
+
+/// The configuration the app starts with: the saved settings when there is a
+/// readable, valid one; otherwise the preset — with the telemetry URL unset,
+/// so the first save does not pin the preset's URL (the effective URL still
+/// comes from the preset through `effective_telemetry_url`). A preset-free
+/// fallback is the built-in defaults.
+fn initial_config(saved_json: Option<&str>, preset: Option<AppConfig>) -> AppConfig {
+    if let Some(config) = saved_json.and_then(|json| serde_json::from_str(json).ok()) {
+        return config;
+    }
+    match preset {
+        Some(mut config) => {
+            config.telemetry_url = None;
+            config
+        }
+        None => AppConfig::default(),
+    }
 }
 
 #[tauri::command]
@@ -1355,6 +1371,8 @@ fn save_config(
     telemetry::set_tag("languagetool", &languagetool_fingerprint_of(&config));
     telemetry::set_tag("model", &config.model);
     telemetry::set_tag("prompt", &prompt_fingerprint_of(&config));
+    // The disabled tray item mirrors the extended switch.
+    sync_telemetry_tray_item(&app);
     Ok(config)
 }
 
@@ -1404,6 +1422,17 @@ fn get_telemetry_info(app: AppHandle, state: State<'_, AppState>) -> TelemetryIn
             }
         },
         url: effective_telemetry_url(&saved, parse_preset(PRESET).as_ref()),
+    }
+}
+
+/// Sends the erasure request: install ID only, no switch of its own. An error
+/// when it was not sent (the URL is empty or the event could not go out).
+#[tauri::command]
+fn request_deletion() -> Result<(), String> {
+    if telemetry::deletion_request() {
+        Ok(())
+    } else {
+        Err(t("telemetry.deletion.failed"))
     }
 }
 
@@ -1583,6 +1612,7 @@ fn apply_language(app: &AppHandle, setting: &str) {
         let _ = tray.pause.set_text(t(if paused { "tray.resume" } else { "tray.pause" }));
         let _ = tray.settings.set_text(t("tray.settings"));
         let _ = tray.quit.set_text(t("tray.quit"));
+        sync_telemetry_tray_item(app);
         let status = tray.app.lock().ok().and_then(|current| current.clone());
         update_app_items(app, status);
     }
@@ -3018,6 +3048,12 @@ struct Tray {
     app: Mutex<Option<platform::AppStatus>>,
     settings: MenuItem<Wry>,
     quit: MenuItem<Wry>,
+    /// The menu the items live in: the telemetry item is inserted into, and
+    /// removed again, at runtime.
+    menu: Menu<Wry>,
+    /// The disabled "Extended telemetry on" item, present while the extended
+    /// switch is on (`None` otherwise).
+    telemetry: Mutex<Option<MenuItem<Wry>>>,
 }
 
 const SNOOZE_SECONDS: u64 = 60 * 60;
@@ -3288,6 +3324,52 @@ fn show_settings(app: &AppHandle) {
     }
 }
 
+/// Creates the disabled "Extended telemetry on" item and inserts it into
+/// `menu` right after the status item (index 0). Never fails the caller.
+fn insert_telemetry_item(app: &AppHandle, menu: &Menu<Wry>) -> Option<MenuItem<Wry>> {
+    let item = match MenuItem::with_id(app, "telemetry", t("tray.telemetry_extended"), false, None::<&str>) {
+        Ok(item) => item,
+        Err(error) => {
+            log!("[emendo] tray-telemetry-item-failed error={}", telemetry::scrub::short_error(&error));
+            return None;
+        }
+    };
+    if let Err(error) = menu.insert(&item, 1) {
+        log!("[emendo] tray-telemetry-item-failed error={}", telemetry::scrub::short_error(&error));
+        return None;
+    }
+    Some(item)
+}
+
+/// Shows or hides the disabled `telemetry` item to match the config, right
+/// after the status item. Idempotent: added only when absent, removed only
+/// when present, and its text refreshed on every call. Never fails the
+/// caller: a tray item must not keep the save from succeeding.
+fn sync_telemetry_tray_item(app: &AppHandle) {
+    let Some(tray) = app.try_state::<Tray>() else { return };
+    let extended = app
+        .state::<AppState>()
+        .config
+        .lock()
+        .map(|config| config.telemetry_extended)
+        .unwrap_or(false);
+    let mut slot = tray.telemetry.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    match (extended, slot.take()) {
+        (true, None) => *slot = insert_telemetry_item(app, &tray.menu),
+        (true, Some(item)) => {
+            let _ = item.set_text(t("tray.telemetry_extended"));
+            *slot = Some(item);
+        }
+        (false, Some(item)) => {
+            if let Err(error) = tray.menu.remove(&item) {
+                log!("[emendo] tray-telemetry-item-failed error={}", telemetry::scrub::short_error(&error));
+            }
+            *slot = None;
+        }
+        (false, None) => {}
+    }
+}
+
 fn build_tray(app: &tauri::App) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", t("tray.starting"), false, None::<&str>)?;
     let check_document = MenuItem::with_id(app, "check_document", t("tray.check_document"), false, None::<&str>)?;
@@ -3314,6 +3396,19 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             &quit,
         ],
     )?;
+    // While the extended switch is on the menu shows the disabled
+    // "Extended telemetry on" item right after the status item.
+    let telemetry_item = if app
+        .state::<AppState>()
+        .config
+        .lock()
+        .map(|config| config.telemetry_extended)
+        .unwrap_or(false)
+    {
+        insert_telemetry_item(app.handle(), &menu)
+    } else {
+        None
+    };
     // The template image is black and only macOS tints it; Windows gets it
     // drawn in the taskbar's colour.
     let icon = drawn_tray_icon(&tray_icon_image(), None).unwrap_or_else(tray_icon_image);
@@ -3361,6 +3456,8 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         app: Mutex::new(None),
         settings,
         quit,
+        menu,
+        telemetry: Mutex::new(telemetry_item),
     });
     Ok(())
 }
@@ -3698,6 +3795,7 @@ pub fn run() {
             get_config,
             save_config,
             get_telemetry_info,
+            request_deletion,
             report_event,
             telemetry_flushed,
             get_language,
@@ -3804,6 +3902,14 @@ pub fn run() {
                 );
             }
             title_settings_window(app.handle());
+            // The one-time consent question: with an effective URL and no
+            // answer yet, the settings window shows itself and the frontend
+            // opens the dialog.
+            let ask_consent = {
+                let preset = parse_preset(PRESET);
+                !effective_telemetry_url(&config, preset.as_ref()).trim().is_empty()
+                    && !config.telemetry_asked
+            };
             apply_start_at_login(config.start_at_login);
             check_for_update(app.handle().clone());
             log!(
@@ -3876,6 +3982,12 @@ pub fn run() {
             // Without Accessibility access nothing works; show the settings,
             // which explain how to grant it.
             if !platform::accessibility_status() {
+                show_settings(app.handle());
+            }
+            // The one-time consent question: ask when the effective URL is
+            // non-empty and the user has never answered. The frontend opens
+            // the dialog itself.
+            if ask_consent {
                 show_settings(app.handle());
             }
             let handle = app.handle().clone();
@@ -4041,6 +4153,47 @@ mod tests {
         assert_eq!(saved.telemetry_url, None);
         assert_eq!(effective_telemetry_url(&saved, Some(&preset)), "a");
         assert_eq!(effective_telemetry_url(&saved, None), "", "without a preset the URL stays empty");
+    }
+
+    #[test]
+    fn initial_config_without_saved_file_uses_preset_without_pinning_its_url() {
+        // A fresh install (or an unreadable/broken settings.json) starts from
+        // the preset, whose telemetry URL must stay unset: the form shows it,
+        // and the first save must not pin it.
+        let preset = AppConfig {
+            telemetry_url: Some("https://k@h/glitchtip/1".into()),
+            ..AppConfig::default()
+        };
+        for saved_json in [None, Some("{not json")] {
+            let config = initial_config(saved_json, Some(preset.clone()));
+            assert_eq!(config.telemetry_url, None, "saved_json={saved_json:?}");
+            assert_eq!(
+                effective_telemetry_url(&config, Some(&preset)),
+                "https://k@h/glitchtip/1",
+                "saved_json={saved_json:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn initial_config_keeps_the_saved_settings_as_they_are() {
+        // The saved file wins over the preset and is kept as it is — even a
+        // saved empty URL (the user cleared it: the preset stays out).
+        let preset = AppConfig {
+            telemetry_url: Some("https://k@h/glitchtip/2".into()),
+            ..AppConfig::default()
+        };
+        let config = initial_config(
+            Some(r#"{"base_url":"http://llm:8000/v1","model":"m","telemetry_url":""}"#),
+            Some(preset.clone()),
+        );
+        assert_eq!(config.telemetry_url, Some(String::new()));
+        assert_eq!(effective_telemetry_url(&config, Some(&preset)), "");
+        let config = initial_config(
+            Some(r#"{"base_url":"http://llm:8000/v1","model":"m","telemetry_url":"https://k@h/glitchtip/3"}"#),
+            Some(preset),
+        );
+        assert_eq!(config.telemetry_url, Some("https://k@h/glitchtip/3".into()));
     }
 
     #[test]

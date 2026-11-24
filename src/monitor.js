@@ -353,6 +353,11 @@ export async function initMain() {
   await Promise.all(listeners);
   await loadLanguage();
   state.config = await invoke("get_config");
+  try {
+    state.telemetry = await invoke("get_telemetry_info");
+  } catch (error) {
+    console.warn("[emendo] loading the telemetry info failed", error);
+  }
   syncOutcomeTracker();
   checker.setDictionary(state.config.dictionary || []);
   state.accessibility = await invoke("get_accessibility_status");
