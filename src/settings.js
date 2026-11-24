@@ -1,7 +1,7 @@
 import { emitTo, invoke } from "./bridge.js";
 import { languageName, languages, setLanguage, t, translate } from "./i18n.js";
 import { IMPROVE } from "./rewrite.js";
-import { checker, refreshFingerprint } from "./monitor.js";
+import { checker, refreshFingerprint, syncOutcomeTracker } from "./monitor.js";
 import { app, state } from "./state.js";
 import { createSaveQueue, listForSave, mergeWords, needsCacheReset, validateField } from "./settings-model.js";
 import { formatShortcut, heldModifiers, recordShortcut } from "./shortcut.js";
@@ -715,6 +715,8 @@ export async function scheduleSave() {
   try {
     const saved = await saveQueue.push(config);
     state.config = saved;
+    // The extended switch saved with the form creates or drops the tracker.
+    syncOutcomeTracker();
     addedWords = addedWords.filter((word) => !(saved.dictionary || []).includes(word));
     renderDictionary();
     // New modes got their ids: offer them as the default action.

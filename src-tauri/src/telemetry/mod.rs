@@ -12,4 +12,4 @@ pub mod scrub;
 #[cfg(test)]
 pub(crate) static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-pub use client::{configure, deletion_request, error, error_with_breadcrumbs, extended, set_tag, warning};
+pub use client::{configure, deletion_request, error, error_with_breadcrumbs, extended, flush, set_tag, warning};

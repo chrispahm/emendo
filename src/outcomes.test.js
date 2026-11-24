@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { hash } from "./segments.js";
-import { createOutcomeTracker, identityOf } from "./outcomes.js";
+import { createOutcomeTracker, identityOf, outcomeIssue } from "./outcomes.js";
 
 const SEGMENT = "Der Chat kann jetzt selbst nachschauen.";
 const issue = (over = {}) => ({
@@ -235,4 +235,43 @@ test("a throwing report is swallowed and the record is closed anyway", () => {
   tracker.observe({ fieldKey: "a", issues: [], hasSegment: () => false });
   tracker.flush();
   assert.equal(calls.length, 0, "no second attempt for a closed record");
+});
+
+test("outcomeIssue maps the view's source and verdict to the tracker's words", () => {
+  const view = (over = {}) => ({
+    segmentText: SEGMENT,
+    segmentStart: 10,
+    start: 4,
+    end: 13,
+    replacement: "Kann",
+    ...over,
+  });
+  // A finding of the model: "llm", no verdict, no rule.
+  assert.deepEqual(outcomeIssue(view({ category: "spelling" })), {
+    segmentText: SEGMENT,
+    segmentStart: 10,
+    start: 4,
+    end: 13,
+    replacement: "Kann",
+    category: "spelling",
+    source: "llm",
+    rule: undefined,
+    verdict: null,
+    context: null,
+    app: null,
+  });
+  // A LanguageTool finding: "lt", with its rule and the stamped verdict.
+  const lt = outcomeIssue(view({ source: "languagetool", rule: "TYPO", verdict: "kept" }));
+  assert.equal(lt.source, "lt");
+  assert.equal(lt.rule, "TYPO");
+  assert.equal(lt.verdict, "kept");
+  // Still awaiting the model's verdict: "pending"…
+  assert.equal(
+    outcomeIssue(view({ source: "languagetool", rule: "TYPO", unverified: true, verdict: "pending" })).verdict,
+    "pending",
+  );
+  // …and without any verdict (verification failed): "unjudged".
+  assert.equal(outcomeIssue(view({ source: "languagetool", rule: "TYPO" })).verdict, "unjudged");
+  // The card and the main window compute the same identity.
+  assert.equal(identityOf(outcomeIssue(view({ source: "languagetool" }))), `${hash(SEGMENT)}:4:13:Kann:lt`);
 });

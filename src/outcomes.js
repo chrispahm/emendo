@@ -39,6 +39,36 @@ export function identityOf(issue) {
 }
 
 /**
+ * One issue the checker's `view()` shows, as the tracker knows it — the one
+ * mapping both windows use, so the card's events and the main window's
+ * `observe` agree on every identity. The source in the tracker's words
+ * ("languagetool" → "lt", the model's own "llm"), and the verdict in the
+ * tracker's words too: "pending" while the model has yet to judge a
+ * LanguageTool finding, "kept" or "unjudged" after, `null` for a finding of
+ * the model's own. `context` stays `null` (the context is not stored per
+ * issue) and `app` stays `null` (Rust sends the focused app on every event).
+ *
+ * @param {Object} viewIssue an issue as `view()` reports it
+ * @returns {Issue}
+ */
+export function outcomeIssue(viewIssue) {
+  const lt = viewIssue.source === "languagetool";
+  return {
+    segmentText: viewIssue.segmentText,
+    segmentStart: viewIssue.segmentStart,
+    start: viewIssue.start,
+    end: viewIssue.end,
+    replacement: viewIssue.replacement,
+    category: viewIssue.category,
+    source: lt ? "lt" : "llm",
+    rule: viewIssue.rule,
+    verdict: lt ? (viewIssue.unverified ? "pending" : viewIssue.verdict ?? "unjudged") : null,
+    context: null,
+    app: null,
+  };
+}
+
+/**
  * Tracks one open record per underlined suggestion and reports each
  * suggestion's one outcome.
  *

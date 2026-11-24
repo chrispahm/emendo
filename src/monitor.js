@@ -1,17 +1,37 @@
 import { invoke, listen } from "./bridge.js";
 import { createChecker } from "./checker.js";
 import { t } from "./i18n.js";
+import { createOutcomeTracker, outcomeIssue } from "./outcomes.js";
 import { IMPROVE, fixPlan, improveSelection, improveTarget, isRewritable } from "./rewrite.js";
 import { fieldSummary, isEditing, noteDictionary, onLanguageChanged, renderExcludedApps, renderSettings, setDiagnostic, updatePermissionUI } from "./settings.js";
 import { loadLanguage, state } from "./state.js";
-import { reportFailure } from "./telemetry.js";
+import { report, reportFailure } from "./telemetry.js";
 import { diagnosticError, timestamp } from "./ui.js";
 
 export const checker = createChecker({
   debounceMs: () => state.config?.debounce_ms || 450,
   onChange: schedulePublish,
   onCacheChange: scheduleCacheSave,
+  // One verify-verdict report per finding the model rejected; only while the
+  // outcome tracker exists (extended telemetry on).
+  onVerdicts: (rejected) => {
+    if (!state.outcomeTracker) return;
+    rejected.forEach((entry) => report("verify-verdict", entry));
+  },
 });
+
+/**
+ * The outcome tracker lives only while extended telemetry is on: it is
+ * created when the switch is on and no tracker exists yet, and dropped —
+ * open records discarded, nothing reported — when the switch is off.
+ */
+export function syncOutcomeTracker() {
+  if (state.config?.telemetry_extended) {
+    state.outcomeTracker ??= createOutcomeTracker({ report, now: Date.now });
+  } else {
+    state.outcomeTracker = null;
+  }
+}
 
 /** Persists results (debounced), so reopening a document costs no requests. */
 function scheduleCacheSave() {
@@ -105,6 +125,18 @@ async function publishOverlay() {
     invoke("set_selection_handle", { selection }).catch((error) => {
       console.warn("[emendo] set_selection_handle failed", error);
       reportFailure("set-selection-handle", error);
+    });
+  }
+  // The tracker keeps one open record per underlined suggestion: records
+  // close here when a suggestion leaves the field, and a new record opens
+  // for every new one. `field` and `view` are set when the function reaches
+  // this point (it returned early without them).
+  if (state.outcomeTracker) {
+    state.outcomeTracker.observe({
+      fieldKey: `${field.pid}:${field.window}:${field.role}`,
+      issues: view.issues.map(outcomeIssue),
+      hasSegment: checker.hasSegment,
+      segmentAt: checker.segmentAt,
     });
   }
 }
@@ -265,13 +297,38 @@ export async function initMain() {
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
     listen("rewrite-accepted", ({ payload }) => checker.accepted(payload.text)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
+    // The card closed a suggestion's life (applied, ignored, dictionary):
+    // resolve the record before the next observe could close it as
+    // edited or rechecked.
+    listen("issue-outcome", ({ payload }) => {
+      state.outcomeTracker?.resolve(payload.identity, payload.outcome);
+    }),
+    // The card showed a suggestion; `seen` only sets flags, so it may fire
+    // again when the explanation arrives.
+    listen("issue-seen", ({ payload }) => {
+      state.outcomeTracker?.seen(payload.identity, { explained: Boolean(payload.explained) });
+    }),
+    // The quit flush: report every record still open as unresolved, then
+    // signal Rust that the quit may go on to the Sentry flush. The signal
+    // must go out whether the flush did its work or not, so the quit does
+    // not wait out its 500 ms.
+    listen("telemetry-flush", async () => {
+      try {
+        state.outcomeTracker?.flush();
+      } finally {
+        invoke("telemetry_flushed").catch(() => {});
+      }
+    }),
     // Excluded apps changed from the menu bar, or a word was added to the
     // dictionary from a suggestion card.
     // The rewrite card's default action or target language changed there.
     listen("config-changed", ({ payload }) => {
-      const { excluded_apps, dictionary, default_action, translate_language } = payload;
+      // The payload is the full configuration: the parts the main window
+      // keeps in its own state are copied over, all the rest stays.
+      const { excluded_apps, dictionary, default_action, translate_language, telemetry_extended } = payload;
       const added = (dictionary || []).filter((word) => !(state.config.dictionary || []).includes(word));
-      state.config = { ...state.config, excluded_apps, dictionary, default_action, translate_language };
+      state.config = { ...state.config, excluded_apps, dictionary, default_action, translate_language, telemetry_extended };
+      syncOutcomeTracker();
       renderExcludedApps();
       noteDictionary(added);
       const select = document.querySelector("#default-action");
@@ -294,6 +351,7 @@ export async function initMain() {
   await Promise.all(listeners);
   await loadLanguage();
   state.config = await invoke("get_config");
+  syncOutcomeTracker();
   checker.setDictionary(state.config.dictionary || []);
   state.accessibility = await invoke("get_accessibility_status");
   renderSettings();

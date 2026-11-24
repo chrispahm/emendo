@@ -327,6 +327,15 @@ pub fn extended(kind: &str, data: serde_json::Value) {
     let _ = sentry::capture_event(event);
 }
 
+/// Drains the client's queue: the queued events are sent, waiting up to
+/// `timeout` at most. A no-op without a client (telemetry off or unparsable
+/// URL).
+pub fn flush(timeout: Duration) {
+    if let Some(client) = sentry::Hub::current().client() {
+        client.flush(Some(timeout));
+    }
+}
+
 /// Sends the erasure request: install ID only, no switch of its own. Returns
 /// whether it was sent.
 pub fn deletion_request() -> bool {

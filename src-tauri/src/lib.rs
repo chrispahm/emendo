@@ -3342,13 +3342,10 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
             "app_toggle" => toggle_front_app(app),
             "app_snooze" => snooze_front_app(app),
             "quit" => {
-                // A clean quit: no unexpected-exit report on the next start.
-                // A flush of pending telemetry belongs here (added in a
-                // follow-up task).
-                if let Ok(dir) = app.path().app_data_dir() {
-                    telemetry::marker::clean_exit(&dir);
-                }
-                app.exit(0)
+                // The main window flushes its tracker, then the flush thread
+                // (this one stays free) flushes the sentry queue, cleans up
+                // the exit marker, and exits.
+                quit_with_flush(app)
             }
             _ => {}
         })
@@ -3366,6 +3363,53 @@ fn build_tray(app: &tauri::App) -> tauri::Result<()> {
         quit,
     });
     Ok(())
+}
+
+/// The flush already in progress at quit, when there is one: the sender of
+/// the channel the flush thread waits on. A second "Quit" click sees it and
+/// is ignored.
+#[derive(Default)]
+struct QuitFlush(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+
+/// "Quit Emendo": the main window flushes its outcome tracker and answers
+/// with `telemetry_flushed`; this thread — the menu-bar event handler's thread
+/// stays free — waits for the answer with a 500 ms timeout, flushes the
+/// sentry queue with a second of grace, and then cleans up and exits.
+fn quit_with_flush(app: &AppHandle) {
+    let flush = app.state::<QuitFlush>();
+    let (sender, receiver) = std::sync::mpsc::channel::<()>();
+    {
+        let mut slot = flush.0.lock().expect("the quit-flush mutex is not poisoned");
+        if slot.is_some() {
+            // A flush is already pending: a second click is ignored.
+            return;
+        }
+        *slot = Some(sender);
+    }
+    let _ = app.emit_to("main", "telemetry-flush", ());
+    let handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = await_flush(&receiver, std::time::Duration::from_millis(500));
+        telemetry::flush(std::time::Duration::from_millis(1000));
+        if let Ok(dir) = handle.path().app_data_dir() {
+            telemetry::marker::clean_exit(&dir);
+        }
+        handle.exit(0)
+    });
+}
+
+/// Waits up to `timeout` for the flush signal; whether it arrived.
+fn await_flush(receiver: &std::sync::mpsc::Receiver<()>, timeout: std::time::Duration) -> bool {
+    receiver.recv_timeout(timeout).is_ok()
+}
+
+/// The main window's answer to `telemetry-flush`: its tracker has been
+/// flushed, so the flush thread may go on to the sentry queue.
+#[tauri::command]
+fn telemetry_flushed(state: State<'_, QuitFlush>) {
+    if let Some(sender) = state.0.lock().expect("the quit-flush mutex is not poisoned").take() {
+        let _ = sender.send(());
+    }
 }
 
 /// The focused field's document, as far as the menu bar cares.
@@ -3649,11 +3693,13 @@ pub fn run() {
             health: Mutex::new(Health::default()),
             shortcut_errors: Mutex::new(std::collections::HashMap::new()),
         })
+        .manage(QuitFlush::default())
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
             get_telemetry_info,
             report_event,
+            telemetry_flushed,
             get_language,
             set_language,
             add_to_dictionary,
@@ -3873,6 +3919,34 @@ mod eval;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn await_flush_is_true_as_soon_as_the_signal_arrives() {
+        let (sender, receiver) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            sender.send(()).expect("the receiver is still alive");
+        });
+        let start = std::time::Instant::now();
+        assert!(await_flush(&receiver, std::time::Duration::from_secs(5)));
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "the signal, not the timeout, woke the wait: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn await_flush_is_false_after_the_timeout_when_the_signal_never_comes() {
+        let (_sender, receiver) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        assert!(!await_flush(&receiver, std::time::Duration::from_millis(100)));
+        assert!(
+            start.elapsed() >= std::time::Duration::from_millis(90),
+            "the full timeout elapsed: {:?}",
+            start.elapsed()
+        );
+    }
 
     #[test]
     #[cfg(target_os = "macos")]
