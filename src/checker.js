@@ -16,6 +16,7 @@ import { settleFindings as settle } from "./findings.js";
 import { anchor, createVerdicts } from "./sentence-verdicts.js";
 import { capitalizesContinuation } from "./sentence-start.js";
 import { contextAround, contextFromSegments, hash, splitLong, splitSegments } from "./segments.js";
+import { wrongKey, wrongKeyOf } from "./wrong.js";
 
 /** Fields up to this length are checked completely without being asked. */
 const AUTO_CHECK_LIMIT = 10_000;
@@ -119,6 +120,9 @@ export function createChecker({
     const { sentence, start, end } = anchor(text, issue);
     return `${keyOf(sentence)}:${start}:${end}:${issue.replacement}`;
   };
+  // Suggestions the user marked as wrong ("Ist falsch"), kept across
+  // restarts: keys of `wrongKey`, which do not depend on server or prompts.
+  let wrongKeys = new Set();
   // Running requests: id -> { docKey, texts }, cancelled when their text is gone.
   const requests = new Map();
   // Suggestions of running requests, by segment text, shown until the answer is complete.
@@ -549,6 +553,12 @@ export function createChecker({
       onChange();
     },
 
+    /** Suggestions the user marked as wrong (`config.wrong_suggestions`): not shown. */
+    setWrong(entries) {
+      wrongKeys = new Set((entries || []).map(wrongKey));
+      onChange();
+    },
+
     /** Persisted results: [key, issues] pairs from an earlier session. */
     load(entries) {
       verdicts.load(entries.filter(([key]) => key.startsWith("s:")));
@@ -670,6 +680,7 @@ export function createChecker({
         const model = answer.filter((issue) => !lt.some((other) => duplicate(issue, other)));
         for (const issue of [...lt, ...model]) {
           if (ignored.has(ignoreKey(segment.text, issue))) continue;
+          if (wrongKeys.size && wrongKeys.has(wrongKeyOf(segment.text, issue))) continue;
           issues.push({
             ...issue,
             key: `${segment.start}:${issue.start}:${issue.end}${issue.source === LT_SOURCE ? ":lt" : ""}`,

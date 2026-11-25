@@ -54,6 +54,19 @@ test("summarize is empty without suggestion-outcome events", () => {
   assert.deepEqual(summarize([outcomeEvent({ outcome: "ignored", kind: "error" })]), []);
 });
 
+test("toCases keeps wrong outcomes and reports", () => {
+  const events = [
+    { ...outcomeEvent({ outcome: "wrong", segment: "Hallo Vera, wir.", original: "wir", replacement: "Wir", category: "correctness" }), context: { outcome: "wrong", reason: "style", source: "llm", category: "correctness", segment: "Hallo Vera, wir.", original: "wir", replacement: "Wir" } },
+    { id: "evt", eventID: "eventID", tags: [{ key: "kind", value: "wrong-suggestion-report" }], context: { segment: "Ein Satz.", original: "Ein", replacement: "Kein", reason: null, category: "style", source: "lt" } },
+    outcomeEvent({ outcome: "wrong", segment: "Ohne Grund.", original: "x", replacement: "y" }),
+  ];
+  assert.deepEqual(toCases(events), [
+    { id: "telemetry/wrong/0", text: "Hallo Vera, wir.", known: [], note: "wir → Wir (correctness, llm; style)" },
+    { id: "telemetry/report/0", text: "Ein Satz.", known: [], note: "Ein → Kein (style, lt)" },
+    { id: "telemetry/wrong/1", text: "Ohne Grund.", known: [], note: "x → y (style, llm)" },
+  ]);
+});
+
 test("toCases keeps ignored and edited only", () => {
   const events = [
     outcomeEvent({ outcome: "applied", segment: "Angewendet.", original: "a", replacement: "A" }),

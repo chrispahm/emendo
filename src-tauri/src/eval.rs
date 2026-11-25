@@ -53,6 +53,14 @@ fn eval_requests() {
         shortcut_errors: Mutex::new(std::collections::HashMap::new()),
     };
     let system = system_prompt(&config.categories);
+    // EMENDO_EVAL_WRONG: a JSON file of marked suggestions (like
+    // scripts/eval/wrong-examples.json) sent as counter-examples with every
+    // request; the config's `learn_from_wrong` does not apply here.
+    let wrong: Vec<WrongSuggestion> = std::env::var("EMENDO_EVAL_WRONG")
+        .ok()
+        .map(|path| serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap())
+        .unwrap_or_default();
+    let wrong = &wrong[..];
     // EMENDO_EVAL_TODAY fixes the date, so runs on different days compare.
     let now = std::env::var("EMENDO_EVAL_TODAY").ok().or_else(now_for_model);
     let max_tokens_override: Option<u32> = std::env::var("EMENDO_EVAL_MAX_TOKENS").ok().and_then(|v| v.parse().ok());
@@ -89,9 +97,9 @@ fn eval_requests() {
     let answers = tauri::async_runtime::block_on(
         futures_util::stream::iter(jobs)
             .map(|(request, run)| {
-                let (state, config, system, now) = (&state, &config, &system, &now);
+                let (state, config, system, now, wrong) = (&state, &config, &system, &now, wrong);
                 async move {
-                    let message = dated(check_message(&request.text, &request.known, &request.before, &request.after), now.as_deref());
+                    let message = dated(check_message(&request.text, &request.known, wrong, &request.before, &request.after), now.as_deref());
                     let started = std::time::Instant::now();
                     // EMENDO_EVAL_MAX_TOKENS raises the app's budget for models
                     // that always reason first (and fail in the app with it).

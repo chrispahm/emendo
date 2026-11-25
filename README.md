@@ -228,6 +228,21 @@ EMENDO_EVAL_IN=/tmp/requests.json EMENDO_EVAL_OUT=/tmp/answers.json EMENDO_EVAL_
 node scripts/eval/summary.mjs /tmp/answers.json --list
 ```
 
+Suggestions marked as wrong ("Ist falsch" on the card) go to the model as counter-examples while `learn_from_wrong` is on. They must not make it miss real errors. Before a preset turns the switch on for colleagues, run the Falko cases and `cases.json` twice, the second time with `EMENDO_EVAL_WRONG=scripts/eval/wrong-examples.json`, using the same `EMENDO_EVAL_TODAY` and `EMENDO_EVAL_RUNS=5`. The set includes "wir → Wir" after a salutation marked as already correct, so `chat-period` shows whether a real sentence start is still reported.
+
+- **Pass:** Falko recall (`falko.mjs score`) drops by at most 2 percentage points, and no expected (non-`!`) check in `summary.mjs` comes up in fewer runs than without the examples.
+- **Fail:** `learn_from_wrong` stays off.
+
+Result on 2026-11-25 (5 runs, the configured server): Falko recall 47.0 % without and 46.6 % with the examples (precision 48.3 % / 47.7 %). Every expected `cases.json` check came up as often as before, `chat-period` "wir → Wir" 5/5 in both. Passed. The synthetic examples did not reduce false alarms on Falko's clean sentences (41.3 % changed in both), which was expected: they do not resemble those texts. The benefit has to come from a person's own marks.
+
+```bash
+# cargo runs the test in src-tauri/: give the files as absolute paths.
+EMENDO_EVAL_IN=$PWD/scripts/eval/falko/cases.json EMENDO_EVAL_OUT=/tmp/falko-wrong.json EMENDO_EVAL_TODAY=2026-11-25 \
+  EMENDO_EVAL_WRONG=$PWD/scripts/eval/wrong-examples.json \
+  cargo test --manifest-path src-tauri/Cargo.toml --lib eval_requests -- --ignored
+node scripts/eval/falko.mjs score scripts/eval/falko/cases.json /tmp/falko-wrong.json
+```
+
 ## License
 
 Emendo is licensed under the [European Union Public Licence v. 1.2](LICENSE) (EUPL-1.2), an OSI-approved copyleft licence available in all official EU languages and compatible with GPL, LGPL, MPL and others.

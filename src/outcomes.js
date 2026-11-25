@@ -1,7 +1,7 @@
 // One outcome per underlined suggestion: while a suggestion stays
 // underlined — across fields and re-checks — there is one open record for
 // it, and exactly one "suggestion-outcome" is reported when its life ends
-// (applied, ignored, dictionary, edited, rechecked; still open at quit:
+// (applied, ignored, wrong, dictionary, edited, rechecked; still open at quit:
 // unresolved). Pure: `report` and `now` are injected, so there is no
 // bridge, no timer and no window in this module.
 import { hash } from "./segments.js";
@@ -154,12 +154,14 @@ export function createOutcomeTracker({ report, now }) {
       explained: false,
       // Set by `applying` until the fix is made or fails.
       applying: false,
+      // Set by `hold` while the card asks why the suggestion is wrong.
+      held: null,
       move: null,
     });
   };
 
   /** Closes one record at most once and reports it; `report` may not throw back. */
-  const close = (identity, record, outcome, editedText = null) => {
+  const close = (identity, record, outcome, editedText = null, extra = {}) => {
     records.delete(identity);
     try {
       report("suggestion-outcome", {
@@ -177,6 +179,7 @@ export function createOutcomeTracker({ report, now }) {
         ms: now() - record.seenAt,
         app: record.app,
         edited_text: editedText,
+        ...extra,
       });
     } catch {
       // The record is closed whether or not the report got through.
@@ -213,7 +216,7 @@ export function createOutcomeTracker({ report, now }) {
     observe({ fieldKey, issues, hasSegment, segmentAt }) {
       const present = new Set((issues ?? []).map(identityOf));
       for (const [identity, record] of [...records]) {
-        if (present.has(identity) || record.fieldKey !== fieldKey) continue;
+        if (present.has(identity) || record.fieldKey !== fieldKey || record.held) continue;
         // The fix being applied changed the paragraph: the card's "applied"
         // may still be on its way, the record closes as applied now.
         if (record.applying) {
@@ -236,11 +239,30 @@ export function createOutcomeTracker({ report, now }) {
       for (const issue of issues ?? []) if (!records.has(identityOf(issue))) open(issue, fieldKey);
     },
 
-    /** The user closed the suggestion's life: `applied`, `ignored` or `dictionary`. */
-    resolve(identity, outcome) {
+    /**
+     * The user closed the suggestion's life: `applied`, `ignored`,
+     * `dictionary` or `wrong`; `extra` (e.g. `{ reason }`) goes into the report.
+     */
+    resolve(identity, outcome, extra = {}) {
       const [current, record] = lookup(identity);
       if (!record) return;
-      close(current, record, outcome);
+      close(current, record, outcome, null, extra);
+    },
+
+    /**
+     * The card marked the suggestion as wrong and asks why: the record stays
+     * open (no check closes it) until `resolve`, `release` or `flush`. Called
+     * again when the user picks a reason.
+     */
+    hold(identity, { reason = null } = {}) {
+      const [, record] = lookup(identity);
+      if (record) record.held = { reason };
+    },
+
+    /** "Rückgängig" on the card: the suggestion is back, the record open as before. */
+    release(identity) {
+      const [, record] = lookup(identity);
+      if (record) record.held = null;
     },
 
     /**
@@ -278,7 +300,10 @@ export function createOutcomeTracker({ report, now }) {
 
     /** The app quits: every record still open is reported as `unresolved`. */
     flush() {
-      for (const [identity, record] of [...records]) close(identity, record, "unresolved");
+      for (const [identity, record] of [...records]) {
+        if (record.held) close(identity, record, "wrong", null, { reason: record.held.reason });
+        else close(identity, record, "unresolved");
+      }
     },
   };
 }

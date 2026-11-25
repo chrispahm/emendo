@@ -198,6 +198,100 @@ pub struct AppConfig {
     /// The user has answered the one-time question, so it is not shown again.
     #[serde(default)]
     pub telemetry_asked: bool,
+    /// Suggestions the user marked as wrong ("Ist falsch" on the card),
+    /// oldest first. Personal, like the dictionary; changed only through
+    /// `mark_wrong`, `unmark_wrong` and `clear_wrong` (the form does not
+    /// send it).
+    #[serde(default)]
+    pub wrong_suggestions: Vec<WrongSuggestion>,
+    /// LanguageTool rules the user turned off in the settings. Personal;
+    /// changed only through `set_rule_disabled`.
+    #[serde(default)]
+    pub disabled_rules: Vec<String>,
+    /// Show the model the recent `wrong_suggestions` as counter-examples.
+    /// `None` (never set): the preset's value applies, else the build's
+    /// default (see `effective_learn_from_wrong`). Not sent by the form.
+    #[serde(default)]
+    pub learn_from_wrong: Option<bool>,
+}
+
+/// A suggestion the user marked as wrong: the sentence it was made in, the
+/// span (offsets in `sentence`) and what the user said about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WrongSuggestion {
+    pub sentence: String,
+    pub start: usize,
+    pub end: usize,
+    pub original: String,
+    pub replacement: String,
+    /// One of `WRONG_REASONS`, or none.
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    /// "llm" or "lt".
+    #[serde(default)]
+    pub source: String,
+    /// The LanguageTool rule.
+    #[serde(default)]
+    pub rule: Option<String>,
+    #[serde(default)]
+    pub spelling: bool,
+    /// When it was marked (ISO time, from the card).
+    #[serde(default)]
+    pub at: String,
+}
+
+/// The reasons the card offers.
+const WRONG_REASONS: [&str; 3] = ["already_correct", "makes_it_wrong", "style"];
+
+/// At most this many marked suggestions are kept; the oldest go first.
+const WRONG_LIMIT: usize = 200;
+
+/// Whether counter-examples go with the checks: the saved value when there
+/// is one, else the preset's — so a preset reaches existing installs once
+/// the eval passes — else on in development builds only.
+fn effective_learn_from_wrong(saved: &AppConfig, preset: Option<&AppConfig>) -> bool {
+    saved
+        .learn_from_wrong
+        .or_else(|| preset.and_then(|preset| preset.learn_from_wrong))
+        .unwrap_or(cfg!(debug_assertions))
+}
+
+/// The preset, parsed once.
+fn preset_config() -> Option<&'static AppConfig> {
+    static PRESET_CONFIG: std::sync::OnceLock<Option<AppConfig>> = std::sync::OnceLock::new();
+    PRESET_CONFIG.get_or_init(|| parse_preset(PRESET)).as_ref()
+}
+
+/// Stores `entry` as the newest marked suggestion: the same case (sentence,
+/// span, replacement) is replaced, an unknown reason dropped, and the list
+/// kept to `WRONG_LIMIT`.
+fn upsert_wrong(list: &mut Vec<WrongSuggestion>, mut entry: WrongSuggestion) {
+    if entry.reason.as_deref().is_some_and(|reason| !WRONG_REASONS.contains(&reason)) {
+        entry.reason = None;
+    }
+    list.retain(|other| !same_wrong_case(other, &entry.sentence, entry.start, entry.end, &entry.replacement));
+    list.push(entry);
+    if list.len() > WRONG_LIMIT {
+        let excess = list.len() - WRONG_LIMIT;
+        list.drain(..excess);
+    }
+}
+
+fn same_wrong_case(entry: &WrongSuggestion, sentence: &str, start: usize, end: usize, replacement: &str) -> bool {
+    entry.sentence == sentence && entry.start == start && entry.end == end && entry.replacement == replacement
+}
+
+/// The settings form does not send what is changed elsewhere: the shortcuts
+/// (`set_shortcut`), the marked suggestions and the turned-off rules (their
+/// own commands). Keeps the current ones, so a mark made on a card while
+/// the settings were open is not lost on save.
+fn keep_personal_lists(form: &mut AppConfig, current: &AppConfig) {
+    form.shortcuts = current.shortcuts.clone();
+    form.wrong_suggestions = current.wrong_suggestions.clone();
+    form.disabled_rules = current.disabled_rules.clone();
+    form.learn_from_wrong = current.learn_from_wrong;
 }
 
 /// The kind of server the language model runs on. All of them answer
@@ -423,6 +517,7 @@ For a missing punctuation mark, include the word before it, e.g. original \"gema
 `category` must be one of the category ids above. Do not report offsets. \
 Use an empty issues array when there are no problems. \
 The message may first list problems a spell checker already reported; do not report those again. \
+The message may also list suggestions the user marked as wrong earlier: do not make suggestions of the same kind. \
 It may also give the document around the text, with the text to check marked ⟦like this⟧: use the document to judge \
 the text (the form of address and names used there, lists and sentences that go on across lines), but report nothing outside the marks. \
 Check only the text after \"Text:\"; where it does not fit its context (e.g. \"du\" where the context says \"Sie\"), that is a problem of the text. \
@@ -483,6 +578,9 @@ impl Default for AppConfig {
             telemetry_errors: false,
             telemetry_extended: false,
             telemetry_asked: false,
+            wrong_suggestions: Vec::new(),
+            disabled_rules: Vec::new(),
+            learn_from_wrong: None,
         }
     }
 }
@@ -1296,6 +1394,8 @@ fn parse_preset(json: &str) -> Option<AppConfig> {
     match serde_json::from_str::<AppConfig>(json) {
         Ok(config) => Some(AppConfig {
             dictionary: Vec::new(),
+            wrong_suggestions: Vec::new(),
+            disabled_rules: Vec::new(),
             language: String::new(),
             translate_language: String::new(),
             // The preset is organisation-managed: it may supply the telemetry
@@ -1404,8 +1504,9 @@ fn save_config(
     }
     config.default_action = valid_default_action(&config.default_action, &config.rewrite_modes);
     config.dictionary = normalize_dictionary(std::mem::take(&mut config.dictionary));
-    // Registered and saved by set_shortcut; the form does not send them.
-    config.shortcuts = state.config.lock().map_err(|_| "config mutex poisoned")?.shortcuts.clone();
+    // Shortcuts, marked suggestions and turned-off rules are changed by
+    // their own commands; the form does not send them.
+    keep_personal_lists(&mut config, &*state.config.lock().map_err(|_| "config mutex poisoned")?);
     write_config(&app, &config)?;
     let previous = std::mem::replace(&mut *state.config.lock().map_err(|_| "config mutex poisoned")?, config.clone());
     apply_excluded_apps(&config);
@@ -1617,6 +1718,54 @@ fn add_to_dictionary(word: String, app: AppHandle, state: State<'_, AppState>) -
     write_config(&app, &config)?;
     let _ = app.emit_to("main", "config-changed", &config);
     Ok(())
+}
+
+/// Changes the configuration with `change`, saves it and tells the main
+/// window (like `add_to_dictionary`).
+fn update_config(app: &AppHandle, state: &State<'_, AppState>, change: impl FnOnce(&mut AppConfig)) -> Result<(), String> {
+    let config = {
+        let mut config = state.config.lock().map_err(|_| "config mutex poisoned")?;
+        change(&mut config);
+        config.clone()
+    };
+    write_config(app, &config)?;
+    let _ = app.emit_to("main", "config-changed", &config);
+    Ok(())
+}
+
+/// A card marked a suggestion as wrong, or gave the reason for it later.
+#[tauri::command]
+fn mark_wrong(entry: WrongSuggestion, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    update_config(&app, &state, |config| upsert_wrong(&mut config.wrong_suggestions, entry))
+}
+
+/// "Rückgängig" on the card, or a row removed in the settings.
+#[tauri::command]
+fn unmark_wrong(sentence: String, start: usize, end: usize, replacement: String, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    update_config(&app, &state, |config| {
+        config.wrong_suggestions.retain(|entry| !same_wrong_case(entry, &sentence, start, end, &replacement));
+    })
+}
+
+/// "Alle löschen" in the settings.
+#[tauri::command]
+fn clear_wrong(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    update_config(&app, &state, |config| config.wrong_suggestions.clear())
+}
+
+/// Turns a LanguageTool rule off (or on again) for this person.
+#[tauri::command]
+fn set_rule_disabled(rule: String, disabled: bool, app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let rule = rule.trim().to_string();
+    if rule.is_empty() {
+        return Err("empty rule".into());
+    }
+    update_config(&app, &state, |config| {
+        config.disabled_rules.retain(|other| *other != rule);
+        if disabled {
+            config.disabled_rules.push(rule);
+        }
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -2149,6 +2298,10 @@ fn report_event(kind: String, data: serde_json::Value) {
                 log!("[emendo] report-event-dropped kind={kind} reason=non-object");
             }
         }
+        telemetry::client::USER_REPORT_KIND => match report_fields(&data) {
+            Some(fields) => telemetry::client::user_report(&kind, fields),
+            None => log!("[emendo] report-event-dropped kind={kind} reason=non-object"),
+        },
         _ => {
             // The kind is named in the log line only when it is a word of its
             // own; the data is never logged.
@@ -2159,6 +2312,24 @@ fn report_event(kind: String, data: serde_json::Value) {
             }
         }
     }
+}
+
+/// The example a user sends on purpose skips the extended switch, so it
+/// carries only what the card's preview showed: these keys, each a string
+/// or null (anything else becomes null), the paragraph cut to 2000 chars.
+fn report_fields(data: &serde_json::Value) -> Option<serde_json::Value> {
+    const KEYS: [&str; 7] = ["segment", "original", "replacement", "reason", "category", "source", "rule"];
+    let object = data.as_object()?;
+    let mut fields = serde_json::Map::new();
+    for key in KEYS {
+        let value = match object.get(key).and_then(|value| value.as_str()) {
+            Some(text) if key == "segment" => serde_json::Value::String(text.chars().take(2_000).collect()),
+            Some(text) => serde_json::Value::String(text.to_string()),
+            None => serde_json::Value::Null,
+        };
+        fields.insert(key.to_string(), value);
+    }
+    Some(serde_json::Value::Object(fields))
 }
 
 /// What a webview may send as a value of its own: a word of
@@ -2212,6 +2383,64 @@ struct KnownIssue {
     replacement: String,
 }
 
+/// At most this many counter-examples go with a check.
+const COUNTER_EXAMPLES: usize = 10;
+
+/// The marked suggestions to show the model as counter-examples: none with
+/// `learn_from_wrong` off, else the newest first, one per `original ->
+/// replacement` pair, at most `COUNTER_EXAMPLES`.
+fn counter_examples(config: &AppConfig) -> Vec<WrongSuggestion> {
+    let enabled = match config.learn_from_wrong {
+        Some(value) => value,
+        None => effective_learn_from_wrong(config, preset_config()),
+    };
+    if !enabled {
+        return Vec::new();
+    }
+    let mut by_time: Vec<&WrongSuggestion> = config.wrong_suggestions.iter().collect();
+    // Stable: equal times keep the list order (oldest first), so newest is last.
+    by_time.sort_by(|a, b| a.at.cmp(&b.at));
+    let mut seen = std::collections::HashSet::new();
+    by_time
+        .into_iter()
+        .rev()
+        .filter(|case| seen.insert((case.original.clone(), case.replacement.clone())))
+        .take(COUNTER_EXAMPLES)
+        .cloned()
+        .collect()
+}
+
+/// The counter-examples as the first part of a message to the model; empty
+/// without any.
+fn counter_example_block(cases: &[WrongSuggestion]) -> String {
+    if cases.is_empty() {
+        return String::new();
+    }
+    let mut block = String::from("The user marked these earlier suggestions as wrong. Do not make suggestions of the same kind:\n");
+    for (index, case) in cases.iter().enumerate() {
+        let sentence: String = if case.sentence.chars().count() > 200 {
+            format!("{}…", case.sentence.chars().take(200).collect::<String>())
+        } else {
+            case.sentence.clone()
+        };
+        let reason = match case.reason.as_deref() {
+            Some("already_correct") => " (the text was already correct)",
+            Some("makes_it_wrong") => " (the correction made it wrong)",
+            Some("style") => " (does not fit the user's style)",
+            _ => "",
+        };
+        block.push_str(&format!(
+            "{}. In {}: {} -> {}{reason}\n",
+            index + 1,
+            serde_json::to_string(&sentence).unwrap_or_default(),
+            serde_json::to_string(&case.original).unwrap_or_default(),
+            serde_json::to_string(&case.replacement).unwrap_or_default(),
+        ));
+    }
+    block.push('\n');
+    block
+}
+
 /// The user message: problems already reported, the document around the text
 /// (the separators next to it kept) with the text marked in it, then the
 /// text. Listing the problems keeps the model from repeating LanguageTool's
@@ -2219,11 +2448,11 @@ struct KnownIssue {
 /// context lets it judge a list item or a "du" by the rest of the document:
 /// checked on their own, list items were taken for broken sentences and
 /// capitalized, and a "Sie" in a mail that says "du" went unnoticed.
-fn check_message(text: &str, known: &[KnownIssue], before: &str, after: &str) -> String {
-    if known.is_empty() && before.trim().is_empty() && after.trim().is_empty() {
+fn check_message(text: &str, known: &[KnownIssue], wrong: &[WrongSuggestion], before: &str, after: &str) -> String {
+    if known.is_empty() && wrong.is_empty() && before.trim().is_empty() && after.trim().is_empty() {
         return text.to_string();
     }
-    let mut message = String::new();
+    let mut message = counter_example_block(wrong);
     if !known.is_empty() {
         message.push_str("Already reported by a spell checker (do not report these again):\n");
         for issue in known {
@@ -2343,6 +2572,7 @@ async fn check_text(
         check_message(
             &text,
             known.as_deref().unwrap_or_default(),
+            &counter_examples(&config),
             before.as_deref().unwrap_or_default(),
             after.as_deref().unwrap_or_default(),
         ),
@@ -2635,18 +2865,28 @@ async fn check_languagetool(text: String, state: State<'_, AppState>) -> Result<
     result
 }
 
+/// The form a LanguageTool check sends: the text, the language settings and
+/// the rules the user turned off.
+fn languagetool_form(config: &AppConfig, text: &str) -> Vec<(&'static str, String)> {
+    let mut form = vec![
+        ("text", text.to_string()),
+        ("language", "auto".to_string()),
+        ("preferredVariants", LANGUAGETOOL_VARIANTS.to_string()),
+        ("preferredLanguages", LANGUAGETOOL_LANGUAGES.to_string()),
+    ];
+    if !config.disabled_rules.is_empty() {
+        form.push(("disabledRules", config.disabled_rules.join(",")));
+    }
+    form
+}
+
 async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) -> Result<Analysis, String> {
     let started = std::time::Instant::now();
     let response = state
         .client
         .post(languagetool_endpoint(&config.languagetool_url))
         .timeout(std::time::Duration::from_secs(20))
-        .form(&[
-            ("text", text),
-            ("language", "auto"),
-            ("preferredVariants", LANGUAGETOOL_VARIANTS),
-            ("preferredLanguages", LANGUAGETOOL_LANGUAGES),
-        ])
+        .form(&languagetool_form(config, text))
         .send()
         .await;
     let response = match response {
@@ -2697,7 +2937,10 @@ fn languagetool_fingerprint_of(config: &AppConfig) -> String {
         return String::new();
     }
     let enabled: Vec<&str> = config.categories.iter().filter(|c| c.enabled).map(|c| c.id.as_str()).collect();
-    let source = format!("{}\n{}", languagetool_endpoint(&config.languagetool_url), enabled.join(","));
+    // The rules the user turned off change the findings too.
+    let mut disabled = config.disabled_rules.clone();
+    disabled.sort();
+    let source = format!("{}\n{}\n{}", languagetool_endpoint(&config.languagetool_url), enabled.join(","), disabled.join(","));
     format!("{:016x}", fnv1a(&source))
 }
 
@@ -2880,11 +3123,13 @@ change the text; an unknown word is wrong only if it misspells an existing word 
 language's spelling (e.g. English \"Author\" in a German sentence). Return compact JSON: \
 {\"findings\":[{\"ok\":true,\"replacement\":\"\"}]} with exactly one entry per finding, in order. `ok` is true \
 when the text is right as written. For a real error, `replacement` replaces the flagged passage: the checker's \
-suggestion if it fits the context, otherwise a better one; for a passage that is right it is empty.";
+suggestion if it fits the context, otherwise a better one; for a passage that is right it is empty. \
+Findings of the same kind as suggestions the user marked as wrong are not real errors.";
 
 /// The text, then the numbered findings with the checker's suggestions and explanations.
-fn verify_message(text: &str, findings: &[Finding]) -> String {
-    let mut message = format!("Text:\n{}\n\nFindings:\n", text.chars().take(2_000).collect::<String>());
+fn verify_message(text: &str, findings: &[Finding], wrong: &[WrongSuggestion]) -> String {
+    let mut message = counter_example_block(wrong);
+    message.push_str(&format!("Text:\n{}\n\nFindings:\n", text.chars().take(2_000).collect::<String>()));
     for (index, finding) in findings.iter().enumerate() {
         let reason = if finding.spelling { "unknown word" } else { finding.message.as_str() };
         message.push_str(&format!(
@@ -2933,7 +3178,7 @@ async fn verify_findings(
         "additionalProperties": false
     });
     let started = std::time::Instant::now();
-    let message = dated(verify_message(&text, &findings), now_for_model().as_deref());
+    let message = dated(verify_message(&text, &findings, &counter_examples(&config)), now_for_model().as_deref());
     let max_tokens = 40 + 40 * findings.len() as u32;
     let content = match chat_json(&state, &config, VERIFY_PROMPT, &message, schema, max_tokens, None).await {
         Ok(content) => content,
@@ -3962,6 +4207,10 @@ pub fn run() {
             get_language,
             set_language,
             add_to_dictionary,
+            mark_wrong,
+            unmark_wrong,
+            clear_wrong,
+            set_rule_disabled,
             get_accessibility_status,
             get_process_path,
             get_appearance,
@@ -4282,7 +4531,9 @@ mod tests {
         let preset = parse_preset(
             r#"{"base_url":"http://llm:8000/v1","model":"m","languagetool_enabled":true,
                 "languagetool_url":"http://lt:8010","dictionary":["Emendo"],
-                "language":"de","translate_language":"en-US"}"#,
+                "language":"de","translate_language":"en-US",
+                "wrong_suggestions":[{"sentence":"Ein Satz.","start":0,"end":3,"original":"Ein","replacement":"Kein"}],
+                "disabled_rules":["COMMA_RULE"]}"#,
         )
         .expect("valid preset");
         assert_eq!(preset.base_url, "http://llm:8000/v1");
@@ -4290,9 +4541,93 @@ mod tests {
         assert!(preset.languagetool_enabled);
         assert_eq!(preset.languagetool_url, "http://lt:8010");
         assert!(preset.dictionary.is_empty());
+        assert!(preset.wrong_suggestions.is_empty(), "marked suggestions are personal");
+        assert!(preset.disabled_rules.is_empty(), "turned-off rules are personal");
         assert_eq!(preset.language, "");
         assert_eq!(preset.translate_language, "");
         assert_eq!(preset.categories.len(), default_categories().len(), "missing fields keep their defaults");
+    }
+
+    fn wrong_case(sentence: &str, original: &str, replacement: &str, at: &str) -> WrongSuggestion {
+        let start = sentence.find(original).unwrap_or(0);
+        WrongSuggestion {
+            sentence: sentence.into(),
+            start,
+            end: start + original.len(),
+            original: original.into(),
+            replacement: replacement.into(),
+            reason: None,
+            category: Some("correctness".into()),
+            source: "llm".into(),
+            rule: None,
+            spelling: false,
+            at: at.into(),
+        }
+    }
+
+    #[test]
+    fn upsert_wrong_replaces_same_case() {
+        let mut list = Vec::new();
+        upsert_wrong(&mut list, wrong_case("Hallo Vera, wir sehen uns.", "wir", "Wir", "1"));
+        upsert_wrong(&mut list, wrong_case("Ein anderer Satz.", "anderer", "zweiter", "2"));
+        let mut again = wrong_case("Hallo Vera, wir sehen uns.", "wir", "Wir", "3");
+        again.reason = Some("style".into());
+        upsert_wrong(&mut list, again);
+        assert_eq!(list.len(), 2, "the same case is updated, not stored twice");
+        assert_eq!(list[1].original, "wir", "the updated case is the newest");
+        assert_eq!(list[1].reason.as_deref(), Some("style"));
+    }
+
+    #[test]
+    fn upsert_wrong_drops_unknown_reason() {
+        let mut list = Vec::new();
+        let mut case = wrong_case("Ein Satz.", "Ein", "Kein", "1");
+        case.reason = Some("whatever".into());
+        upsert_wrong(&mut list, case);
+        assert_eq!(list[0].reason, None);
+    }
+
+    #[test]
+    fn upsert_wrong_caps_the_list() {
+        let mut list = Vec::new();
+        for i in 0..=WRONG_LIMIT {
+            upsert_wrong(&mut list, wrong_case(&format!("Satz {i}."), "Satz", "Text", &i.to_string()));
+        }
+        assert_eq!(list.len(), WRONG_LIMIT);
+        assert_eq!(list[0].sentence, "Satz 1.", "the oldest is dropped");
+    }
+
+    #[test]
+    fn keep_personal_lists_keeps_the_learn_switch() {
+        let mut current = AppConfig::default();
+        current.learn_from_wrong = Some(true);
+        let mut form = AppConfig::default();
+        assert_eq!(form.learn_from_wrong, None, "the form does not send the switch");
+        keep_personal_lists(&mut form, &current);
+        assert_eq!(form.learn_from_wrong, Some(true));
+    }
+
+    #[test]
+    fn learn_from_wrong_is_saved_then_preset_then_build_default() {
+        let mut saved = AppConfig::default();
+        let mut preset = AppConfig::default();
+        preset.learn_from_wrong = Some(true);
+        assert!(effective_learn_from_wrong(&saved, Some(&preset)), "an install without its own value follows the preset");
+        saved.learn_from_wrong = Some(false);
+        assert!(!effective_learn_from_wrong(&saved, Some(&preset)), "a saved value wins");
+        saved.learn_from_wrong = None;
+        assert_eq!(effective_learn_from_wrong(&saved, None), cfg!(debug_assertions));
+    }
+
+    #[test]
+    fn keep_personal_lists_keeps_current_marks() {
+        let mut current = AppConfig::default();
+        current.wrong_suggestions.push(wrong_case("Ein Satz.", "Ein", "Kein", "1"));
+        current.disabled_rules.push("COMMA_RULE".into());
+        let mut form = AppConfig::default();
+        keep_personal_lists(&mut form, &current);
+        assert_eq!(form.wrong_suggestions.len(), 1);
+        assert_eq!(form.disabled_rules, ["COMMA_RULE"]);
     }
 
     #[test]
@@ -4536,9 +4871,9 @@ mod tests {
 
     #[test]
     fn check_message_lists_known_issues_before_the_text() {
-        assert_eq!(check_message("Text ohne Hinweise.", &[], "", ""), "Text ohne Hinweise.");
+        assert_eq!(check_message("Text ohne Hinweise.", &[], &[], "", ""), "Text ohne Hinweise.");
         let known = [KnownIssue { original: "Ergebniss".into(), replacement: "Ergebnis".into() }];
-        let message = check_message("Ein Ergebniss.", &known, "", "");
+        let message = check_message("Ein Ergebniss.", &known, &[], "", "");
         assert!(message.starts_with("Already reported"));
         assert!(message.contains("- \"Ergebniss\" -> \"Ergebnis\"\n"));
         assert!(message.ends_with("\n\nText:\nEin Ergebniss."));
@@ -4546,18 +4881,71 @@ mod tests {
 
     #[test]
     fn check_message_marks_where_the_text_stands_in_its_context() {
-        let message = check_message("- im Intranet,", &[], "\nDer Chat sucht\n- im Internet,\n", "\n- in der Bilddatenbank.\n");
+        let message = check_message("- im Intranet,", &[], &[], "\nDer Chat sucht\n- im Internet,\n", "\n- in der Bilddatenbank.\n");
         assert_eq!(
             message,
             "Document (for context; check only the part marked with ⟦ ⟧):\n<<<\nDer Chat sucht\n- im Internet,\n⟦- im Intranet,⟧\n- in der Bilddatenbank.\n>>>\n\nText:\n- im Intranet,"
         );
         // Text at the start of the field: no context before it.
-        let message = check_message("Hallo Vera,", &[], "  ", "\n\nwie geht es?");
+        let message = check_message("Hallo Vera,", &[], &[], "  ", "\n\nwie geht es?");
         assert!(message.contains("<<<\n⟦Hallo Vera,⟧\n\nwie geht es?\n>>>"));
         let known = [KnownIssue { original: "Ergebniss".into(), replacement: "Ergebnis".into() }];
-        let message = check_message("Ein Ergebniss.", &known, "Vorher. ", "");
+        let message = check_message("Ein Ergebniss.", &known, &[], "Vorher. ", "");
         assert!(message.starts_with("Already reported"));
         assert!(message.ends_with("\n\nDocument (for context; check only the part marked with ⟦ ⟧):\n<<<\nVorher. ⟦Ein Ergebniss.⟧\n>>>\n\nText:\nEin Ergebniss."));
+    }
+
+    #[test]
+    fn check_message_puts_counter_examples_first() {
+        let mut case = wrong_case("Hallo Vera, wir sehen uns.", "wir", "Wir", "1");
+        case.reason = Some("already_correct".into());
+        let known = [KnownIssue { original: "Satzz".into(), replacement: "Satz".into() }];
+        let message = check_message("Ein Satz.", &known, &[case], "", "");
+        assert!(message.starts_with("The user marked these earlier suggestions as wrong."), "{message}");
+        assert!(message.contains("1. In \"Hallo Vera, wir sehen uns.\": \"wir\" -> \"Wir\" (the text was already correct)\n"), "{message}");
+        assert!(message.find("The user marked").unwrap() < message.find("Already reported").unwrap());
+        assert!(message.ends_with("Text:\nEin Satz."));
+    }
+
+    #[test]
+    fn check_message_with_only_counter_examples_is_not_bare() {
+        let message = check_message("Ein Satz.", &[], &[wrong_case("Noch ein Satz.", "Noch", "Auch", "1")], "", "");
+        assert!(message.contains("\"Noch\" -> \"Auch\"\n"), "no reason, no parentheses: {message}");
+        assert!(message.ends_with("\n\nText:\nEin Satz."), "{message}");
+    }
+
+    #[test]
+    fn counter_example_block_cuts_long_sentences() {
+        let long = format!("{} wir.", "Wort ".repeat(80));
+        let block = counter_example_block(&[wrong_case(&long, "wir", "Wir", "1")]);
+        let line = block.lines().nth(1).unwrap();
+        assert!(line.contains('…'), "{line}");
+        assert!(line.chars().count() < 260, "{line}");
+    }
+
+    #[test]
+    fn counter_examples_respects_switch_order_and_limit() {
+        let mut config = AppConfig::default();
+        config.learn_from_wrong = Some(false);
+        config.wrong_suggestions.push(wrong_case("Ein Satz.", "Ein", "Kein", "01"));
+        assert!(counter_examples(&config).is_empty(), "the switch is off");
+        config.learn_from_wrong = Some(true);
+        config.wrong_suggestions = (0..12).map(|i| wrong_case(&format!("Satz {i:02}."), &format!("{i:02}"), "x", &format!("{i:02}"))).collect();
+        let cases = counter_examples(&config);
+        assert_eq!(cases.len(), 10);
+        assert_eq!(cases[0].at, "11", "newest first");
+        config.wrong_suggestions = vec![wrong_case("Eins wir.", "wir", "Wir", "1"), wrong_case("Zwei wir.", "wir", "Wir", "2")];
+        let cases = counter_examples(&config);
+        assert_eq!(cases.len(), 1, "one per pair");
+        assert_eq!(cases[0].sentence, "Zwei wir.");
+    }
+
+    #[test]
+    fn verify_message_lists_counter_examples() {
+        let finding = Finding { original: "wir".into(), replacement: "Wir".into(), message: "Capital.".into(), rule: String::new(), spelling: false };
+        let message = verify_message("Hallo Vera, wir.", &[finding], &[wrong_case("Hallo Tom, wir.", "wir", "Wir", "1")]);
+        assert!(message.starts_with("The user marked these earlier suggestions as wrong."), "{message}");
+        assert!(message.contains("\n\nText:\nHallo Vera, wir."), "{message}");
     }
 
     #[test]
@@ -4573,7 +4961,7 @@ mod tests {
             finding("Pahmeyer", "Palmeyer", "Possible spelling mistake.", true),
             finding("Hi", "Hi ha", " Volíeu dir «hi ha»? ", false),
         ];
-        let message = verify_message("Hi Vera, Pahmeyer here.", &findings);
+        let message = verify_message("Hi Vera, Pahmeyer here.", &findings, &[]);
         assert!(message.starts_with("Text:\nHi Vera, Pahmeyer here.\n\nFindings:\n"));
         assert!(message.contains("1. \"Pahmeyer\" -> \"Palmeyer\" (unknown word)\n"));
         assert!(message.ends_with("2. \"Hi\" -> \"Hi ha\" (Volíeu dir «hi ha»?)\n"));
@@ -4583,6 +4971,27 @@ mod tests {
     fn dictionary_words_are_trimmed_and_unique() {
         let words = ["Thünen", " Pahmeyer ", "", "Thünen", "thünen"].map(String::from).to_vec();
         assert_eq!(normalize_dictionary(words), ["Thünen", "Pahmeyer", "thünen"]);
+    }
+
+    #[test]
+    fn languagetool_form_disables_rules() {
+        let mut config = AppConfig::default();
+        let form = languagetool_form(&config, "Ein Text.");
+        assert!(form.iter().all(|(key, _)| *key != "disabledRules"), "no rules turned off: no field");
+        assert!(form.contains(&("text", "Ein Text.".to_string())));
+        config.disabled_rules = vec!["A".into(), "B".into()];
+        let form = languagetool_form(&config, "Ein Text.");
+        assert!(form.contains(&("disabledRules", "A,B".to_string())), "{form:?}");
+    }
+
+    #[test]
+    fn languagetool_fingerprint_covers_disabled_rules() {
+        let mut config = AppConfig::default();
+        config.languagetool_enabled = true;
+        config.languagetool_url = "http://lt:8010".into();
+        let before = languagetool_fingerprint_of(&config);
+        config.disabled_rules = vec!["A".into()];
+        assert_ne!(languagetool_fingerprint_of(&config), before);
     }
 
     #[test]

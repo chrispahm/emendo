@@ -17,6 +17,9 @@ pub enum EventClass {
     /// The erasure request: sent to the server the user pointed at, no
     /// switch of its own.
     DeletionRequest,
+    /// One example the user sends on purpose ("Ist falsch" on a card, then
+    /// "Senden" after seeing what is sent): no switch of its own either.
+    UserReport,
 }
 
 /// What the user consented to: where to send, and which switches are on.
@@ -81,7 +84,7 @@ pub fn allowed(consent: &Consent, class: EventClass) -> bool {
     match class {
         EventClass::Error => url_set && consent.errors,
         EventClass::Extended => url_set && consent.extended,
-        EventClass::DeletionRequest => url_set,
+        EventClass::DeletionRequest | EventClass::UserReport => url_set,
     }
 }
 
@@ -145,7 +148,7 @@ impl RateLimit {
 mod tests {
     use super::{allowed, current, set_consent, Admit, Consent, EventClass, RateLimit};
 
-    /// url × errors × extended × class: all 24 combinations, the expected
+    /// url × errors × extended × class: all 32 combinations, the expected
     /// values pinned by hand.
     #[test]
     fn filter_matrix() {
@@ -176,8 +179,17 @@ mod tests {
             ("x", true, true, EventClass::Error, true),
             ("x", true, true, EventClass::Extended, true),
             ("x", true, true, EventClass::DeletionRequest, true),
+            // The example a user sends on purpose: the url alone, no switch.
+            ("", false, false, EventClass::UserReport, false),
+            ("", false, true, EventClass::UserReport, false),
+            ("", true, false, EventClass::UserReport, false),
+            ("", true, true, EventClass::UserReport, false),
+            ("x", false, false, EventClass::UserReport, true),
+            ("x", false, true, EventClass::UserReport, true),
+            ("x", true, false, EventClass::UserReport, true),
+            ("x", true, true, EventClass::UserReport, true),
         ];
-        assert_eq!(table.len(), 24, "the table must cover all 24 combinations");
+        assert_eq!(table.len(), 32, "the table must cover all 32 combinations");
         for &(url, errors, extended, class, expected) in &table {
             let consent = Consent {
                 url: url.to_string(),

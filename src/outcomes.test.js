@@ -380,3 +380,48 @@ test("a carried record that never shows up again closes as usual after the wait"
   tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === AFTER, segmentAt: () => AFTER });
   assert.deepEqual(calls.map((c) => [c.data.original, c.data.outcome]), [["verbesserungen", "applied"], ["ok", "edited"], ["app", "edited"]]);
 });
+
+test("held_record_is_not_closed_by_observe", () => {
+  const { tracker, calls } = tracked();
+  const i = issue();
+  tracker.observe({ fieldKey: "a", issues: [i], hasSegment: () => true });
+  tracker.hold(identityOf(i));
+  // The card hid the suggestion: the next check no longer has it.
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: () => true });
+  assert.equal(calls.length, 0);
+});
+
+test("resolve_wrong_carries_the_reason", () => {
+  const { tracker, calls } = tracked();
+  const i = issue();
+  tracker.observe({ fieldKey: "a", issues: [i], hasSegment: () => true });
+  tracker.hold(identityOf(i));
+  tracker.resolve(identityOf(i), "wrong", { reason: "style" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].data.outcome, "wrong");
+  assert.equal(calls[0].data.reason, "style");
+});
+
+test("flush_reports_held_record_as_wrong", () => {
+  const { tracker, calls } = tracked();
+  const i = issue();
+  tracker.observe({ fieldKey: "a", issues: [i], hasSegment: () => true });
+  tracker.hold(identityOf(i));
+  tracker.hold(identityOf(i), { reason: "already_correct" });
+  tracker.flush();
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].data.outcome, "wrong");
+  assert.equal(calls[0].data.reason, "already_correct");
+});
+
+test("release_lets_observe_close_again", () => {
+  const { tracker, calls } = tracked();
+  const i = issue();
+  tracker.observe({ fieldKey: "a", issues: [i], hasSegment: () => true });
+  tracker.hold(identityOf(i));
+  tracker.release(identityOf(i));
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: () => true });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].data.outcome, "rechecked");
+  assert.equal("reason" in calls[0].data, false, "only wrong outcomes carry a reason");
+});

@@ -7,6 +7,7 @@ import { PROVIDERS, baseUrlFor, createSaveQueue, listForSave, mergeWords, needsC
 import { formatShortcut, heldModifiers, recordShortcut } from "./shortcut.js";
 import { reportFailure } from "./telemetry.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
+import { ruleOffers } from "./wrong.js";
 
 /** Sets a status: a translation key, or a function returning the text (for composed ones). */
 export function setDiagnostic(name, key, params) {
@@ -135,6 +136,8 @@ export function renderSettings() {
           <div class="group">
             <label class="row stacked"><span class="row-label" data-i18n="dictionary.label"></span><span class="row-desc" data-i18n="dictionary.hint"></span><textarea name="dictionary" rows="5" spellcheck="false" placeholder="Thünen"></textarea></label>
           </div>
+          <p class="group-caption"><span data-i18n="wrong.legend"></span> – <span data-i18n="wrong.hint"></span></p>
+          <div id="wrong-list" class="group"></div>
         </section>
 
         <section class="page" id="page-categories" role="tabpanel" aria-labelledby="tab-categories" hidden>
@@ -226,6 +229,7 @@ export function renderSettings() {
   form.elements.telemetry_extended.checked = Boolean(state.config.telemetry_extended);
   document.querySelector("#telemetry-install-id").textContent = state.telemetry?.install_id ?? "";
   renderDictionary();
+  renderWrongSuggestions();
   renderCategories(state.config.categories || []);
   renderModes(state.config.rewrite_modes || []);
   form.querySelector("#add-mode").addEventListener("click", () => {
@@ -238,6 +242,22 @@ export function renderSettings() {
     addRow(document.querySelector("#category-list"), categoryRow({ id: "", name: "", color: "#2f9e75", prompt: "", enabled: true }, { expanded: true }));
   });
   wireList(form.querySelector("#category-list"));
+  form.querySelector("#wrong-list").addEventListener("click", (event) => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    const fail = (error) => {
+      console.warn("[emendo] changing what Emendo learned failed", error);
+      reportFailure("wrong-list", error);
+    };
+    if (button.classList.contains("remove-wrong")) {
+      const entry = (state.config.wrong_suggestions || [])[Number(button.dataset.index)];
+      if (entry) invoke("unmark_wrong", { sentence: entry.sentence, start: entry.start, end: entry.end, replacement: entry.replacement }).catch(fail);
+    } else if (button.classList.contains("clear-wrong")) {
+      invoke("clear_wrong").catch(fail);
+    } else if (button.classList.contains("rule-toggle")) {
+      invoke("set_rule_disabled", { rule: button.dataset.rule, disabled: button.dataset.disable === "true" }).catch(fail);
+    }
+  });
   form.querySelector("#excluded-list").addEventListener("click", (event) => {
     const button = event.target.closest(".remove-excluded");
     if (!button) return;
@@ -802,6 +822,41 @@ export function renderExcludedApps() {
           <button class="button remove-excluded" type="button" data-id="${escapeHtml(app.bundle_id)}" aria-label="${escapeHtml(t("excluded.remove", { app: app.name }))}">${escapeHtml(t("excluded.enable"))}</button>
         </div>`).join("")
     : `<div class="row"><span class="row-desc">${escapeHtml(t("excluded.none"))}</span></div>`;
+}
+
+/**
+ * "Als falsch markiert": what Emendo learned from the cards, newest first,
+ * each removable; LanguageTool rules marked often enough, offered for
+ * turning off; and the rules turned off. The commands change the settings
+ * file, and `config-changed` renders this again.
+ */
+export function renderWrongSuggestions() {
+  const list = document.querySelector("#wrong-list");
+  if (!list) return;
+  const entries = state.config.wrong_suggestions || [];
+  const disabled = state.config.disabled_rules || [];
+  const rule = (name, text, label, disable) => `
+    <div class="row">
+      <span class="row-text"><span class="row-label">${escapeHtml(text)}</span></span>
+      <button class="button rule-toggle" type="button" data-rule="${escapeHtml(name)}" data-disable="${disable}">${escapeHtml(label)}</button>
+    </div>`;
+  const offers = ruleOffers(entries, disabled).map(({ rule: name, count }) => rule(name, t("wrong.rule_offer", { rule: name, count }), t("wrong.rule_disable"), true));
+  const off = disabled.map((name) => rule(name, t("wrong.rule_off", { rule: name }), t("wrong.rule_enable"), false));
+  const rows = entries
+    .map((entry, index) => ({ entry, index }))
+    .reverse()
+    .map(({ entry, index }) => {
+      const sentence = entry.sentence.length > 60 ? `${entry.sentence.slice(0, 60)}…` : entry.sentence;
+      const date = entry.at ? new Date(entry.at).toLocaleDateString() : "";
+      const detail = [entry.reason ? t(`overlay.reason.${entry.reason}`) : null, `„${sentence}“`, date].filter(Boolean).join(" · ");
+      return `
+        <div class="row">
+          <span class="row-text"><span class="row-label">${escapeHtml(entry.original)} → ${escapeHtml(entry.replacement)}</span><span class="row-desc">${escapeHtml(detail)}</span></span>
+          <button class="button remove-wrong" type="button" data-index="${index}" aria-label="${escapeHtml(t("wrong.remove_label", { original: entry.original }))}">${escapeHtml(t("wrong.remove"))}</button>
+        </div>`;
+    });
+  const clear = entries.length ? `<div class="row"><span class="row-text"></span><button class="button clear-wrong" type="button">${escapeHtml(t("wrong.clear"))}</button></div>` : "";
+  list.innerHTML = [...offers, ...off, ...rows].join("") + clear || `<div class="row"><span class="row-desc">${escapeHtml(t("wrong.none"))}</span></div>`;
 }
 
 /** Whether the user is working in this field right now (its window has the focus too). */

@@ -59,25 +59,29 @@ export function summarize(events) {
 }
 
 /// The review cases in the scripts/eval/cases.json format: one case per
-/// `suggestion-outcome` event with the outcome "ignored" or "edited", in
-/// input order, numbered from 0 per outcome. `known` stays empty and the
-/// `note` carries original, replacement, category and source for a check
-/// by hand.
+/// `suggestion-outcome` event with the outcome "ignored", "edited" or
+/// "wrong", and one per `wrong-suggestion-report` (an example a user sent
+/// on purpose, as "report"), in input order, numbered from 0 per outcome.
+/// `known` stays empty and the `note` carries original, replacement,
+/// category and source — and the reason the user gave — for a check by hand.
 export function toCases(events) {
   const counters = {};
   const cases = [];
   for (const event of events ?? []) {
-    if (eventKind(event) !== "suggestion-outcome") continue;
+    const kind = eventKind(event);
     const payload = payloadOf(event);
-    const outcome = payload.outcome;
-    if (outcome !== "ignored" && outcome !== "edited") continue;
+    let outcome;
+    if (kind === "wrong-suggestion-report") outcome = "report";
+    else if (kind === "suggestion-outcome" && ["ignored", "edited", "wrong"].includes(payload.outcome)) outcome = payload.outcome;
+    else continue;
     const n = counters[outcome] ?? 0;
     counters[outcome] = n + 1;
+    const reason = payload.reason ? `; ${payload.reason}` : "";
     cases.push({
       id: `telemetry/${outcome}/${n}`,
       text: payload.segment ?? "",
       known: [],
-      note: `${payload.original ?? ""} → ${payload.replacement ?? ""} (${payload.category ?? ""}, ${payload.source ?? ""})`,
+      note: `${payload.original ?? ""} → ${payload.replacement ?? ""} (${payload.category ?? ""}, ${payload.source ?? ""}${reason})`,
     });
   }
   return cases;

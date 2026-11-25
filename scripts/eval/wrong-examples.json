@@ -1,0 +1,67 @@
+[
+ {
+  "sentence": "Hallo Vera,\nwir sehen uns morgen um zehn.",
+  "start": 12,
+  "end": 15,
+  "original": "wir",
+  "replacement": "Wir",
+  "reason": "already_correct",
+  "category": "correctness",
+  "source": "llm",
+  "rule": null,
+  "spelling": false,
+  "at": "2026-11-25T09:00:00Z"
+ },
+ {
+  "sentence": "Die Ergebnisse liegen vor und werden nächste Woche besprochen.",
+  "start": 22,
+  "end": 29,
+  "original": "vor und",
+  "replacement": "vor, und",
+  "reason": "makes_it_wrong",
+  "category": "correctness",
+  "source": "llm",
+  "rule": null,
+  "spelling": false,
+  "at": "2026-11-25T09:01:00Z"
+ },
+ {
+  "sentence": "Wir haben die Daten gestern ausgewertet.",
+  "start": 28,
+  "end": 39,
+  "original": "ausgewertet",
+  "replacement": "analysiert",
+  "reason": "style",
+  "category": "style",
+  "source": "llm",
+  "rule": null,
+  "spelling": false,
+  "at": "2026-11-25T09:02:00Z"
+ },
+ {
+  "sentence": "Das Projekt läuft gut, die Zahlen stimmen.",
+  "start": 0,
+  "end": 42,
+  "original": "Das Projekt läuft gut, die Zahlen stimmen.",
+  "replacement": "Das Projekt verläuft erfolgreich, und die Zahlen sind korrekt.",
+  "reason": "already_correct",
+  "category": "clarity",
+  "source": "llm",
+  "rule": null,
+  "spelling": false,
+  "at": "2026-11-25T09:03:00Z"
+ },
+ {
+  "sentence": "Viele Grüße\nAnna",
+  "start": 0,
+  "end": 11,
+  "original": "Viele Grüße",
+  "replacement": "Viele Grüße,",
+  "reason": "makes_it_wrong",
+  "category": "correctness",
+  "source": "llm",
+  "rule": null,
+  "spelling": false,
+  "at": "2026-11-25T09:04:00Z"
+ }
+]

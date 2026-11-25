@@ -3,7 +3,7 @@ import { createChecker } from "./checker.js";
 import { t } from "./i18n.js";
 import { createOutcomeTracker, outcomeIssue } from "./outcomes.js";
 import { IMPROVE, fixPlan, improveSelection, improveTarget, isRewritable } from "./rewrite.js";
-import { fieldSummary, isEditing, noteDictionary, onLanguageChanged, renderExcludedApps, renderSettings, setDiagnostic, updatePermissionUI } from "./settings.js";
+import { fieldSummary, isEditing, noteDictionary, onLanguageChanged, renderExcludedApps, renderSettings, renderWrongSuggestions, setDiagnostic, updatePermissionUI } from "./settings.js";
 import { loadLanguage, state } from "./state.js";
 import { report, reportFailure } from "./telemetry.js";
 import { diagnosticError, timestamp } from "./ui.js";
@@ -312,11 +312,18 @@ export async function initMain() {
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
     listen("rewrite-accepted", ({ payload }) => checker.accepted(payload.text)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
-    // The card closed a suggestion's life (applied, ignored, dictionary):
+    // The card closed a suggestion's life (applied, ignored, dictionary, wrong):
     // resolve the record before the next observe could close it as
     // edited or rechecked.
     listen("issue-outcome", ({ payload }) => {
-      state.outcomeTracker?.resolve(payload.identity, payload.outcome);
+      state.outcomeTracker?.resolve(payload.identity, payload.outcome, payload.extra);
+    }),
+    // "Ist falsch": the card asks why, the record waits for the answer.
+    listen("issue-holding", ({ payload }) => {
+      state.outcomeTracker?.hold(payload.identity, { reason: payload.reason ?? null });
+    }),
+    listen("issue-released", ({ payload }) => {
+      state.outcomeTracker?.release(payload.identity);
     }),
     // The card is about to apply a fix (see applyIssue in overlay.js).
     listen("issue-applying", ({ payload }) => {
@@ -341,21 +348,27 @@ export async function initMain() {
         invoke("telemetry_flushed").catch(() => {});
       }
     }),
-    // Excluded apps changed from the menu bar, or a word was added to the
-    // dictionary from a suggestion card.
+    // Excluded apps changed from the menu bar, a word was added to the
+    // dictionary or a suggestion marked as wrong on a card, or a rule was
+    // turned off in the settings.
     // The rewrite card's default action or target language changed there.
     listen("config-changed", ({ payload }) => {
       // The payload is the full configuration: the parts the main window
       // keeps in its own state are copied over, all the rest stays.
-      const { excluded_apps, dictionary, default_action, translate_language, telemetry_extended } = payload;
+      const { excluded_apps, dictionary, default_action, translate_language, telemetry_extended, wrong_suggestions, disabled_rules } = payload;
       const added = (dictionary || []).filter((word) => !(state.config.dictionary || []).includes(word));
-      state.config = { ...state.config, excluded_apps, dictionary, default_action, translate_language, telemetry_extended };
+      const rulesChanged = (disabled_rules || []).join(",") !== (state.config.disabled_rules || []).join(",");
+      state.config = { ...state.config, excluded_apps, dictionary, default_action, translate_language, telemetry_extended, wrong_suggestions, disabled_rules };
       syncOutcomeTracker();
       renderExcludedApps();
+      renderWrongSuggestions();
       noteDictionary(added);
       const select = document.querySelector("#default-action");
       if (select && !isEditing(select)) select.value = default_action;
       checker.setDictionary(dictionary || []);
+      checker.setWrong(wrong_suggestions || []);
+      // LanguageTool's fingerprint covers the turned-off rules: re-check.
+      if (rulesChanged) void refreshFingerprint();
       schedulePublish();
     }),
     listen("pause-changed", ({ payload }) => void setPaused(Boolean(payload))),
@@ -380,6 +393,7 @@ export async function initMain() {
   }
   syncOutcomeTracker();
   checker.setDictionary(state.config.dictionary || []);
+  checker.setWrong(state.config.wrong_suggestions || []);
   state.accessibility = await invoke("get_accessibility_status");
   renderSettings();
   await refreshFingerprint();

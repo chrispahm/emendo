@@ -68,11 +68,35 @@ function mockOverlayPayload() {
 const MOCK_SHORTCUT = params.get("os") === "windows" || /Windows/.test(navigator.userAgent) ? "Control+Alt+Shift+KeyE" : "Control+Alt+KeyE";
 const mockShortcuts = [{ action: "improve", shortcut: { keys: MOCK_SHORTCUT, key: "E" }, default: { keys: MOCK_SHORTCUT, key: "E" }, error: null }];
 
+// ?wrong=1 starts with marked suggestions (the settings list and its rule offer).
+const MOCK_WRONG = params.get("wrong") === "1"
+  ? [
+      { sentence: "Hallo Vera,\nwir sehen uns morgen.", start: 12, end: 15, original: "wir", replacement: "Wir", reason: "already_correct", category: "correctness", source: "llm", rule: null, spelling: false, at: "2026-11-24T09:12:00Z" },
+      ...["Das ist gut, und wir gehen.", "Er kam, und sie ging.", "Wir lachen, und ihr weint."].map((sentence, i) => ({ sentence, start: 0, end: 3, original: sentence.slice(0, 3), replacement: sentence.slice(0, 3), reason: null, category: "correctness", source: "lt", rule: "COMMA_RULE", spelling: false, at: `2026-11-2${i + 1}T10:00:00Z` })),
+    ]
+  : [];
+
 const mockCommands = {
-  get_config: () => ({ provider: params.get("provider") || "custom", base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "", start_at_login: true, telemetry_url: null, telemetry_errors: false, telemetry_extended: false, telemetry_asked: false }),
+  get_config: () => ({ provider: params.get("provider") || "custom", base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "", start_at_login: true, telemetry_url: null, telemetry_errors: false, telemetry_extended: false, telemetry_asked: false, wrong_suggestions: MOCK_WRONG, disabled_rules: [], learn_from_wrong: null }),
   get_telemetry_info: () => ({ install_id: "3f2b9999-mock", url: params.get("consent") === "1" ? "https://key@host/glitchtip/1" : "" }),
   request_deletion: () => null,
   add_to_dictionary: () => null,
+  mark_wrong: ({ entry }) => {
+    console.info("[mock] mark_wrong", entry);
+    return null;
+  },
+  unmark_wrong: (args) => {
+    console.info("[mock] unmark_wrong", args);
+    return null;
+  },
+  clear_wrong: () => {
+    console.info("[mock] clear_wrong");
+    return null;
+  },
+  set_rule_disabled: (args) => {
+    console.info("[mock] set_rule_disabled", args);
+    return null;
+  },
   // ?lang=de shows the UI in German.
   get_language: () => ({ setting: params.get("lang") || "", resolved: params.get("lang") || "en", system: "en" }),
   set_language: ({ language }) => {

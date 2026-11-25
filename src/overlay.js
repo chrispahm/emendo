@@ -3,8 +3,9 @@ import { getLanguage, setLanguage, t } from "./i18n.js";
 import { SELECTION_KEY, closeRevision, endRewrite, onRewriteChange, onRewriteClick, onRewritePartial, openSelectionCard, renderRewriteCard, submitRevision } from "./rewrite-card.js";
 import { applyPlan, identityOf, outcomeIssue } from "./outcomes.js";
 import { app, loadLanguage, state } from "./state.js";
-import { reportFailure } from "./telemetry.js";
+import { report, reportFailure } from "./telemetry.js";
 import { ICONS, escapeHtml } from "./ui.js";
+import { REASONS, canOfferExample, exampleReport, wrongEntry } from "./wrong.js";
 
 /** The card's word for a suggestion: the same identity the main window computes. */
 const outcomeOf = (issue, outcome) => ({ identity: identityOf(outcomeIssue(issue)), outcome });
@@ -30,6 +31,9 @@ export const overlay = {
   // at the selection, whose state is `rw` (see openSelectionCard).
   kind: "issue",
   rw: null,
+  // After "Ist falsch": the panel that asks why, in place of the suggestion
+  // ({ issue, entry, identity, reason, offer, previewing, sent }), or null.
+  feedback: null,
 };
 
 /**
@@ -47,6 +51,7 @@ export function renderOverlay() {
   const card = document.querySelector("#overlay-card");
   card.addEventListener("change", (event) => {
     if (overlay.kind === "selection") onRewriteChange(event);
+    else if (event.target.classList.contains("example-check")) toggleExamplePreview(event.target.checked);
   });
   card.addEventListener("submit", (event) => {
     event.preventDefault();
@@ -70,6 +75,19 @@ export function renderOverlay() {
       void applyIssue(overlay.listed[Number(button.dataset.index)], button);
     } else if (button.classList.contains("ignore")) {
       ignoreIssue(overlay.listed[Number(button.dataset.index)]);
+    } else if (button.classList.contains("wrong")) {
+      markWrong(overlay.listed[Number(button.dataset.index)]);
+    } else if (button.classList.contains("reason")) {
+      setWrongReason(button.dataset.reason);
+    } else if (button.classList.contains("wrong-undo")) {
+      undoWrong();
+    } else if (button.classList.contains("wrong-close")) {
+      closeFeedback();
+      renderOverlayState();
+    } else if (button.classList.contains("example-cancel")) {
+      toggleExamplePreview(false);
+    } else if (button.classList.contains("example-send")) {
+      sendExample();
     } else if (button.classList.contains("add-word")) {
       addToDictionary(overlay.listed[Number(button.dataset.index)]);
     }
@@ -91,7 +109,7 @@ function setOverlayPointer(inside, source) {
   } else {
     // The rewrite card is bigger and further from its handle: give the
     // cursor more time, and keep it while an instruction is being typed.
-    const delay = overlay.holdOpen ? 4000 : overlay.kind === "selection" ? 1200 : 350;
+    const delay = overlay.holdOpen || overlay.feedback ? 4000 : overlay.kind === "selection" ? 1200 : 350;
     overlay.collapseTimer = setTimeout(() => {
       if (!overlay.rw?.revising) void setOverlayExpanded(false);
     }, delay);
@@ -159,6 +177,7 @@ export async function setOverlayExpanded(expanded) {
     app.dataset.mode = overlay.expanded ? "expanded" : "collapsed";
     overlay.busy = false;
     if (!overlay.expanded && overlay.kind === "selection") endRewrite();
+    if (!overlay.expanded) closeFeedback();
     if (!overlay.expanded && overlay.anchor) {
       overlay.anchor = null;
       renderOverlayState();
@@ -181,6 +200,7 @@ async function openAnchoredCard(hover) {
   // While typing an instruction, the rewrite card stays.
   if (overlay.rw?.revising) return;
   if (overlay.kind === "selection") endRewrite();
+  closeFeedback();
   overlay.anchor = hover;
   renderOverlayState();
   if (overlay.expanded) await fitExpandedCard({ force: true });
@@ -254,12 +274,138 @@ function addToDictionary(issue) {
   });
 }
 
+/**
+ * "Ist falsch": hides the suggestion for good (stored in the settings), and
+ * asks — optionally — why. The outcome record waits for the answer
+ * (`issue-holding`) until the panel closes.
+ */
+function markWrong(issue) {
+  closeFeedback();
+  const entry = wrongEntry(issue, new Date().toISOString());
+  const identity = identityOf(outcomeIssue(issue));
+  state.overlay = { ...state.overlay, issues: state.overlay.issues.filter((other) => other !== issue) };
+  overlay.holdOpen = true;
+  overlay.feedback = { issue, entry, identity, reason: null, offer: false, previewing: false, sent: false };
+  void emitTo("main", "issue-holding", { identity, reason: null });
+  invoke("mark_wrong", { entry }).catch((error) => {
+    console.warn("[emendo] marking as wrong failed", error);
+    reportFailure("mark-wrong", error);
+  });
+  renderOverlayState();
+  void fitExpandedCard({ force: true });
+  // The example is offered only when extended telemetry, which sends it
+  // anyway, is off and there is a server to send it to.
+  const feedback = overlay.feedback;
+  Promise.all([invoke("get_telemetry_info"), invoke("get_config")])
+    .then(([info, config]) => {
+      if (overlay.feedback !== feedback) return;
+      feedback.offer = canOfferExample({ url: info?.url, extended: Boolean(config?.telemetry_extended) });
+      renderOverlayState();
+      void fitExpandedCard({ force: true });
+    })
+    .catch(() => {});
+}
+
+/** A reason chip: picks it, or unpicks it when it was picked. */
+function setWrongReason(reason) {
+  const feedback = overlay.feedback;
+  if (!feedback || !REASONS.includes(reason)) return;
+  feedback.reason = feedback.reason === reason ? null : reason;
+  feedback.entry = { ...feedback.entry, reason: feedback.reason };
+  void emitTo("main", "issue-holding", { identity: feedback.identity, reason: feedback.reason });
+  invoke("mark_wrong", { entry: feedback.entry }).catch((error) => reportFailure("mark-wrong", error));
+  renderOverlayState();
+}
+
+/** "Rückgängig": the suggestion is back, as if it had never been marked. */
+function undoWrong() {
+  const feedback = overlay.feedback;
+  if (!feedback) return;
+  overlay.feedback = null;
+  const { sentence, start, end, replacement } = feedback.entry;
+  invoke("unmark_wrong", { sentence, start, end, replacement }).catch((error) => reportFailure("unmark-wrong", error));
+  void emitTo("main", "issue-released", { identity: feedback.identity });
+  if (!state.overlay.issues.some((other) => other.key === feedback.issue.key)) {
+    state.overlay = { ...state.overlay, issues: [...state.overlay.issues, feedback.issue] };
+  }
+  renderOverlayState();
+  void fitExpandedCard({ force: true });
+}
+
+/** The panel closes (✕, the card closes, another word): the outcome goes out with the reason. */
+function closeFeedback() {
+  const feedback = overlay.feedback;
+  if (!feedback) return;
+  overlay.feedback = null;
+  void emitTo("main", "issue-outcome", { identity: feedback.identity, outcome: "wrong", extra: { reason: feedback.reason } });
+}
+
+function toggleExamplePreview(on) {
+  if (!overlay.feedback) return;
+  overlay.feedback.previewing = on;
+  renderOverlayState();
+  void fitExpandedCard({ force: true });
+}
+
+/** "Senden": the one example, exactly as the preview shows it. */
+function sendExample() {
+  const feedback = overlay.feedback;
+  if (!feedback?.offer || !feedback.previewing) return;
+  void report("wrong-suggestion-report", exampleReport(feedback.issue, feedback.reason));
+  feedback.previewing = false;
+  feedback.sent = true;
+  renderOverlayState();
+}
+
+/** The panel after "Ist falsch". */
+function feedbackHtml(feedback) {
+  const { issue, reason, offer, previewing, sent } = feedback;
+  // The preview shows every field the report carries.
+  const report = exampleReport(issue, reason);
+  const original = issue.segmentText.slice(issue.start, issue.end);
+  const reasons = REASONS.map((value) => `<button class="reason" type="button" data-reason="${value}" aria-pressed="${value === reason}">${escapeHtml(t(`overlay.reason.${value}`))}</button>`).join("");
+  const preview = previewing
+    ? `<div class="example-preview">
+        <div class="example-label">${escapeHtml(t("overlay.example.preview"))}</div>
+        <div class="example-text">${escapeHtml(issue.segmentText.slice(0, issue.start))}<mark>${escapeHtml(original)}</mark>${escapeHtml(issue.segmentText.slice(issue.end))}</div>
+        <div class="example-label">${escapeHtml(t("overlay.example.meta", { replacement: issue.replacement ?? "", reason: reason ? t(`overlay.reason.${reason}`) : "–", details: [report.category, report.source, report.rule].filter(Boolean).join(", ") }))}</div>
+        <div class="example-actions">
+          <button class="example-cancel" type="button">${escapeHtml(t("overlay.example.cancel"))}</button>
+          <button class="example-send" type="button">${escapeHtml(t("overlay.example.submit"))}</button>
+        </div>
+      </div>`
+    : "";
+  const example = !offer
+    ? ""
+    : sent
+      ? `<p class="example-sent">${escapeHtml(t("overlay.example.sent"))}</p>`
+      : `<label class="example-toggle"><input class="example-check" type="checkbox"${previewing ? " checked" : ""} />${escapeHtml(t("overlay.example.send"))}</label>${preview}`;
+  return `
+    <div class="wrong-feedback">
+      <div class="wrong-status"><span>${escapeHtml(t("overlay.wrong.done"))}</span><button class="wrong-undo" type="button">${escapeHtml(t("overlay.undo"))}</button></div>
+      <div class="wrong-ask">
+        <div class="wrong-ask-head"><span>${escapeHtml(t("overlay.wrong.why"))}</span><button class="wrong-close" type="button" aria-label="${escapeHtml(t("overlay.wrong.close"))}">✕</button></div>
+        <div class="wrong-reasons">${reasons}</div>
+        ${example}
+      </div>
+    </div>`;
+}
+
 export function renderOverlayState() {
   const card = document.querySelector("#overlay-card");
   const data = state.overlay;
   if (!card || !data) return;
   if (overlay.kind === "selection") {
     renderRewriteCard(card);
+    return;
+  }
+  if (overlay.feedback) {
+    const { issue, entry, identity, ...shown } = overlay.feedback;
+    const signature = JSON.stringify({ feedback: shown, key: issue.key, language: getLanguage() });
+    if (signature === overlay.renderedSignature) return;
+    overlay.renderedSignature = signature;
+    card.innerHTML = feedbackHtml(overlay.feedback);
+    overlay.listed = [];
     return;
   }
   // Rebuilding the card between mouse-down and mouse-up swallows the click,
@@ -293,6 +439,7 @@ export function renderOverlayState() {
             ${message === null ? `<p class="explaining" aria-label="${escapeHtml(t("overlay.explaining"))}"></p>` : message ? `<p>${escapeHtml(message)}</p>` : ""}
             <div class="suggestion-actions">
               <button class="ignore" data-index="${index}" type="button">${escapeHtml(t("overlay.ignore"))}</button>
+              <button class="wrong" data-index="${index}" type="button">${escapeHtml(t("overlay.wrong"))}</button>
               ${issue.spelling ? `<button class="add-word" data-index="${index}" type="button">${escapeHtml(t("overlay.add_word"))}</button>` : ""}
             </div>
           </li>`;
@@ -370,6 +517,7 @@ export async function initOverlay() {
       if (overlay.anchor && overlay.expanded) void setOverlayExpanded(false);
     }),
     listen("overlay-hidden", () => {
+      closeFeedback();
       overlay.expanded = false;
       overlay.holdOpen = false;
       overlay.anchor = null;

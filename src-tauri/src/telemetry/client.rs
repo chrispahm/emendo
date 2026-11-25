@@ -153,6 +153,7 @@ fn scrub_extra(extra: &mut Map<String, serde_json::Value>) {
 fn gate_and_scrub(mut event: Event<'static>) -> Option<Event<'static>> {
     let class = match event.tags.get("kind").map(String::as_str) {
         Some("deletion-request") => EventClass::DeletionRequest,
+        Some(USER_REPORT_KIND) => EventClass::UserReport,
         _ if event.level == Level::Info => EventClass::Extended,
         _ => EventClass::Error,
     };
@@ -161,7 +162,7 @@ fn gate_and_scrub(mut event: Event<'static>) -> Option<Event<'static>> {
     if consent.url.trim().parse::<Dsn>().is_err() || !allowed(&consent, class) {
         return None;
     }
-    if class == EventClass::Error {
+    if class == EventClass::Error || class == EventClass::UserReport {
         let kind = event.tags.get("kind").cloned().unwrap_or_default();
         let mut limit = rate_limit_slot();
         match limit.admit(&kind, now_secs()) {
@@ -194,6 +195,12 @@ fn gate_and_scrub(mut event: Event<'static>) -> Option<Event<'static>> {
         } else {
             exception.value = Some("(panic message removed)".to_string());
         }
+    }
+    // The example a user sends on purpose carries what its preview showed
+    // (and the install ID, for erasure): no app, model or device details.
+    if class == EventClass::UserReport {
+        event.tags.retain(|key, _| key == "kind");
+        event.contexts.clear();
     }
     // No host, no IP.
     event.server_name = None;
@@ -339,6 +346,16 @@ pub fn warning(kind: &str, class: &str, fields: &[(&str, serde_json::Value)]) {
 /// `{kind, source, category, outcome}` fingerprint (missing parts dropped),
 /// the data as extra. No breadcrumbs.
 pub fn extended(kind: &str, data: serde_json::Value) {
+    let _ = sentry::capture_event(extended_event(kind, &data));
+}
+
+/// The kind of the example a user sends on purpose.
+pub const USER_REPORT_KIND: &str = "wrong-suggestion-report";
+
+/// Sends the example a user chose to send: built like an extended event,
+/// but classed `UserReport` by its kind, so only the URL is needed — and
+/// rate-limited like an error.
+pub fn user_report(kind: &str, data: serde_json::Value) {
     let _ = sentry::capture_event(extended_event(kind, &data));
 }
 
@@ -906,6 +923,60 @@ mod tests {
             crate::report_event("suggestion-outcome".to_string(), suggestion_data("ignored"));
         });
         assert!(events.is_empty(), "the extended switch still gates the command: {events:?}");
+    }
+
+    #[test]
+    fn user_report_needs_only_the_url() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(false, false), "test-install-id", "0.1.0");
+        let events = captured(|| user_report("wrong-suggestion-report", json!({ "segment": "Geheimer Satz" })));
+        assert_eq!(events.len(), 1, "the example goes out with both switches off: {events:?}");
+        assert_eq!(events[0].tags.get("kind").map(String::as_str), Some("wrong-suggestion-report"));
+        assert_eq!(events[0].extra.get("segment").and_then(|v| v.as_str()), Some("Geheimer Satz"));
+        configure(consent_off(), "test-install-id", "0.1.0");
+        let events = captured(|| user_report("wrong-suggestion-report", json!({ "segment": "Geheimer Satz" })));
+        assert!(events.is_empty(), "no url, nothing sent: {events:?}");
+    }
+
+    #[test]
+    fn user_report_carries_only_its_kind_tag() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(false, false), "test-install-id", "0.1.0");
+        set_tag("app", "com.apple.mail");
+        set_tag("model", "m");
+        let events = captured(|| user_report(USER_REPORT_KIND, json!({ "segment": "Ein Satz." })));
+        tags_slot().remove("app");
+        tags_slot().remove("model");
+        assert_eq!(events.len(), 1, "{events:?}");
+        let keys: Vec<&String> = events[0].tags.keys().collect();
+        assert_eq!(keys, ["kind"], "no app, model or other tag beside the previewed fields: {:?}", events[0].tags);
+        assert!(events[0].contexts.is_empty(), "no device or OS context: {:?}", events[0].contexts);
+    }
+
+    #[test]
+    fn report_event_keeps_only_report_fields() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(false, false), "test-install-id", "0.1.0");
+        let events = captured(|| {
+            crate::report_event(
+                "wrong-suggestion-report".to_string(),
+                json!({ "segment": "Hallo Vera, wir.", "original": "wir", "replacement": "Wir", "reason": 3, "secret": "x", "category": "correctness", "source": "llm", "rule": null }),
+            );
+        });
+        assert_eq!(events.len(), 1, "{events:?}");
+        let extra = &events[0].extra;
+        assert!(!extra.contains_key("secret"), "unknown keys are dropped: {extra:?}");
+        assert!(extra.get("reason").is_some_and(|v| v.is_null()), "a non-string value becomes null: {extra:?}");
+        assert_eq!(extra.get("original").and_then(|v| v.as_str()), Some("wir"));
+        // The extended kinds stay gated by their switch.
+        let events = captured(|| crate::report_event("suggestion-outcome".to_string(), suggestion_data("wrong")));
+        assert!(events.is_empty(), "{events:?}");
     }
 
     #[test]
