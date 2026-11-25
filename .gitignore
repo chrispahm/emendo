@@ -12,3 +12,5 @@ src-tauri/windows/WebView2Loader.dll
 emendo-updater.key
 emendo-updater.key.pub
 emendo-updater.password
+# Brainstorming mock-ups and plan workspaces (superpowers)
+.superpowers/
