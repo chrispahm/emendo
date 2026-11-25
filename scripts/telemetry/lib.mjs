@@ -98,6 +98,30 @@ export function nextLink(linkHeader) {
   return null;
 }
 
+/**
+ * The URL of the next page: `current` with the next link's cursor. Only the
+ * cursor is taken from the link, because GlitchTip builds its links without
+ * the path prefix the instance lives under (/glitchtip).
+ *
+ * @param {string | URL} current the URL of the page just fetched
+ * @param {string | null} linkHeader its `Link` response header
+ * @returns {URL | null}
+ */
+export function nextPage(current, linkHeader) {
+  const next = nextLink(linkHeader);
+  if (!next) return null;
+  let cursor;
+  try {
+    cursor = new URL(next, String(current)).searchParams.get("cursor");
+  } catch {
+    return null;
+  }
+  if (!cursor) return null;
+  const url = new URL(String(current));
+  url.searchParams.set("cursor", cursor);
+  return url;
+}
+
 /// The value of one `; name=value` (or `; name="value"`) parameter.
 function paramValue(params, name) {
   const match = params.match(new RegExp(`;\\s*${name}\\s*=\\s*"?([^",]+)"?`));

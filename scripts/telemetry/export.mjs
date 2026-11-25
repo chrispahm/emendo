@@ -11,7 +11,7 @@
 // GLITCHTIP_PROJECT in the environment.
 
 import { writeFileSync } from "node:fs";
-import { nextLink, summarize, toCases } from "./lib.mjs";
+import { nextPage, summarize, toCases } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const summary = args.includes("--summary");
@@ -51,9 +51,9 @@ try {
   for (;;) {
     const response = await fetchPage(url);
     events.push(...(await response.json()));
-    const next = nextLink(response.headers.get("link"));
+    const next = nextPage(url, response.headers.get("link"));
     if (!next) break;
-    url = new URL(next, base);
+    url = next;
   }
 
   const jsonl = events.map((event) => JSON.stringify(event)).join("\n");

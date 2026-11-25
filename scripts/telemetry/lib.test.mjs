@@ -3,7 +3,7 @@
 // summary and the review cases. No server, no fetch, no environment.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { eventKind, nextLink, summarize, toCases } from "./lib.mjs";
+import { eventKind, nextLink, nextPage, summarize, toCases } from "./lib.mjs";
 
 /// One GlitchTip event item: the tags carry the kind, the `context` is the
 /// event's extra, i.e. the Emendo payload it was sent with.
@@ -80,4 +80,15 @@ test("nextLink is null without a results next link", () => {
   assert.equal(nextLink('<https://host/prev>; rel="prev"; results="true"; cursor="abc"'), null);
   assert.equal(nextLink('<https://host/next>; rel="next"; results="false"'), null);
   assert.equal(nextLink('<https://host/prev>; rel="prev", <https://host/next>; rel="next"; results="true"'), "https://host/next");
+});
+
+test("nextPage keeps the current URL and its path prefix, taking only the cursor", () => {
+  // GlitchTip 6.2.6 behind a path prefix: the links lack /glitchtip, and the
+  // header comes wrapped as a Python set.
+  const header = `{'<https://host/api/0/projects/org/proj/events/>; rel="previous"; results="false", <https://host/api/0/projects/org/proj/events/?cursor=cD0x%3D>; rel="next"; results="true"; cursor="cD0x="'}`;
+  const current = "https://host/glitchtip/api/0/projects/org/proj/events/?query=a";
+  assert.equal(String(nextPage(current, header)), "https://host/glitchtip/api/0/projects/org/proj/events/?query=a&cursor=cD0x%3D");
+  assert.equal(String(nextPage("https://host/glitchtip/x/?cursor=old", '<https://host/x/?cursor=new>; rel="next"; results="true"')), "https://host/glitchtip/x/?cursor=new");
+  assert.equal(nextPage(current, '<https://host/x/>; rel="next"; results="false"'), null);
+  assert.equal(nextPage(current, '<https://host/x/>; rel="next"; results="true"'), null, "no cursor, no next page");
 });

@@ -17,7 +17,7 @@
 // GLITCHTIP_PROJECT in the environment. The token needs the scope
 // event:write or event:admin, nothing else.
 
-import { nextLink } from "./lib.mjs";
+import { nextPage } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const installIndex = args.indexOf("--install");
@@ -71,8 +71,7 @@ async function main() {
       const issues = await response.json();
       const own = Array.isArray(issues) ? issues.find((issue) => issue?.project?.slug === project) : null;
       projectId = own?.project?.id ?? null;
-      const next = nextLink(response.headers.get("link"));
-      listUrl = next ? new URL(next) : null;
+      listUrl = nextPage(listUrl, response.headers.get("link"));
     }
   } catch (error) {
     // A network error: the deletion could not be made, the retention
