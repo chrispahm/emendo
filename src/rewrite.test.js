@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { identityOf, outcomeIssue } from "./outcomes.js";
 import { applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, improveTarget, isRewritable, rewriteOutcome, wordDiff } from "./rewrite.js";
 
 const TEXT = "Ich habe das gestern gemacht weil ich zeit hatte. Das Ergebniss war gut.";
@@ -48,6 +49,21 @@ test("fix plan goes back to front with the segment as it reads by then", () => {
   assert.equal("segmentText" in first.remaining[0], false);
   // The accepted ranges point at the replacements in the new text.
   assert.deepEqual(first.accepted.map((r) => first.newText.slice(r.start, r.end)).sort(), ["Zeit", "gemacht, weil"]);
+});
+
+test("fix plan names the outcome records: the fixes as applied, the untouched suggestion carried to the new text", () => {
+  const fixes = [issue(21, 33, "gemacht, weil"), issue(38, 42, "Zeit")];
+  const untouched = issue(54, 63, "Ergebnis");
+  const { segments, outcomes } = fixPlan(fixes, [...fixes, untouched]);
+  assert.deepEqual(outcomes.applied, fixes.map((fix) => identityOf(outcomeIssue(fix))));
+  const { newText } = segments[0];
+  assert.deepEqual(outcomes.carried, [{
+    from: identityOf(outcomeIssue(untouched)),
+    to: identityOf(outcomeIssue({ ...untouched, segmentText: newText, start: 55, end: 64 })),
+    segmentText: newText,
+    start: 55,
+    end: 64,
+  }]);
 });
 
 test("word diff marks changed words and keeps the rest", () => {

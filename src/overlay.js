@@ -1,7 +1,7 @@
 import { emit, emitTo, invoke, listen } from "./bridge.js";
 import { getLanguage, setLanguage, t } from "./i18n.js";
 import { SELECTION_KEY, closeRevision, endRewrite, onRewriteChange, onRewriteClick, onRewritePartial, openSelectionCard, renderRewriteCard, submitRevision } from "./rewrite-card.js";
-import { identityOf, outcomeIssue } from "./outcomes.js";
+import { applyPlan, identityOf, outcomeIssue } from "./outcomes.js";
 import { app, loadLanguage, state } from "./state.js";
 import { reportFailure } from "./telemetry.js";
 import { ICONS, escapeHtml } from "./ui.js";
@@ -317,6 +317,13 @@ export function renderOverlayState() {
  * further suggestions can be applied right away.
  */
 async function applyIssue(issue, button) {
+  const { newText, remaining, carried } = applyPlan(issue, state.overlay.issues);
+  const { identity } = outcomeOf(issue, "applied");
+  // Before the fix: apply_fix changes the field while it runs, and the main
+  // window may see the new text before anything the card sends afterwards.
+  // Marked as applying, the record closes as applied (and the paragraph's
+  // other suggestions keep theirs) whichever comes first.
+  await emitTo("main", "issue-applying", { identity, carried }).catch(() => {});
   try {
     await invoke("apply_fix", {
       segmentStart: issue.segmentStart,
@@ -327,25 +334,17 @@ async function applyIssue(issue, button) {
     });
   } catch (error) {
     console.warn("[emendo] apply_fix failed", error);
+    void emitTo("main", "issue-apply-failed", { identity, carried });
     button.classList.add("failed");
     button.disabled = true;
     button.title = String(error);
     return;
   }
-  const delta = issue.replacement.length - (issue.end - issue.start);
-  const sameParagraph = (other) => other.segmentStart === issue.segmentStart && other.segmentText === issue.segmentText;
-  const remaining = state.overlay.issues
-    .filter((other) => other !== issue && sameParagraph(other))
-    .filter((other) => other.end <= issue.start || other.start >= issue.end)
-    .map(({ segmentStart, segmentText, ...other }) => (other.start >= issue.end ? { ...other, start: other.start + delta, end: other.end + delta } : other));
-  const newText = issue.segmentText.slice(0, issue.start) + issue.replacement + issue.segmentText.slice(issue.end);
   overlay.holdOpen = true;
   // Show the result immediately; the main window publishes the full state next.
   state.overlay = { ...state.overlay, issues: state.overlay.issues.filter((other) => other !== issue) };
   renderOverlayState();
-  // The outcome goes out before the fix: the record is resolved before the
-  // checker's next observe could close it as edited or rechecked first.
-  // (Nothing is reported when the fix failed: the suggestion is still open.)
+  // Closes the record when the main window has not seen the new text yet.
   void emitTo("main", "issue-outcome", outcomeOf(issue, "applied"));
   void emitTo("main", "fix-applied", { segmentStart: issue.segmentStart, oldText: issue.segmentText, newText, remaining });
 }

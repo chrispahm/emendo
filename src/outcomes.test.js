@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { hash } from "./segments.js";
-import { createOutcomeTracker, identityOf, outcomeIssue } from "./outcomes.js";
+import { applyPlan, createOutcomeTracker, identityOf, outcomeIssue } from "./outcomes.js";
 
 const SEGMENT = "Der Chat kann jetzt selbst nachschauen.";
 const issue = (over = {}) => ({
@@ -274,4 +274,109 @@ test("outcomeIssue maps the view's source and verdict to the tracker's words", (
   assert.equal(outcomeIssue(view({ source: "languagetool", rule: "TYPO" })).verdict, "unjudged");
   // The card and the main window compute the same identity.
   assert.equal(identityOf(outcomeIssue(view({ source: "languagetool" }))), `${hash(SEGMENT)}:4:13:Kann:lt`);
+});
+
+// The sequence of a real run: three LanguageTool findings in one
+// paragraph, the card applies one. `apply_fix` takes about half a second,
+// and the main window sees the changed field before the card's "applied".
+const PARA = "ok die app läuft, habe auch schon eine verbesserungen angenommen";
+const lt = (start, end, replacement) => ({ segmentText: PARA, segmentStart: 0, start, end, replacement, source: "languagetool", verdict: "kept" });
+const okFix = lt(0, 2, "Ok");
+const appFix = lt(7, 10, "App");
+const nounFix = lt(39, 53, "Verbesserungen");
+const AFTER = "ok die app läuft, habe auch schon eine Verbesserungen angenommen";
+const after = (view) => ({ ...view, segmentText: AFTER });
+
+test("applyPlan gives the new text, the remaining issues shifted, and their identities before and after", () => {
+  const longer = lt(0, 2, "Okay");
+  const plan = applyPlan(longer, [longer, appFix, nounFix, { ...appFix, segmentStart: 99 }]);
+  assert.equal(plan.newText, "Okay die app läuft, habe auch schon eine verbesserungen angenommen");
+  assert.deepEqual(plan.remaining.map(({ start, end }) => [start, end]), [[9, 12], [41, 55]], "shifted by the longer replacement; other paragraphs are left out");
+  assert.ok(plan.remaining.every((issue) => !("segmentText" in issue) && !("segmentStart" in issue)), "the checker's shape");
+  assert.deepEqual(plan.carried[0], {
+    from: identityOf(outcomeIssue(appFix)),
+    to: identityOf(outcomeIssue({ ...appFix, segmentText: plan.newText, start: 9, end: 12 })),
+    segmentText: plan.newText,
+    start: 9,
+    end: 12,
+  });
+  // An overlapping issue is not carried: the fix removed its span.
+  assert.equal(applyPlan(nounFix, [nounFix, lt(45, 50, "x")]).carried.length, 0);
+});
+
+test("a fix the main window sees before the card's applied closes as applied", () => {
+  const { tracker, calls } = tracked();
+  const views = [okFix, appFix, nounFix];
+  tracker.observe({ fieldKey: "a", issues: views.map(outcomeIssue), hasSegment: (text) => text === PARA });
+  const plan = applyPlan(nounFix, views);
+  tracker.applying(identityOf(outcomeIssue(nounFix)), plan.carried);
+  // The field changed; the card's "applied" is still on its way.
+  tracker.observe({ fieldKey: "a", issues: [after(okFix), after(appFix)].map(outcomeIssue), hasSegment: (text) => text === AFTER, segmentAt: () => AFTER });
+  assert.deepEqual(calls.map((c) => [c.data.original, c.data.outcome]), [["verbesserungen", "applied"]]);
+  assert.equal(calls[0].data.edited_text, null);
+  tracker.resolve(identityOf(outcomeIssue(nounFix)), "applied");
+  assert.equal(calls.length, 1, "the late applied finds the record closed");
+});
+
+test("the other suggestions of the paragraph keep their record across a fix", () => {
+  const { tracker, calls, tick } = clocked();
+  const views = [okFix, appFix, nounFix];
+  tracker.observe({ fieldKey: "a", issues: views.map(outcomeIssue), hasSegment: (text) => text === PARA });
+  tick(4_000);
+  const plan = applyPlan(nounFix, views);
+  tracker.applying(identityOf(outcomeIssue(nounFix)), plan.carried);
+  // The field changed before the checker knows the carried suggestions in
+  // the new text: the view has none of them yet.
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === AFTER, segmentAt: () => AFTER });
+  tracker.resolve(identityOf(outcomeIssue(nounFix)), "applied");
+  // fix-applied reached the checker: the carried suggestions are back.
+  tracker.observe({ fieldKey: "a", issues: [after(okFix), after(appFix)].map(outcomeIssue), hasSegment: (text) => text === AFTER, segmentAt: () => AFTER });
+  tick(1_000);
+  // The card still knows "app" by its old identity: the record answers to it.
+  tracker.resolve(identityOf(outcomeIssue(appFix)), "applied");
+  tracker.flush();
+  assert.deepEqual(
+    calls.map((c) => [c.data.original, c.data.outcome, c.data.segment, c.data.ms]),
+    [
+      ["verbesserungen", "applied", PARA, 4_000],
+      ["app", "applied", AFTER, 5_000],
+      ["ok", "unresolved", AFTER, 5_000],
+    ],
+    "one report per suggestion; the carried ones keep their start time and report the paragraph they ended in",
+  );
+});
+
+test("the carried records survive an observe that comes before the field changed", () => {
+  const { tracker, calls } = tracked();
+  const views = [okFix, appFix, nounFix];
+  tracker.observe({ fieldKey: "a", issues: views.map(outcomeIssue), hasSegment: (text) => text === PARA });
+  tracker.applying(identityOf(outcomeIssue(nounFix)), applyPlan(nounFix, views).carried);
+  tracker.observe({ fieldKey: "a", issues: views.map(outcomeIssue), hasSegment: (text) => text === PARA });
+  assert.equal(calls.length, 0, "nothing closes while the old text is still there");
+  tracker.observe({ fieldKey: "a", issues: [after(okFix), after(appFix)].map(outcomeIssue), hasSegment: (text) => text === AFTER });
+  tracker.flush();
+  assert.deepEqual(calls.map((c) => c.data.outcome), ["applied", "unresolved", "unresolved"]);
+});
+
+test("a failed fix clears the marks: a later edit closes as edited", () => {
+  const { tracker, calls } = tracked();
+  const views = [okFix, appFix, nounFix];
+  tracker.observe({ fieldKey: "a", issues: views.map(outcomeIssue), hasSegment: (text) => text === PARA });
+  const plan = applyPlan(nounFix, views);
+  tracker.applying(identityOf(outcomeIssue(nounFix)), plan.carried);
+  tracker.applyFailed(identityOf(outcomeIssue(nounFix)), plan.carried);
+  tracker.observe({ fieldKey: "a", issues: [after(okFix), after(appFix)].map(outcomeIssue), hasSegment: (text) => text === AFTER });
+  assert.deepEqual(calls.map((c) => [c.data.original, c.data.outcome]), [["ok", "edited"], ["app", "edited"], ["verbesserungen", "edited"]]);
+});
+
+test("a carried record that never shows up again closes as usual after the wait", () => {
+  const { tracker, calls, tick } = clocked();
+  const views = [okFix, appFix, nounFix];
+  tracker.observe({ fieldKey: "a", issues: views.map(outcomeIssue), hasSegment: (text) => text === PARA });
+  tracker.applying(identityOf(outcomeIssue(nounFix)), applyPlan(nounFix, views).carried);
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === AFTER, segmentAt: () => AFTER });
+  assert.deepEqual(calls.map((c) => c.data.outcome), ["applied"], "the carried ones wait");
+  tick(6_000);
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === AFTER, segmentAt: () => AFTER });
+  assert.deepEqual(calls.map((c) => [c.data.original, c.data.outcome]), [["verbesserungen", "applied"], ["ok", "edited"], ["app", "edited"]]);
 });

@@ -3,6 +3,8 @@
 // and the target languages of a translation. Pure functions, tested with
 // `npm test`.
 
+import { identityOf, outcomeIssue } from "./outcomes.js";
+
 /** Longest selection (characters) the model is asked to rewrite. */
 export const REWRITE_LIMIT = 5_000;
 
@@ -73,8 +75,10 @@ export function applyEdits(text, edits) {
  * only replaces a segment that reads exactly so). `all` are the suggestions
  * shown, for what the checker keeps of each changed segment.
  *
- * Returns `steps` (arguments of `apply_fix`, in order) and `segments` (one
- * `fix-applied` message per changed segment).
+ * Returns `steps` (arguments of `apply_fix`, in order), `segments` (one
+ * `fix-applied` message per changed segment) and `outcomes`: the identities
+ * of the fixes, for the outcome tracker's `applying`, and the suggestions
+ * carried into the new texts (see `applyPlan` in outcomes.js).
  */
 export function fixPlan(chosen, all) {
   const bySegment = new Map();
@@ -85,6 +89,7 @@ export function fixPlan(chosen, all) {
   }
   const steps = [];
   const segments = [];
+  const carried = [];
   // Later segments first: replacing in them does not move earlier ones.
   const ordered = [...bySegment.values()].sort((a, b) => b[0].segmentStart - a[0].segmentStart);
   for (const fixes of ordered) {
@@ -95,15 +100,26 @@ export function fixPlan(chosen, all) {
       text = text.slice(0, fix.start) + fix.replacement + text.slice(fix.end);
     }
     const shift = (offset) => offset + fixes.filter((fix) => fix.end <= offset).reduce((sum, fix) => sum + fix.replacement.length - (fix.end - fix.start), 0);
-    const remaining = all
+    const survivors = all
       .filter((other) => other.segmentStart === segmentStart && other.segmentText === segmentText && !fixes.includes(other))
-      .filter((other) => fixes.every((fix) => other.end <= fix.start || other.start >= fix.end))
-      .map(({ segmentStart: _start, segmentText: _text, key: _key, ...other }) => ({ ...other, start: shift(other.start), end: shift(other.end) }));
+      .filter((other) => fixes.every((fix) => other.end <= fix.start || other.start >= fix.end));
+    const remaining = survivors.map(({ segmentStart: _start, segmentText: _text, key: _key, ...other }) => ({ ...other, start: shift(other.start), end: shift(other.end) }));
+    for (const other of survivors) {
+      const start = shift(other.start);
+      const end = shift(other.end);
+      carried.push({
+        from: identityOf(outcomeIssue(other)),
+        to: identityOf(outcomeIssue({ ...other, segmentText: text, start, end })),
+        segmentText: text,
+        start,
+        end,
+      });
+    }
     // Where the replacements ended up in the new text.
     const accepted = fixes.map((fix) => ({ start: shift(fix.start), end: shift(fix.start) + fix.replacement.length }));
     segments.push({ segmentStart, oldText: segmentText, newText: text, remaining, accepted });
   }
-  return { steps, segments };
+  return { steps, segments, outcomes: { applied: chosen.map((issue) => identityOf(outcomeIssue(issue))), carried } };
 }
 
 /** Words, the spaces between them and punctuation, as diff tokens. */

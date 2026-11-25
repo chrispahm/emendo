@@ -69,6 +69,48 @@ export function outcomeIssue(viewIssue) {
 }
 
 /**
+ * What applying `issue` does to its paragraph, worked out before the fix is
+ * made: the new paragraph text, the other suggestions of the paragraph that
+ * survive it (shifted behind the fix, in the checker's shape without the
+ * segment fields), and for each of them its identity before and after — so
+ * the tracker can carry their records over instead of closing them as
+ * edited when the paragraph text changes. Suggestions overlapping the fix
+ * do not survive it.
+ *
+ * @param {Object} issue the view issue being applied
+ * @param {Object[]} issues the view issues the card knows
+ * @returns {{ newText: string, remaining: Object[], carried: { from: string, to: string, segmentText: string, start: number, end: number }[] }}
+ */
+export function applyPlan(issue, issues) {
+  const delta = issue.replacement.length - (issue.end - issue.start);
+  const newText = issue.segmentText.slice(0, issue.start) + issue.replacement + issue.segmentText.slice(issue.end);
+  const sameParagraph = (other) => other.segmentStart === issue.segmentStart && other.segmentText === issue.segmentText;
+  const survivors = issues
+    .filter((other) => other !== issue && sameParagraph(other))
+    .filter((other) => other.end <= issue.start || other.start >= issue.end);
+  const shifted = (other) => (other.start >= issue.end ? { ...other, start: other.start + delta, end: other.end + delta } : other);
+  const remaining = survivors.map((other) => {
+    const { segmentStart, segmentText, ...rest } = shifted(other);
+    return rest;
+  });
+  const carried = survivors.map((other) => {
+    const moved = { ...shifted(other), segmentText: newText };
+    return {
+      from: identityOf(outcomeIssue(other)),
+      to: identityOf(outcomeIssue(moved)),
+      segmentText: newText,
+      start: moved.start,
+      end: moved.end,
+    };
+  });
+  return { newText, remaining, carried };
+}
+
+/** How long a record carried over by a fix waits for its new identity to
+ * show up before it closes the usual way. */
+const CARRY_WAIT_MS = 5_000;
+
+/**
  * Tracks one open record per underlined suggestion and reports each
  * suggestion's one outcome.
  *
@@ -82,6 +124,16 @@ export function createOutcomeTracker({ report, now }) {
   /** identity -> open record. Closed records are dropped, so an identity that
    * comes back later opens a new record. */
   const records = new Map();
+  /** old identity -> new identity of a record carried over by a fix, so the
+   * card's later events, which may still use the old one, find it. */
+  const aliases = new Map();
+
+  /** The open record for `identity`, following carried-over identities. */
+  const lookup = (identity) => {
+    let current = identity;
+    for (let hops = 0; hops < 32 && !records.has(current) && aliases.has(current); hops++) current = aliases.get(current);
+    return [current, records.get(current)];
+  };
 
   const open = (issue, fieldKey) => {
     records.set(identityOf(issue), {
@@ -100,6 +152,9 @@ export function createOutcomeTracker({ report, now }) {
       app: issue.app ?? null,
       cardOpened: false,
       explained: false,
+      // Set by `applying` until the fix is made or fails.
+      applying: false,
+      move: null,
     });
   };
 
@@ -128,6 +183,16 @@ export function createOutcomeTracker({ report, now }) {
     }
   };
 
+  /** A fix moved the record's suggestion: same record, new paragraph and span. */
+  const carry = (identity, record) => {
+    const { to, segmentText, start, end } = record.move;
+    records.delete(identity);
+    record.move = null;
+    Object.assign(record, { segmentText, start, end });
+    records.set(to, record);
+    aliases.set(identity, to);
+  };
+
   return {
     /**
      * One check of one field: open a record for new suggestions, and close
@@ -149,6 +214,22 @@ export function createOutcomeTracker({ report, now }) {
       const present = new Set((issues ?? []).map(identityOf));
       for (const [identity, record] of [...records]) {
         if (present.has(identity) || record.fieldKey !== fieldKey) continue;
+        // The fix being applied changed the paragraph: the card's "applied"
+        // may still be on its way, the record closes as applied now.
+        if (record.applying) {
+          close(identity, record, "applied");
+          continue;
+        }
+        if (record.move) {
+          if (present.has(record.move.to)) {
+            carry(identity, record);
+            continue;
+          }
+          // The field may show the new text before the checker knows the
+          // carried suggestion in it (fix-applied comes after the fix).
+          if (now() - record.move.at < CARRY_WAIT_MS) continue;
+          record.move = null;
+        }
         if (hasSegment?.(record.segmentText)) close(identity, record, "rechecked");
         else close(identity, record, "edited", segmentAt?.(record.segmentStart) ?? null);
       }
@@ -157,14 +238,39 @@ export function createOutcomeTracker({ report, now }) {
 
     /** The user closed the suggestion's life: `applied`, `ignored` or `dictionary`. */
     resolve(identity, outcome) {
-      const record = records.get(identity);
+      const [current, record] = lookup(identity);
       if (!record) return;
-      close(identity, record, outcome);
+      close(current, record, outcome);
+    },
+
+    /**
+     * The card is about to apply the suggestion (before `apply_fix`, which
+     * changes the field while it runs): when the paragraph changes, the
+     * record closes as applied, and the `carried` suggestions (`applyPlan`)
+     * keep their records under their new identities.
+     */
+    applying(identity, carried = []) {
+      const [, record] = lookup(identity);
+      if (record) record.applying = true;
+      for (const move of carried) {
+        const [, other] = lookup(move.from);
+        if (other) other.move = { ...move, at: now() };
+      }
+    },
+
+    /** The fix failed: the field is unchanged, the marks of `applying` go. */
+    applyFailed(identity, carried = []) {
+      const [, record] = lookup(identity);
+      if (record) record.applying = false;
+      for (const move of carried) {
+        const [, other] = lookup(move.from);
+        if (other) other.move = null;
+      }
     },
 
     /** The card opened for the suggestion; `explained` when the explanation was shown too. */
     seen(identity, { explained = false } = {}) {
-      const record = records.get(identity);
+      const [, record] = lookup(identity);
       if (!record) return;
       record.cardOpened = true;
       if (explained) record.explained = true;

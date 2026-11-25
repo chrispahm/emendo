@@ -218,6 +218,11 @@ async function setPaused(paused) {
   }
 }
 
+/** Marks the fixes of a `fixPlan` as being applied, with the carried suggestions. */
+function markApplying({ applied, carried }) {
+  applied.forEach((identity, index) => state.outcomeTracker?.applying(identity, index === 0 ? carried : []));
+}
+
 /** Longest wait for the check of the shortcut's text before giving up. */
 const SHORTCUT_WAIT_MS = 30_000;
 let improving = false;
@@ -248,9 +253,17 @@ async function improveByShortcut() {
     if (!edits.length) {
       return say(coverage === "done" ? "shortcut.clean" : coverage === "failed" ? "rewrite.unchecked" : "shortcut.timeout");
     }
-    const { steps, segments } = fixPlan(edits.map((edit) => edit.issue), issues);
-    for (const step of steps) await invoke("apply_fix", step);
+    const { steps, segments, outcomes } = fixPlan(edits.map((edit) => edit.issue), issues);
+    // Marked before the fixes, as the card does (see applyIssue in overlay.js).
+    markApplying(outcomes);
+    try {
+      for (const step of steps) await invoke("apply_fix", step);
+    } catch (error) {
+      for (const identity of outcomes.applied) state.outcomeTracker?.applyFailed(identity, outcomes.carried);
+      throw error;
+    }
     for (const segment of segments) checker.applied(segment);
+    for (const identity of outcomes.applied) state.outcomeTracker?.resolve(identity, "applied");
     if (coverage !== "done") say("shortcut.applied_partial", { count: edits.length });
   } catch (error) {
     console.warn("[emendo] improve shortcut failed", error);
@@ -304,6 +317,13 @@ export async function initMain() {
     // edited or rechecked.
     listen("issue-outcome", ({ payload }) => {
       state.outcomeTracker?.resolve(payload.identity, payload.outcome);
+    }),
+    // The card is about to apply a fix (see applyIssue in overlay.js).
+    listen("issue-applying", ({ payload }) => {
+      state.outcomeTracker?.applying(payload.identity, payload.carried);
+    }),
+    listen("issue-apply-failed", ({ payload }) => {
+      state.outcomeTracker?.applyFailed(payload.identity, payload.carried);
     }),
     // The card showed a suggestion; `seen` only sets flags, so it may fire
     // again when the explanation arrives.

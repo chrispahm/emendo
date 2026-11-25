@@ -473,8 +473,18 @@ async function acceptRewrite() {
       await invoke("set_overlay_focus", { focus: false });
     }
     if (view.kind === "improve") {
-      const { steps, segments } = fixPlan(view.edits.map((edit) => edit.issue), state.overlay.issues || []);
-      for (const step of steps) await invoke("apply_fix", step);
+      const { steps, segments, outcomes } = fixPlan(view.edits.map((edit) => edit.issue), state.overlay.issues || []);
+      // Marked before the fixes, as the card does (see applyIssue in overlay.js).
+      for (const [index, identity] of outcomes.applied.entries()) {
+        await emitTo("main", "issue-applying", { identity, carried: index === 0 ? outcomes.carried : [] }).catch(() => {});
+      }
+      try {
+        for (const step of steps) await invoke("apply_fix", step);
+      } catch (error) {
+        for (const identity of outcomes.applied) void emitTo("main", "issue-apply-failed", { identity, carried: outcomes.carried });
+        throw error;
+      }
+      for (const identity of outcomes.applied) void emitTo("main", "issue-outcome", { identity, outcome: "applied" });
       for (const segment of segments) void emitTo("main", "fix-applied", segment);
     } else {
       const { start, text } = rw.selection;
