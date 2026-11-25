@@ -14,7 +14,10 @@
 //
 // Usage: node scripts/telemetry/delete.mjs --install <id>
 // Needs GLITCHTIP_URL, GLITCHTIP_TOKEN, GLITCHTIP_ORG and
-// GLITCHTIP_PROJECT in the environment.
+// GLITCHTIP_PROJECT in the environment. The token needs the scope
+// event:write or event:admin, nothing else.
+
+import { nextLink } from "./lib.mjs";
 
 const args = process.argv.slice(2);
 const installIndex = args.indexOf("--install");
@@ -51,28 +54,38 @@ const project = process.env.GLITCHTIP_PROJECT;
 const auth = { Authorization: `Bearer ${token}` };
 
 async function main() {
-  // The deletion filter needs the numeric project id, the events URL works
-  // with the slug: read the id once from the project.
-  const projectUrl = new URL(`api/0/projects/${encodeURIComponent(org)}/${encodeURIComponent(project)}/`, base);
-  let resolved;
+  // The deletion filter needs the numeric project id. It is read from the
+  // install's own issues, not from the project endpoint: that one needs the
+  // scope project:read, the issues need only the event scope the deletion
+  // needs anyway.
+  let listUrl = new URL(`api/0/organizations/${encodeURIComponent(org)}/issues/`, base);
+  listUrl.searchParams.set("query", `user.id:${install}`);
+  let projectId = null;
   try {
-    const response = await fetch(projectUrl, { headers: auth });
-    if (!response.ok) {
-      console.error(`delete.mjs: resolving the project answered ${response.status} ${response.statusText}`);
-      process.exit(1);
+    while (listUrl && projectId == null) {
+      const response = await fetch(listUrl, { headers: auth });
+      if (!response.ok) {
+        console.error(`delete.mjs: listing the install's issues answered ${response.status} ${response.statusText}`);
+        process.exit(1);
+      }
+      const issues = await response.json();
+      const own = Array.isArray(issues) ? issues.find((issue) => issue?.project?.slug === project) : null;
+      projectId = own?.project?.id ?? null;
+      const next = nextLink(response.headers.get("link"));
+      listUrl = next ? new URL(next) : null;
     }
-    resolved = await response.json();
   } catch (error) {
     // A network error: the deletion could not be made, the retention
     // ends the events instead.
-    console.error(`delete.mjs: the project cannot be resolved: ${error?.message ?? error}`);
+    console.error(`delete.mjs: the install's issues cannot be listed: ${error?.message ?? error}`);
     console.log(FALLBACK);
     process.exit(2);
   }
-  if (resolved?.id == null) {
-    console.error("delete.mjs: the project has no id");
-    process.exit(1);
+  if (projectId == null) {
+    console.log(`delete.mjs: no issues of install ${install} in project ${project}; nothing to delete`);
+    process.exit(0);
   }
+  const resolved = { id: projectId };
 
   const deleteUrl = new URL(`api/0/organizations/${encodeURIComponent(org)}/issues/`, base);
   deleteUrl.searchParams.set("query", `user.id:${install}`);

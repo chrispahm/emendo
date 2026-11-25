@@ -182,7 +182,11 @@ curl -s -X DELETE \
 ```
 
 Das Token wird unter *User Settings → API Tokens* angelegt und braucht den
-Scope `event:write` oder `event:admin`. `query=key:value` filtert auf
+Scope `event:write` oder `event:admin`, sonst nichts: `delete.mjs` liest die
+numerische Projekt-ID aus den Issues der Installation, nicht vom
+Projekt-Endpoint (der bräuchte zusätzlich `project:read`). Im Betrieb geprüft
+(25.11.2026): `delete.mjs --install <A>` löschte genau die zwei Issues von A,
+die Issues von B und C blieben; ein zweiter Lauf meldet „nothing to delete“. `query=key:value` filtert auf
 Issue-Tags; bei der Ingestion wird das `user.id` des Events zum Tag
 `user.id`. Weil ein Issue ansonsten die Events aller Installationen
 gruppiert, hängt Emendo die Install-ID als letzten Teil an das Fingerprint
