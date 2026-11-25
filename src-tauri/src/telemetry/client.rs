@@ -118,6 +118,19 @@ fn extended_fingerprint(kind: &str, data: &serde_json::Value) -> Cow<'static, [C
     Cow::Owned(parts)
 }
 
+/// The event's title in GlitchTip, made from its fingerprint parts only —
+/// `kind: class` or `kind: source/category/outcome` — so it carries nothing
+/// the fingerprint does not (no free text). Without it, every issue is
+/// "<untitled>".
+fn title(fingerprint: &[Cow<'static, str>]) -> Option<String> {
+    let (kind, rest) = fingerprint.split_first()?;
+    if rest.is_empty() {
+        return Some(kind.to_string());
+    }
+    let rest: Vec<&str> = rest.iter().map(|part| part.as_ref()).collect();
+    Some(format!("{kind}: {}", rest.join("/")))
+}
+
 fn scrub_value(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::String(text) => *text = scrub::home(text),
@@ -281,10 +294,12 @@ fn error_event(kind: &str, class: &str, fields: &[(&str, serde_json::Value)], br
     for (key, value) in fields {
         extra.insert(key.to_string(), value.clone());
     }
+    let fingerprint = error_fingerprint(kind, class);
     Event {
         event_id: random_uuid(),
         level,
-        fingerprint: error_fingerprint(kind, class),
+        message: title(&fingerprint),
+        fingerprint,
         tags: event_tags(kind),
         breadcrumbs,
         extra,
@@ -324,22 +339,28 @@ pub fn warning(kind: &str, class: &str, fields: &[(&str, serde_json::Value)]) {
 /// `{kind, source, category, outcome}` fingerprint (missing parts dropped),
 /// the data as extra. No breadcrumbs.
 pub fn extended(kind: &str, data: serde_json::Value) {
+    let _ = sentry::capture_event(extended_event(kind, &data));
+}
+
+/// The event `extended` sends.
+fn extended_event(kind: &str, data: &serde_json::Value) -> Event<'static> {
     let mut extra: Map<String, serde_json::Value> = Map::default();
-    if let serde_json::Value::Object(object) = &data {
+    if let serde_json::Value::Object(object) = data {
         for (key, value) in object {
             extra.insert(key.clone(), value.clone());
         }
     }
-    let event = Event {
+    let fingerprint = extended_fingerprint(kind, data);
+    Event {
         event_id: random_uuid(),
         level: Level::Info,
-        fingerprint: extended_fingerprint(kind, &data),
+        message: title(&fingerprint),
+        fingerprint,
         tags: event_tags(kind),
         extra,
         user: user(),
         ..Default::default()
-    };
-    let _ = sentry::capture_event(event);
+    }
 }
 
 /// Drains the client's queue: the queued events are sent, waiting up to
@@ -702,6 +723,19 @@ mod tests {
             "the event carries the number of events it stands for"
         );
         clear_now_for_tests();
+    }
+
+    #[test]
+    fn events_are_titled_from_their_fingerprint_parts_only() {
+        let error = error_event("model-request", "timeout", &[], Values::new(), Level::Error);
+        assert_eq!(error.message.as_deref(), Some("model-request: timeout"));
+        let outcome = extended_event(
+            "suggestion-outcome",
+            &serde_json::json!({ "source": "lt", "category": "correctness", "outcome": "applied", "segment": "Der Geheimsatz" }),
+        );
+        assert_eq!(outcome.message.as_deref(), Some("suggestion-outcome: lt/correctness/applied"));
+        let bare = extended_event("verify-verdict", &serde_json::json!({ "original": "Der Geheimsatz" }));
+        assert_eq!(bare.message.as_deref(), Some("verify-verdict"), "no parts, just the kind; never the text");
     }
 
     #[test]
