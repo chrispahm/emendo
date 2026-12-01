@@ -9,6 +9,8 @@
 #   APPLE_PASSWORD              app-specific password of that Apple ID
 #   EMENDO_PRESET               optional: settings.json a fresh install starts with
 #                               (see src-tauri/preset/README.md)
+#   TAURI_SIGNING_PRIVATE_KEY   content of emendo-updater.key (signs the update files)
+#   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  content of emendo-updater.password
 name: Release
 
 on:
@@ -89,18 +91,13 @@ jobs:
             printf '%s' "$EMENDO_PRESET" >src-tauri/preset/settings.json
           fi
 
-      - name: Build, sign and notarize
-        id: build
+      - name: Build, sign, notarize and publish
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
           # Inside the workspace, so rust-cache keeps the build between runs.
           EMENDO_RELEASE_DIR: ${{ github.workspace }}/src-tauri/target
-        run: scripts/release.sh
-
-      - name: Publish the release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          gh release create "v$VERSION" "${{ steps.build.outputs.dmg }}" \
-            --title "Emendo $VERSION" --generate-notes --target "$GITHUB_SHA"
+        run: scripts/release.sh --publish

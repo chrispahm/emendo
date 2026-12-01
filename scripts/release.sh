@@ -5,8 +5,14 @@
 # (hardened runtime) and notarizes and staples the app. This script then
 # notarizes and staples the DMG as well, so Gatekeeper accepts it offline.
 #
+# With the update key it also writes the update files: the signed app
+# archive (.app.tar.gz + .sig) and latest.json, which installed copies read
+# from the newest GitHub release (plugins.updater in tauri.conf.json).
+# --publish then creates the GitHub release v<version> from HEAD (which must
+# be pushed) with the DMG and the update files, or adds them to it.
+#
 # Usage:
-#   scripts/release.sh
+#   scripts/release.sh [--publish]
 #
 # Prerequisites (one-time):
 #   - a "Developer ID Application" identity in the login keychain
@@ -19,7 +25,19 @@
 #   APPLE_PASSWORD          app-specific password (default: from the keychain item; set in CI)
 #   APPLE_TEAM_ID           team ID (default: taken from the identity's name)
 #   EMENDO_RELEASE_DIR      build directory (default: ~/Library/Developer/Emendo/release)
+#   EMENDO_UPDATER_KEY      private update key (default: emendo-updater.key in the
+#                           checkout, its password in emendo-updater.password next to it)
+#   TAURI_SIGNING_PRIVATE_KEY, TAURI_SIGNING_PRIVATE_KEY_PASSWORD
+#                           the key itself instead of the file (set in CI)
 set -euo pipefail
+
+PUBLISH=0
+for arg in "$@"; do
+  case "$arg" in
+    --publish) PUBLISH=1 ;;
+    *) echo "Unknown argument: $arg" >&2; exit 1 ;;
+  esac
+done
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KEYCHAIN_SERVICE="emendo-notarize"
@@ -59,8 +77,27 @@ else
   echo "▸ No preset settings; fresh installs start with the built-in defaults"
 fi
 
+# The update signature needs the private update key.
+KEY_FILE="${EMENDO_UPDATER_KEY:-$ROOT/emendo-updater.key}"
+if [[ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" && -f "$KEY_FILE" ]]; then
+  export TAURI_SIGNING_PRIVATE_KEY="$(cat "$KEY_FILE")"
+  PASSWORD_FILE="${KEY_FILE%.key}.password"
+  if [[ -f "$PASSWORD_FILE" ]]; then
+    export TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$(tr -d '\n' <"$PASSWORD_FILE")"
+  fi
+fi
+BUILD_CONFIG=()
+if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+  BUILD_CONFIG=(--config '{"bundle":{"createUpdaterArtifacts":true}}')
+elif [[ "$PUBLISH" == 1 ]]; then
+  echo "No update key at $KEY_FILE: installed copies could not update to this release." >&2
+  exit 1
+else
+  echo "⚠ No update key at $KEY_FILE: building without update files." >&2
+fi
+
 echo "▸ Building Emendo $VERSION, signed by $IDENTITY"
-(cd "$ROOT" && npx tauri build --bundles app,dmg)
+(cd "$ROOT" && npx tauri build --bundles app,dmg ${BUILD_CONFIG[@]+"${BUILD_CONFIG[@]}"})
 
 DMG="$(ls -t "$CARGO_TARGET_DIR"/release/bundle/dmg/Emendo_"$VERSION"_*.dmg | head -1)"
 
@@ -70,6 +107,62 @@ xcrun stapler staple "$DMG"
 
 echo "▸ Checking with Gatekeeper"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG"
+
+ASSETS=("$DMG")
+ARCHIVE="$CARGO_TARGET_DIR/release/bundle/macos/Emendo.app.tar.gz"
+if [[ -n "${TAURI_SIGNING_PRIVATE_KEY:-}" ]]; then
+  # One name per version and architecture, so a release can carry several.
+  ARCH="$(uname -m | sed 's/arm64/aarch64/')"
+  UPDATE="$CARGO_TARGET_DIR/release/bundle/macos/Emendo_${VERSION}_${ARCH}.app.tar.gz"
+  cp "$ARCHIVE" "$UPDATE"
+  cp "$ARCHIVE.sig" "$UPDATE.sig"
+  LATEST="$CARGO_TARGET_DIR/release/bundle/macos/latest.json"
+  # Keeps the other platforms of a latest.json already in the release
+  # (the Windows installer is built and uploaded separately).
+  EXISTING="$(mktemp)"
+  if [[ "$PUBLISH" == 1 ]]; then
+    gh release download "v$VERSION" --pattern latest.json --output "$EXISTING" --clobber 2>/dev/null || true
+  fi
+  node - "$EXISTING" "$LATEST" "$VERSION" "darwin-$ARCH" "$UPDATE" <<'JS'
+const fs = require("fs");
+const [existing, out, version, platform, archive] = process.argv.slice(2);
+let manifest = {};
+try { manifest = JSON.parse(fs.readFileSync(existing, "utf8")); } catch {}
+if (manifest.version !== version) manifest = {};
+const name = require("path").basename(archive);
+manifest = {
+  version,
+  notes: manifest.notes ?? "",
+  pub_date: new Date().toISOString().replace(/\.\d+Z$/, "Z"),
+  platforms: {
+    ...manifest.platforms,
+    [platform]: {
+      signature: fs.readFileSync(`${archive}.sig`, "utf8").trim(),
+      url: `https://github.com/chrispahm/emendo/releases/download/v${version}/${name}`,
+    },
+  },
+};
+fs.writeFileSync(out, JSON.stringify(manifest, null, 2) + "\n");
+JS
+  rm -f "$EXISTING"
+  ASSETS+=("$UPDATE" "$UPDATE.sig" "$LATEST")
+  echo "▸ Update files: $(basename "$UPDATE"), latest.json"
+fi
+
+if [[ "$PUBLISH" == 1 ]]; then
+  COMMIT="$(git -C "$ROOT" rev-parse HEAD)"
+  if ! git -C "$ROOT" branch -r --contains "$COMMIT" | grep -q .; then
+    echo "HEAD ($COMMIT) is not pushed; push it before publishing." >&2
+    exit 1
+  fi
+  if gh release view "v$VERSION" >/dev/null 2>&1; then
+    echo "▸ Adding the files to the release v$VERSION"
+    gh release upload "v$VERSION" "${ASSETS[@]}" --clobber
+  else
+    echo "▸ Publishing the release v$VERSION"
+    gh release create "v$VERSION" "${ASSETS[@]}" --title "Emendo $VERSION" --generate-notes --target "$COMMIT"
+  fi
+fi
 
 echo "▸ Done: $DMG"
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
