@@ -7,8 +7,6 @@
 #   APPLE_CERTIFICATE_PASSWORD  password of that .p12
 #   APPLE_ID                    Apple ID used for notarization
 #   APPLE_PASSWORD              app-specific password of that Apple ID
-#   EMENDO_PRESET               optional: settings.json a fresh install starts with
-#                               (see src-tauri/preset/README.md)
 #   TAURI_SIGNING_PRIVATE_KEY   content of emendo-updater.key (signs the update files)
 #   TAURI_SIGNING_PRIVATE_KEY_PASSWORD  content of emendo-updater.password
 name: Release
@@ -82,14 +80,6 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/certificate.p12"
-
-      - name: Add the preset settings
-        env:
-          EMENDO_PRESET: ${{ secrets.EMENDO_PRESET }}
-        run: |
-          if [[ -n "$EMENDO_PRESET" ]]; then
-            printf '%s' "$EMENDO_PRESET" >src-tauri/preset/settings.json
-          fi
 
       - name: Build, sign, notarize and publish
         env:

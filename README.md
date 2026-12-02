@@ -53,9 +53,11 @@ Open the settings from the menu-bar icon. Changes are saved right away.
 
 Cloud providers (OpenAI, Anthropic, Gemini, Mistral, OpenRouter) can be selected as well. The settings then point out that your texts go to that provider.
 
-### Presets for your organisation
+### Settings for your organisation
 
-A `settings.json` in `src-tauri/preset/` is built into the app. A new installation starts with it, so colleagues get your server, model, categories and rewrite modes without setting anything up. Personal data is never taken over: dictionary, marked suggestions, language and telemetry consent. See [src-tauri/preset/README.md](src-tauri/preset/README.md).
+Emendo keeps its settings in `~/Library/Application Support/org.emendo.app/settings.json`. To give colleagues your server, model, categories and rewrite modes, send them that file without your personal entries (`dictionary`, `wrong_suggestions`, `disabled_rules`, the `telemetry_*` switches). They quit Emendo, copy it there, and start Emendo again.
+
+For your own builds, a `settings.json` in `src-tauri/preset/` is built into the app, and a new installation starts with it. See [src-tauri/preset/README.md](src-tauri/preset/README.md). The releases here have no preset.
 
 ### LanguageTool server
 
