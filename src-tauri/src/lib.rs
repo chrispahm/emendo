@@ -125,10 +125,11 @@ fn log_panics() {
     }));
 }
 
-/// The institute's servers, so a fresh install checks without any setup:
-/// the language model (vLLM, OpenAI-compatible) and LanguageTool.
-const DEFAULT_BASE_URL: &str = "http://134.110.30.46:49157/v1/";
-const DEFAULT_LANGUAGETOOL_URL: &str = "http://134.110.30.47:8105";
+/// Servers on this Mac until the settings or a preset name others: the
+/// language model (OpenAI-compatible) and LanguageTool (the README's
+/// docker command).
+const DEFAULT_BASE_URL: &str = "http://localhost:8000/v1/";
+const DEFAULT_LANGUAGETOOL_URL: &str = "http://localhost:8010";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {

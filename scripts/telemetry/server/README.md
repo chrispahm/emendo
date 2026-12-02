@@ -2,7 +2,7 @@
 
 GlitchTip 6 (selbst gehostete Sentry-Fork) nimmt Emendos Telemetrie —
 Fehlerberichte und erweitertes Vorschlags-Feedback — unter
-`https://git-bw.thuenen.de/glitchtip/` entgegen. Es läuft per docker compose
+`https://git.example.org/glitchtip/` entgegen. Es läuft per docker compose
 auf dem GitLab-Host, ist nur über den nginx von GitLab erreichbar, und es wird
 kein Port ins Netz offengelegt (der GlitchTip-Port ist nur an
 `127.0.0.1:8000` gebunden). Die Daten (Postgres, Redis) liegen unter
@@ -123,8 +123,8 @@ sudo gitlab-ctl reconfigure
 Verifizieren:
 
 ```bash
-curl -sI https://git-bw.thuenen.de/glitchtip/   # → 200 oder 302 zum Login
-curl -sI https://git-bw.thuenen.de/             # → immer noch GitLab
+curl -sI https://git.example.org/glitchtip/   # → 200 oder 302 zum Login
+curl -sI https://git.example.org/             # → immer noch GitLab
 ```
 
 Dann ein Test-Event mit der echten DSN senden und im UI ansehen.
@@ -134,14 +134,14 @@ angeführten String sind alle nginx-`$`-Variablen bereits als `\$` escaped.
 ## DSN in den Preset
 
 Achtung: Das UI zeigt die DSN **ohne** den Sub-Pfad an
-(`https://<key>@git-bw.thuenen.de/<project_id>`), weil GlitchTip sie nur aus
+(`https://<key>@git.example.org/<project_id>`), weil GlitchTip sie nur aus
 `GLITCHTIP_DOMAIN` baut. Mit dieser DSN gingen die Events an GitLab. Den Pfad
 in `GLITCHTIP_DOMAIN` aufzunehmen hilft nicht: An mehreren Stellen hängt
 GlitchTip Pfade, die den Präfix schon enthalten, an diese Domain an, und der
 Präfix stünde dann doppelt da. Also `/glitchtip` von Hand einfügen.
 
 Die DSN des Projekts in der Form
-`https://<key>@git-bw.thuenen.de/glitchtip/<project_id>` kommt als
+`https://<key>@git.example.org/glitchtip/<project_id>` kommt als
 `telemetry_url` in den Preset: lokal in `src-tauri/preset/settings.json`
 (ist nicht in git), in CI als Secret `EMENDO_PRESET`. Die App sendet nur,
 wenn die Anwenderin oder der Anwender den jeweiligen Schalter aktiviert hat.
@@ -178,7 +178,7 @@ Issues:
 ```bash
 curl -s -X DELETE \
   -H "Authorization: Bearer $GLITCHTIP_TOKEN" \
-  "https://git-bw.thuenen.de/glitchtip/api/0/organizations/<org>/issues/?query=user.id:<install-id>&project=<project-id>"
+  "https://git.example.org/glitchtip/api/0/organizations/<org>/issues/?query=user.id:<install-id>&project=<project-id>"
 ```
 
 Das Token wird unter *User Settings → API Tokens* angelegt und braucht den
@@ -200,10 +200,10 @@ die Daten dieser Installation. Alle Events verschwinden ohnehin nach
 Nützliche List-Endpoints:
 
 - Events eines Projekts:
-  `GET https://git-bw.thuenen.de/glitchtip/api/0/projects/<org>/<project>/events/`
+  `GET https://git.example.org/glitchtip/api/0/projects/<org>/<project>/events/`
   (Cursor-Pagination über den `Link`-Header).
 - Ein Event als rohes JSON:
-  `GET https://git-bw.thuenen.de/glitchtip/api/0/organizations/<org>/issues/<issue-id>/events/<event-id>/json/`.
+  `GET https://git.example.org/glitchtip/api/0/organizations/<org>/issues/<issue-id>/events/<event-id>/json/`.
 
 ## Retention und Scrubbing
 

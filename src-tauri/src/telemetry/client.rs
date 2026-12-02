@@ -428,7 +428,7 @@ mod tests {
 
     /// The URL of the GlitchTip server used in the tests. No event ever
     /// leaves the machine in a test: the capture swaps the transport.
-    const TEST_URL: &str = "https://key@git-bw.thuenen.de/glitchtip/1";
+    const TEST_URL: &str = "https://key@git.example.org/glitchtip/1";
 
     /// The consent a test needs: the URL set, the switches as given.
     fn consent(errors: bool, extended: bool) -> Consent {
@@ -677,12 +677,12 @@ mod tests {
 
     #[test]
     fn sub_path_dsn_parses_and_keeps_the_prefix_for_the_envelope_url() {
-        let dsn = "https://key@git-bw.thuenen.de/glitchtip/1"
+        let dsn = "https://key@git.example.org/glitchtip/1"
             .parse::<Dsn>()
             .expect("the sub-path DSN parses");
         let envelope_url = dsn.envelope_api_url();
         assert!(
-            envelope_url.as_str().starts_with("https://git-bw.thuenen.de/glitchtip/"),
+            envelope_url.as_str().starts_with("https://git.example.org/glitchtip/"),
             "the envelope URL keeps the /glitchtip/ prefix: {envelope_url}"
         );
     }

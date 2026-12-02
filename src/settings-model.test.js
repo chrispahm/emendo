@@ -133,7 +133,7 @@ test("listForSave reports which new row got which id", () => {
 });
 
 test("providers fill in their base URL; a custom server keeps the one entered", () => {
-  assert.equal(baseUrlFor("ollama", "http://134.110.30.46:49157/v1/"), "http://localhost:11434/v1/");
+  assert.equal(baseUrlFor("ollama", "http://localhost:8000/v1/"), "http://localhost:11434/v1/");
   assert.equal(baseUrlFor("custom", "http://localhost:11434/v1/"), "http://localhost:11434/v1/");
   assert.equal(providerFor("someday").id, "custom");
   assert.equal(providerFor(undefined).id, "custom");

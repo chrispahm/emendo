@@ -1,6 +1,4 @@
-//! Windows adapter: UI Automation (UIA). How Windows exposes text, what was
-//! measured and why it is done this way:
-//! `docs/superpowers/specs/2026-11-06-windows-ui-automation.md`.
+//! Windows adapter: UI Automation (UIA).
 //!
 //! All UIA objects live on one thread (the monitor, in the COM multithreaded
 //! apartment): Microsoft's guidance is that a UIA client must not call UIA

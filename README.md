@@ -89,7 +89,7 @@ While `npm run dev` runs, you can try the interface in a browser with sample dat
 
 **Releases.** Raise `version` in `src-tauri/tauri.conf.json` and run `npm run release -- --publish`. It builds, signs and notarizes the app, then creates the GitHub release with the DMG and the update files. It needs a "Developer ID Application" certificate and the update key `emendo-updater.key`. It also needs the notarization password in the keychain (`security add-generic-password -a "<apple-id>" -s emendo-notarize -w`).
 
-**Windows** builds and checks text in Notepad and Edge, but cannot apply suggestions yet. See [docs/superpowers/plans/2026-11-09-windows-adapter.md](docs/superpowers/plans/2026-11-09-windows-adapter.md).
+**Windows** builds and checks text in Notepad and Edge, but cannot apply suggestions yet.
 
 ## License
 
