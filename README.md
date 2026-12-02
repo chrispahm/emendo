@@ -18,24 +18,35 @@ Emendo is a writing assistant like Grammarly, for organisations that must not se
 
   ![The rewrite card at a selected sentence](docs/images/rewrite.png)
 
-- **Improve with a shortcut.** A shortcut (<kbd>⌃⌥E</kbd> by default) applies every suggestion in the selection, or in the paragraph at the cursor, without opening a card.
+- **Improve with a shortcut.** A shortcut (by default <kbd>⌃⌥E</kbd> on macOS, <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>E</kbd> on Windows) applies every suggestion in the selection, or in the paragraph at the cursor, without opening a card.
 - **LanguageTool (optional).** A [LanguageTool](https://languagetool.org) server adds a fast rule-based check. The model reviews each finding in context before it is shown, and drops the wrong ones (names flagged as misspelled, for example).
-- **Long documents.** Emendo checks the paragraph you are working on and the text on screen. *Check Whole Document* in the menu bar checks all of it.
-- **Menu bar status.** A green dot means Emendo is checking in the app in front. A red dot means something is wrong, for example the server cannot be reached. You can turn Emendo off per app, permanently or for an hour. Terminals, code editors and password managers are off by default, and password fields are never read.
+- **Long documents.** Emendo checks the paragraph you are working on and the text on screen. *Check Whole Document* in the menu of Emendo's icon checks all of it.
+- **Status at a glance.** Emendo's icon sits in the menu bar on macOS and in the notification area of the taskbar on Windows. A green dot means Emendo is checking in the app in front. A red dot means something is wrong, for example the server cannot be reached. You can turn Emendo off per app, permanently or for an hour. Terminals, code editors and password managers are off by default, and password fields are never read.
 - **English and German** user interface.
 
 ## Installation
+
+### macOS
 
 1. Download the DMG from [Releases](https://github.com/chrispahm/emendo/releases/latest) and drag Emendo into *Applications*. It needs macOS on Apple Silicon.
 2. Start Emendo. It lives in the menu bar and has no Dock icon.
 3. Allow Emendo in **System Settings → Privacy & Security → Accessibility**. Emendo needs this to read and edit the text field you type in.
 4. Enter your server under *Settings → Language model*.
 
+### Windows
+
+1. Download `Emendo_<version>_x64-setup.exe` from [Releases](https://github.com/chrispahm/emendo/releases/latest) and run it. It installs Emendo for your user account, without administrator rights.
+2. The installer is not code-signed yet, so Windows SmartScreen may warn about an unknown publisher. Click *More info → Run anyway*.
+3. Emendo starts with Windows. Its icon is in the notification area of the taskbar (possibly behind the ^ arrow). Windows needs no extra permission.
+4. Enter your server under *Settings → Language model*.
+
+On Windows Emendo works in Word, Outlook, PowerPoint text boxes, Edge, Chrome, Firefox, Notepad and most other apps whose text fields support UI Automation. Fields of older .NET (WinForms) apps and PowerPoint's notes are not checked yet, and apps that run as administrator cannot be read.
+
 Emendo updates itself when a new release comes out.
 
 ## Settings
 
-Open the settings from the menu-bar icon. Changes are saved right away.
+Open the settings from Emendo's icon in the menu bar (macOS) or the notification area (Windows). Changes are saved right away.
 
 | Page | What you set there |
 |---|---|
@@ -55,7 +66,7 @@ Cloud providers (OpenAI, Anthropic, Gemini, Mistral, OpenRouter) can be selected
 
 ### Settings for your organisation
 
-Emendo keeps its settings in `~/Library/Application Support/org.emendo.app/settings.json`. To give colleagues your server, model, categories and rewrite modes, send them that file without your personal entries (`dictionary`, `wrong_suggestions`, `disabled_rules`, the `telemetry_*` switches). They quit Emendo, copy it there, and start Emendo again.
+Emendo keeps its settings in `~/Library/Application Support/org.emendo.app/settings.json` on macOS and in `%APPDATA%\org.emendo.app\settings.json` on Windows. To give colleagues your server, model, categories and rewrite modes, send them that file without your personal entries (`dictionary`, `wrong_suggestions`, `disabled_rules`, the `telemetry_*` switches). They quit Emendo, copy it there, and start Emendo again.
 
 For your own builds, a `settings.json` in `src-tauri/preset/` is built into the app, and a new installation starts with it. See [src-tauri/preset/README.md](src-tauri/preset/README.md). The releases here have no preset.
 
@@ -84,14 +95,16 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 `dev:app` signs the dev app with your Apple Development certificate, so the Accessibility permission survives rebuilds. Allow `~/Library/Developer/Emendo/Emendo Dev.app` once under Accessibility.
 
+On Windows, start the app with `npm run tauri dev` instead (`dev:app` is for macOS). Rust works with the MSVC toolchain (Visual Studio Build Tools with *Desktop development with C++*) or the GNU toolchain. Run it from a normal, non-elevated terminal: an elevated Emendo would also reach administrator windows, which a normal installation cannot.
+
 While `npm run dev` runs, you can try the interface in a browser with sample data:
 
 - http://127.0.0.1:1420/?window=overlay: the suggestion card (`&selection=1` for the rewrite card)
 - http://127.0.0.1:1420/?window=main: the settings (`&lang=de` for German)
 
-**Releases.** Raise `version` in `src-tauri/tauri.conf.json` and run `npm run release -- --publish`. It builds, signs and notarizes the app, then creates the GitHub release with the DMG and the update files. It needs a "Developer ID Application" certificate and the update key `emendo-updater.key`. It also needs the notarization password in the keychain (`security add-generic-password -a "<apple-id>" -s emendo-notarize -w`).
+**Releases.** Raise `version` in `src-tauri/tauri.conf.json` and push it to `main`. The *Release* workflow builds, signs and notarizes the macOS app and creates the GitHub release with the DMG and the update files. Then it builds the Windows installer and adds it to the same release, with its entry in `latest.json`. If only the Windows build fails, fix it and push again without raising the version: the workflow adds the installer to the existing release.
 
-**Windows** builds and checks text in Notepad and Edge, but cannot apply suggestions yet.
+To release by hand: `npm run release -- --publish` on a Mac (needs a "Developer ID Application" certificate, the update key `emendo-updater.key` and the notarization password in the keychain: `security add-generic-password -a "<apple-id>" -s emendo-notarize -w`), and `scripts\release-windows.ps1 -Publish` on Windows (needs the same update key and the GitHub CLI).
 
 ## License
 

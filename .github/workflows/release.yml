@@ -1,6 +1,9 @@
 # Publishes a signed, notarized DMG as a GitHub release when main carries a
-# version (src-tauri/tauri.conf.json) that has no release yet. Pushes that
-# keep the version only run the cheap version check.
+# version (src-tauri/tauri.conf.json) that has no release yet, then adds the
+# Windows installer to it (scripts/release-windows.ps1). The Windows job also
+# runs alone when the release exists but has no installer yet, e.g. after a
+# fix of the Windows build; otherwise pushes that keep the version only run
+# the cheap version check.
 #
 # Secrets:
 #   APPLE_CERTIFICATE           base64 of the "Developer ID Application" .p12
@@ -26,17 +29,27 @@ jobs:
     outputs:
       version: ${{ steps.check.outputs.version }}
       new: ${{ steps.check.outputs.new }}
+      windows: ${{ steps.check.outputs.windows }}
     steps:
       - uses: actions/checkout@v5
       - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           VERSION="$(jq -r .version src-tauri/tauri.conf.json)"
           echo "version=$VERSION" >>"$GITHUB_OUTPUT"
           if git ls-remote --exit-code --tags origin "refs/tags/v$VERSION" >/dev/null; then
-            echo "v$VERSION is already released; bump the version to publish a new release."
             echo "new=false" >>"$GITHUB_OUTPUT"
+            if gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | grep -q -- '-setup\.exe$'; then
+              echo "v$VERSION is already released; bump the version to publish a new release."
+              echo "windows=false" >>"$GITHUB_OUTPUT"
+            else
+              echo "v$VERSION has no Windows installer yet; the Windows job adds it."
+              echo "windows=true" >>"$GITHUB_OUTPUT"
+            fi
           else
             echo "new=true" >>"$GITHUB_OUTPUT"
+            echo "windows=true" >>"$GITHUB_OUTPUT"
           fi
 
   release:
@@ -91,3 +104,48 @@ jobs:
           # Inside the workspace, so rust-cache keeps the build between runs.
           EMENDO_RELEASE_DIR: ${{ github.workspace }}/src-tauri/target
         run: scripts/release.sh --publish
+
+  windows:
+    needs: [version, release]
+    # After the macOS job, which creates the release and its latest.json; or
+    # alone, when that job had nothing to do (the release exists without the
+    # installer). Never after a failed macOS job.
+    if: >-
+      !cancelled() && needs.version.outputs.windows == 'true'
+      && (needs.release.result == 'success' || needs.release.result == 'skipped')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    env:
+      # Inside the workspace, so rust-cache keeps the build between runs; the
+      # tests and the release build share it.
+      CARGO_TARGET_DIR: ${{ github.workspace }}\src-tauri\target
+      EMENDO_RELEASE_DIR: ${{ github.workspace }}\src-tauri\target
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - run: npm ci
+
+      - run: npm test
+
+      - name: Rust tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Build the installer and add it to the release
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-windows.ps1 -Publish
