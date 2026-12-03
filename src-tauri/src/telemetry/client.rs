@@ -147,8 +147,8 @@ fn scrub_extra(extra: &mut Map<String, serde_json::Value>) {
 }
 
 /// The single gate, applied by `before_send` to every event (SDK-captured
-/// panics included): the consent filter, the error rate limit, the privacy
-/// scrub, the no-host/no-IP rule, and the install ID as the last part of
+/// panics included): the consent filter, the error rate limit, the current
+/// persistent tags, the privacy scrub, the no-host/no-IP rule, and the install ID as the last part of
 /// every fingerprint.
 fn gate_and_scrub(mut event: Event<'static>) -> Option<Event<'static>> {
     let class = match event.tags.get("kind").map(String::as_str) {
@@ -179,6 +179,14 @@ fn gate_and_scrub(mut event: Event<'static>) -> Option<Event<'static>> {
         if !event.tags.contains_key("kind") && event.breadcrumbs.is_empty() {
             event.breadcrumbs = recent_breadcrumbs();
         }
+    }
+    // The persistent tags as set_tag last wrote them, over the scope's:
+    // sentry keeps a scope per thread, copied when the thread first sends,
+    // and the scope's tags win over the event's. A thread that sends rarely
+    // would otherwise report the app it saw first (on Windows, the monitor
+    // thread sets `app`, other threads send).
+    for (key, value) in tags_slot().clone() {
+        event.tags.insert(key, value);
     }
     // Scrub the message and the string values of extra.
     if let Some(message) = &mut event.message {
@@ -938,6 +946,26 @@ mod tests {
         configure(consent_off(), "test-install-id", "0.1.0");
         let events = captured(|| user_report("wrong-suggestion-report", json!({ "segment": "Geheimer Satz" })));
         assert!(events.is_empty(), "no url, nothing sent: {events:?}");
+    }
+
+    #[test]
+    fn a_tag_set_on_another_thread_wins_over_this_threads_scope() {
+        let _guard = locked();
+        let _off = ClientOff;
+        reset_rate_limit_for_tests();
+        configure(consent(true, false), "test-install-id", "0.1.0");
+        // Windows: the monitor thread sets `app` on every app switch, events
+        // go out from other threads, whose scope (a copy per thread) still
+        // has the app they saw first.
+        let events = captured(|| {
+            set_tag("app", "webex");
+            std::thread::spawn(|| set_tag("app", "winword")).join().expect("the tag thread ends");
+            error("model-request", "timeout", &[]);
+        });
+        tags_slot().remove("app");
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].tags.get("app").map(String::as_str), Some("winword"), "{:?}", events[0].tags);
+        assert_eq!(events[0].tags.get("kind").map(String::as_str), Some("model-request"));
     }
 
     #[test]
