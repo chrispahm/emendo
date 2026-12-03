@@ -466,6 +466,21 @@ fn apply_excluded_apps(config: &AppConfig) {
     platform::set_excluded_apps(config.excluded_apps.iter().map(|app| app.bundle_id.clone()).collect());
 }
 
+/// Names the built-in rewrite modes and categories in `language` where the
+/// user has not renamed them. A settings file keeps the names it was
+/// created with — in English when that was before the UI had German, or by
+/// an English system — and the rest of the UI follows the UI language.
+/// Prompts stay: they are the model's, not the user's to read.
+fn localize_names(config: &mut AppConfig, language: &str) {
+    let modes = config.rewrite_modes.iter_mut().map(|mode| (format!("rewrite.{}.name", mode.id), &mut mode.name));
+    let categories = config.categories.iter_mut().map(|category| (format!("category.{}.name", category.id), &mut category.name));
+    for (key, name) in modes.chain(categories) {
+        if i18n::is_translation(&key, name) {
+            *name = i18n::t_in(language, &key);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Category {
     /// Stable identifier the model answers with (lowercase, no spaces).
@@ -1548,6 +1563,8 @@ fn save_config(
     }
     config.default_action = valid_default_action(&config.default_action, &config.rewrite_modes);
     config.dictionary = normalize_dictionary(std::mem::take(&mut config.dictionary));
+    let language = i18n::resolve(&config.language);
+    localize_names(&mut config, language);
     // Shortcuts, marked suggestions and turned-off rules are changed by
     // their own commands; the form does not send them.
     keep_personal_lists(&mut config, &*state.config.lock().map_err(|_| "config mutex poisoned")?);
@@ -1888,6 +1905,7 @@ fn set_language(language: String, app: AppHandle, state: State<'_, AppState>) ->
     let config = {
         let mut config = state.config.lock().map_err(|_| "config mutex poisoned")?;
         config.language = language.clone();
+        localize_names(&mut config, i18n::resolve(&language));
         config.clone()
     };
     write_config(&app, &config)?;
@@ -4450,8 +4468,9 @@ pub fn run() {
             }
             // Before loading: a new configuration's categories are named in it.
             i18n::set_language(i18n::resolve(""));
-            let config = load_config(&app.handle());
+            let mut config = load_config(&app.handle());
             i18n::set_language(i18n::resolve(&config.language));
+            localize_names(&mut config, i18n::language());
             // Telemetry: bound to the effective configuration, with the UI
             // language as a tag. A telemetry failure never keeps the app up.
             telemetry::configure(
@@ -5493,6 +5512,24 @@ mod tests {
         assert_eq!(ids, ["rephrase", "translate", "shorten", "friendly", "formal"]);
         assert_eq!(config.default_action, IMPROVE);
         assert!(config.rewrite_modes.iter().find(|m| m.id == "translate").unwrap().prompt.contains("{language}"));
+    }
+
+    #[test]
+    fn unchanged_built_in_names_follow_the_ui_language() {
+        let mut config: AppConfig = serde_json::from_str(r#"{"base_url":"http://x/v1/","model":""}"#).unwrap();
+        localize_names(&mut config, "en");
+        config.rewrite_modes[1].name = "Mein Übersetzen".into();
+        let prompt = config.rewrite_modes[0].prompt.clone();
+        localize_names(&mut config, "de");
+        let names: Vec<_> = config.rewrite_modes.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names[0], i18n::t_in("de", "rewrite.rephrase.name"));
+        assert_ne!(names[0], i18n::t_in("en", "rewrite.rephrase.name"));
+        // Renamed by the user: kept.
+        assert_eq!(names[1], "Mein Übersetzen");
+        assert_eq!(config.categories[0].name, i18n::t_in("de", "category.correctness.name"));
+        assert_eq!(config.rewrite_modes[0].prompt, prompt);
+        localize_names(&mut config, "en");
+        assert_eq!(config.rewrite_modes[0].name, "Rephrase");
     }
 
     #[test]

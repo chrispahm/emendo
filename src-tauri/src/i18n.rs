@@ -71,6 +71,19 @@ pub fn t(key: &str) -> String {
         .unwrap_or_else(|| key.to_string())
 }
 
+/// The string for `key` in the language `code` (English if it has none).
+pub fn t_in(code: &str, key: &str) -> String {
+    let tables = tables();
+    let index = LOCALES.iter().position(|(other, _)| *other == code).unwrap_or(0);
+    tables[index].get(key).or_else(|| tables[0].get(key)).cloned().unwrap_or_else(|| key.to_string())
+}
+
+/// Whether `value` is what one of the languages has for `key`: a built-in
+/// name the user has not changed.
+pub fn is_translation(key: &str, value: &str) -> bool {
+    tables().iter().any(|table| table.get(key).is_some_and(|text| text == value))
+}
+
 /// `t` with its `{name}` placeholders filled in.
 pub fn tf(key: &str, args: &[(&str, &str)]) -> String {
     args.iter()
