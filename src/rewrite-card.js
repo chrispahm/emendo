@@ -1,6 +1,6 @@
 import { emitTo, invoke } from "./bridge.js";
 import { getLanguage, t } from "./i18n.js";
-import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, defaultTarget, fillLanguage, fixPlan, improveSelection, needsLanguage, rewriteOutcome, wordDiff } from "./rewrite.js";
+import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, defaultTarget, fillLanguage, fixPlan, improveSelection, matchLineBreaks, needsLanguage, rewriteOutcome, wordDiff } from "./rewrite.js";
 import { fitExpandedCard, overlay, renderOverlayState, setOverlayExpanded } from "./overlay.js";
 import { app, state } from "./state.js";
 import { report, reportFailure } from "./telemetry.js";
@@ -191,8 +191,11 @@ function rewriteView(rw) {
     const base = { title: rw.revision ? t("rewrite.revised", { instruction: rw.revision.instruction }) : "", plain, before: entry?.base ?? original };
     if (!entry || (entry.status === "loading" && !entry.text)) return { ...base, kind: "loading" };
     if (entry.status === "error") return { ...base, kind: "error", error: entry.error, final: entry.final };
-    if (entry.status === "done" && entry.text.trim() === original.trim()) return { ...base, kind: "unchanged" };
-    return { ...base, kind: "model", text: entry.text, streaming: entry.status === "loading" };
+    // With the selection's paragraph breaks: the card's diff shows only
+    // what changed, and Accept writes breaks the field reads back as written.
+    const text = matchLineBreaks(original, entry.text);
+    if (entry.status === "done" && text.trim() === original.trim()) return { ...base, kind: "unchanged" };
+    return { ...base, kind: "model", text, streaming: entry.status === "loading" };
   }
   const coverage = state.overlay?.selection?.coverage;
   const { edits, text } = improveSelection(rw.selection, state.overlay?.issues || []);

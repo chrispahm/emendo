@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { identityOf, outcomeIssue } from "./outcomes.js";
-import { applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, improveTarget, isRewritable, rewriteOutcome, wordDiff } from "./rewrite.js";
+import { applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, improveTarget, isRewritable, matchLineBreaks, rewriteOutcome, wordDiff } from "./rewrite.js";
 
 const TEXT = "Ich habe das gestern gemacht weil ich zeit hatte. Das Ergebniss war gut.";
 const issue = (start, end, replacement, extra = {}) => ({ segmentStart: 100, segmentText: TEXT, start, end, replacement, ...extra });
@@ -126,4 +126,30 @@ test("improve skips a suggestion that doubles a word together with another", () 
   const { edits, text: improved } = improveSelection({ start: 0, end: text.length, text }, issues);
   assert.equal(edits.length, 1);
   assert.doesNotMatch(improved, /das das/);
+});
+
+test("a rewrite keeps the selection's paragraph breaks when it has as many paragraphs", () => {
+  // Windows (Telemetry): the field separates paragraphs with \r (and a
+  // line holding a space), the model answers with \n. Written as is, the
+  // first paragraph break did not read back as typed, and only the last
+  // paragraph got replaced.
+  const original = "Dear Ms. Example, \r \rThank you for the update.\r \rI added the statement.\r\rKind regards,\rAlex\r";
+  const answer = "Dear Ms. Example,\n\nThank you for updating it.\n\nI have added the statement.\n\nBest regards,\nAlex";
+  assert.equal(
+    matchLineBreaks(original, answer),
+    "Dear Ms. Example, \r \rThank you for updating it.\r \rI have added the statement.\r\rBest regards,\rAlex\r",
+  );
+  assert.equal(matchLineBreaks("One.\r \rTwo.\r", "One, rephrased.\nTwo, rephrased."), "One, rephrased.\r \rTwo, rephrased.\r");
+});
+
+test("a rewrite with another number of paragraphs takes the selection's line break", () => {
+  assert.equal(matchLineBreaks("A.\rB.\r", "A.\n\nB.\nC."), "A.\r\rB.\rC.\r");
+  assert.equal(matchLineBreaks("A.\r\nB.", "A, B and C.\nD."), "A, B and C.\r\nD.");
+  assert.equal(matchLineBreaks("A.\nB.", "A.\r\nB.\r\nC."), "A.\nB.\nC.");
+});
+
+test("a rewrite of a single line is written as the model gave it", () => {
+  assert.equal(matchLineBreaks("Nur ein Satz.", "Ein Satz.\nUnd noch einer."), "Ein Satz.\nUnd noch einer.");
+  assert.equal(matchLineBreaks("Nur ein Satz.", "Ein Satz."), "Ein Satz.");
+  assert.equal(matchLineBreaks("A.\rB.", ""), "");
 });

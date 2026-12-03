@@ -128,6 +128,50 @@ export function fixPlan(chosen, all) {
   return { steps, segments, outcomes: { applied: chosen.map((issue) => identityOf(outcomeIssue(issue))), carried } };
 }
 
+/** A paragraph break, with the spaces before it and blank lines after it. */
+const SEPARATOR = /[ \t]*(?:\r\n|\r|\n)(?:[ \t]*(?:\r\n|\r|\n))*/g;
+
+/** `text` as paragraphs and the breaks between them, and the breaks before and after them all. */
+function paragraphsOf(text) {
+  const parts = [];
+  const breaks = [];
+  let at = 0;
+  for (const match of text.matchAll(SEPARATOR)) {
+    parts.push(text.slice(at, match.index));
+    breaks.push(match[0]);
+    at = match.index + match[0].length;
+  }
+  parts.push(text.slice(at));
+  const lead = parts[0] === "" && breaks.length ? (parts.shift(), breaks.shift()) : "";
+  const trail = parts[parts.length - 1] === "" && breaks.length ? (parts.pop(), breaks.pop()) : "";
+  return { lead, parts, breaks, trail };
+}
+
+/**
+ * A model's rewrite of `original` (the selection) with the selection's
+ * paragraph breaks: the model answers with \n, fields may hold \r (Word,
+ * Outlook) or \r\n, and a break written differently does not read back as
+ * written (on Windows, only the last paragraph got replaced). With as many
+ * paragraphs as the selection, each break is the selection's own (a line
+ * holding a space included); with another number, every line break is the
+ * selection's kind. The breaks before the first and after the last
+ * paragraph are the selection's. A selection of one line leaves the answer
+ * as it is.
+ *
+ * @param {string} original the selected text
+ * @param {string} output the model's answer
+ * @returns {string}
+ */
+export function matchLineBreaks(original, output) {
+  const kind = original.match(/\r\n|\r|\n/)?.[0];
+  if (!kind || !output) return output;
+  const before = paragraphsOf(original);
+  const after = paragraphsOf(output);
+  const breaks =
+    after.parts.length === before.parts.length ? before.breaks : after.breaks.map((line) => line.replace(/\r\n|\r|\n/g, kind));
+  return before.lead + after.parts.map((part, i) => (i ? breaks[i - 1] : "") + part).join("") + before.trail;
+}
+
 /** Words, the spaces between them and punctuation, as diff tokens. */
 function tokens(text) {
   return text.match(/\s+|[\p{L}\p{N}\p{M}_'’-]+|./gsu) || [];
