@@ -1640,12 +1640,15 @@ fn shift_selection(selection: CFRange, span: CFRange, inserted: isize) -> CFRang
 /// Replaces `start..end` (UTF-16, relative to the segment) inside the segment
 /// `segment_text`, which must currently sit at `segment_start` in the field.
 /// Nothing is written unless the segment is still exactly as checked.
+/// Replaces `start..end` of the segment with `replacement`, always as a
+/// whole (`_whole`: Windows otherwise writes only the changed words).
 pub fn replace_range(
     segment_start: usize,
     segment_text: &str,
     start: usize,
     end: usize,
     replacement: &str,
+    _whole: bool,
 ) -> Result<(), String> {
     let segment: Vec<u16> = segment_text.encode_utf16().collect();
     if start > end || end > segment.len() {

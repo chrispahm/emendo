@@ -3487,9 +3487,11 @@ fn apply_fix(
     start: usize,
     end: usize,
     replacement: String,
+    whole: Option<bool>,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
-    let result = platform::replace_range(segment_start, &segment_text, start, end, &replacement);
+    // `whole`: a rewrite, which replaces the selection in one step.
+    let result = platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false));
     log!(
         "[emendo] apply-fix ok={} after {:?}{}",
         result.is_ok(),

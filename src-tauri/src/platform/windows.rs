@@ -15,6 +15,7 @@ mod paragraphs;
 mod powerpoint;
 mod ranges;
 mod mouse;
+mod clipboard;
 mod replace;
 mod theme;
 mod tray;
@@ -1206,13 +1207,14 @@ pub fn replace_range(
     start: usize,
     end: usize,
     replacement: &str,
+    whole: bool,
 ) -> Result<(), String> {
     let segment: Vec<u16> = segment_text.encode_utf16().collect();
     if start > end || end > segment.len() {
         return Err(t("fix.invalid_range"));
     }
-    let edit = replace::Edit { segment_start, segment, start, end, replacement: replacement.to_string() };
-    let timeout = replace::job_timeout(replacement.encode_utf16().count());
+    let edit = replace::Edit { segment_start, segment, start, end, replacement: replacement.to_string(), whole };
+    let timeout = replace::job_timeout(replacement.encode_utf16().count(), whole);
     with_uia_within(timeout, move |uia| replace::replace(uia, &edit)).unwrap_or_else(|| Err(t("fix.field_gone")))
 }
 

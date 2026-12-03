@@ -491,7 +491,8 @@ async function acceptRewrite() {
       for (const segment of segments) void emitTo("main", "fix-applied", segment);
     } else {
       const { start, text } = rw.selection;
-      await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text });
+      // As a whole, undone in one step: on Windows not word by word.
+      await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text, whole: true });
       void emitTo("main", "rewrite-accepted", { text: view.text });
     }
   } catch (error) {

@@ -1,10 +1,16 @@
 //! Applying a suggestion (plan, step 4.3; spec, section 5 and finding 11).
 //!
-//! Only what changes is written: the original and the replacement are
-//! compared word by word, and each changed part (a hunk) is replaced on its
-//! own, from the last to the first, so the offsets of the earlier ones stay
-//! valid. Retyping a whole rewritten paragraph would take Word seconds and
-//! lose the formatting, footnote marks and fields inside it.
+//! For a suggestion only what changes is written: the original and the
+//! replacement are compared word by word, and each changed part (a hunk) is
+//! replaced on its own, from the last to the first, so the offsets of the
+//! earlier ones stay valid. Retyping a whole paragraph would take Word
+//! seconds and lose the formatting, footnote marks and fields inside it.
+//!
+//! A rewrite (`Edit::whole`) replaces the selection as a whole, as on macOS:
+//! undone in one step, and not dozens of typed parts that each have to read
+//! back. Typed over, Word and Outlook keep a selected paragraph mark and
+//! apply AutoCorrect, so outside classic edit controls it is pasted
+//! (`clipboard`), with typing as the fallback.
 //!
 //! Each hunk is selected through UIA and checked to read the original text.
 //! Then classic edit controls (Win32 `Edit`, RichEdit: Notepad) get
@@ -31,7 +37,7 @@ use windows::{
             Accessibility::{IUIAutomationTextRange, TextPatternRangeEndpoint_End, TextPatternRangeEndpoint_Start},
             Input::KeyboardAndMouse::{
                 SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-                KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_DELETE, VK_RETURN, VK_TAB,
+                KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_CONTROL, VK_DELETE, VK_RETURN, VK_TAB, VK_V,
             },
             WindowsAndMessaging::{
                 GetClassNameW, GetForegroundWindow, IsWindow, SendMessageTimeoutW, SetForegroundWindow,
@@ -41,6 +47,7 @@ use windows::{
     },
 };
 
+use super::clipboard;
 use super::ranges::start_point;
 use super::word::{self, WordText};
 use super::{first_selection, offset_of, range_text, to_wide, Field, Located, Uia};
@@ -63,6 +70,8 @@ pub struct Edit {
     pub start: usize,
     pub end: usize,
     pub replacement: String,
+    /// A rewrite: `start..end` replaced in one step, not word by word.
+    pub whole: bool,
 }
 
 /// One changed part: `start..end` of the text (UTF-16) becomes `text`.
@@ -78,6 +87,13 @@ impl Edit {
     pub(super) fn hunks(&self) -> Vec<Hunk> {
         let replacement: Vec<u16> = self.replacement.encode_utf16().collect();
         let offset = self.segment_start + self.start;
+        if self.whole {
+            let same = self.segment[self.start..self.end] == replacement[..];
+            return (!same)
+                .then(|| Hunk { start: offset, end: self.segment_start + self.end, text: replacement })
+                .into_iter()
+                .collect();
+        }
         hunks(&self.segment[self.start..self.end], &replacement)
             .into_iter()
             .map(|hunk| Hunk { start: hunk.start + offset, end: hunk.end + offset, ..hunk })
@@ -204,9 +220,11 @@ fn typing_attempts(units: usize) -> usize {
     40 + units / 8
 }
 
-/// How long `replace` may take for a replacement of `units` UTF-16 units.
-pub fn job_timeout(units: usize) -> Duration {
-    Duration::from_secs(3) + STEP * typing_attempts(units) as u32
+/// How long `replace` may take for a replacement of `units` UTF-16 units:
+/// a rewrite may be pasted and then typed.
+pub fn job_timeout(units: usize, whole: bool) -> Duration {
+    let tries = if whole { 2 } else { 1 };
+    Duration::from_secs(6) + STEP * (tries * typing_attempts(units)) as u32
 }
 
 /// Where a selection ends up after `span` (start, end) was replaced by
@@ -320,6 +338,27 @@ pub fn key_events(text: &str) -> Vec<INPUT> {
     events
 }
 
+/// Pastes `text` over the selection (Ctrl+V) and waits until `arrived`;
+/// the clipboard is put back either way.
+fn paste_text(text: &str, arrived: impl Fn() -> bool) -> bool {
+    let Some(saved) = clipboard::save() else {
+        return false;
+    };
+    let press = |virtual_key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS| key(virtual_key, 0, flags);
+    let events = [
+        press(VK_CONTROL, Default::default()),
+        press(VK_V, Default::default()),
+        press(VK_V, KEYEVENTF_KEYUP),
+        press(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    let done = clipboard::put_text(text)
+        && unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) } as usize == events.len()
+        && arrived();
+    // Only after the app has read it (or not taken it at all).
+    clipboard::restore(saved);
+    done
+}
+
 fn type_text(text: &str) -> bool {
     let events = key_events(text);
     let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
@@ -358,6 +397,7 @@ fn apply_hunk(
     original: &str,
     expected: &[u16],
     part: (usize, usize),
+    paste: bool,
 ) -> Result<&'static str, String> {
     let located = Located::new(uia, field).ok_or_else(|| t("fix.not_found"))?;
     // Word: the texts compared leave out tracked deletions.
@@ -398,8 +438,21 @@ fn apply_hunk(
             return Err(t("fix.changed_during"));
         }
     }
+    let mut via = "typing";
+    if paste && edit_window(field).is_none() {
+        if paste_text(&text, || arrived(typing_attempts(hunk.text.len()))) {
+            return Ok("pasted");
+        }
+        if read_span(uia, field, hunk.start, hunk.end - hunk.start).as_deref() == Some(original) {
+            // Not taken (no paste there, or the clipboard was busy): typed.
+            log!("[emendo] replace-paste-not-taken");
+        } else {
+            // Taken, but it reads differently: logged below.
+            via = "paste";
+        }
+    }
     // The app handles the typed keys asynchronously.
-    let typed = type_text(&text);
+    let typed = via == "typing" && type_text(&text);
     if typed && arrived(typing_attempts(hunk.text.len())) {
         return Ok("typed");
     }
@@ -410,7 +463,7 @@ fn apply_hunk(
     let want: Vec<u16> = expected.encode_utf16().collect();
     let read = read_upto(uia, field, segment_start, want.len() + 40);
     log!(
-        "[emendo] replace-mismatch typed={typed} part={}/{} old_len={} new_len={} expected_len={} read_len={} {}",
+        "[emendo] replace-mismatch via={via} typed={typed} part={}/{} old_len={} new_len={} expected_len={} read_len={} {}",
         part.0,
         part.1,
         hunk.end - hunk.start,
@@ -450,7 +503,7 @@ pub fn replace(uia: &mut Uia, edit: &Edit) -> Result<(), String> {
         // Later hunks are applied already; this part still reads as checked.
         let original = String::from_utf16_lossy(&edit.segment[start..end]);
         expected.splice(start..end, hunk.text.iter().copied());
-        how = apply_hunk(uia, field, edit.segment_start, hunk, &original, &expected, (done + 1, hunks.len()))?;
+        how = apply_hunk(uia, field, edit.segment_start, hunk, &original, &expected, (done + 1, hunks.len()), edit.whole)?;
     }
     // Put the caret back where the user was (shifted by the length changes)
     // instead of after the last replaced part.
@@ -561,8 +614,23 @@ mod tests {
             start: 12,
             end: 16,
             replacement: "Test".into(),
+            whole: false,
         };
         assert_eq!(edit.hunks(), vec![Hunk { start: 113, end: 115, text: units("es") }]);
+    }
+
+    #[test]
+    fn a_rewrite_is_one_hunk_over_the_whole_span() {
+        let edit = Edit {
+            segment_start: 100,
+            segment: units("Eins.\rZwei."),
+            start: 0,
+            end: 11,
+            replacement: "Eins.\rZwei und drei.".into(),
+            whole: true,
+        };
+        assert_eq!(edit.hunks(), vec![Hunk { start: 100, end: 111, text: units("Eins.\rZwei und drei.") }]);
+        assert!(Edit { replacement: "Eins.\rZwei.".into(), ..edit }.hunks().is_empty());
     }
 
     #[test]

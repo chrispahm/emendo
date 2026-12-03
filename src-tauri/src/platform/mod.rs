@@ -188,6 +188,7 @@ mod unsupported {
         _start: usize,
         _end: usize,
         _replacement: &str,
+        _whole: bool,
     ) -> Result<(), String> {
         Err("Text replacement is not implemented for this platform yet".into())
     }
