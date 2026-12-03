@@ -14,9 +14,11 @@
 //
 // Usage: node scripts/telemetry/delete.mjs --install <id>
 // Needs GLITCHTIP_URL, GLITCHTIP_TOKEN, GLITCHTIP_ORG and
-// GLITCHTIP_PROJECT in the environment. The token needs the scope
+// GLITCHTIP_PROJECT: from the environment, else from .env.local and the
+// keychain (see env.mjs and AGENTS.md). The token needs the scope
 // event:write or event:admin, nothing else.
 
+import { loadGlitchTipEnv } from "./env.mjs";
 import { nextPage } from "./lib.mjs";
 
 const args = process.argv.slice(2);
@@ -31,6 +33,7 @@ if (!/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{1
   process.exit(1);
 }
 
+loadGlitchTipEnv();
 const REQUIRED = ["GLITCHTIP_URL", "GLITCHTIP_TOKEN", "GLITCHTIP_ORG", "GLITCHTIP_PROJECT"];
 const missing = REQUIRED.filter((name) => !process.env[name]);
 if (missing.length > 0) {

@@ -14,3 +14,7 @@ emendo-updater.key.pub
 emendo-updater.password
 # Brainstorming mock-ups and plan workspaces (superpowers)
 .superpowers/
+
+# GlitchTip settings of the telemetry scripts (internal host); the token is in the keychain
+scripts/telemetry/.env.local
+events.jsonl

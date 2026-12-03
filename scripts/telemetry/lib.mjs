@@ -131,3 +131,25 @@ function paramValue(params, name) {
   const match = params.match(new RegExp(`;\\s*${name}\\s*=\\s*"?([^",]+)"?`));
   return match ? match[1] : null;
 }
+
+/**
+ * The variables of a local env file (scripts/telemetry/.env.local): one
+ * `KEY=VALUE` per line, an optional leading `export`, values optionally in
+ * single or double quotes. Blank lines, `#` comments and other lines are
+ * skipped.
+ *
+ * @param {string} text the file's content
+ * @returns {Record<string, string>}
+ */
+export function parseEnvFile(text) {
+  const vars = {};
+  for (const line of String(text ?? "").split(/\r?\n/)) {
+    const match = line.match(/^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$/);
+    if (!match) continue;
+    let value = match[2];
+    const quoted = value.match(/^(["'])(.*)\1$/);
+    if (quoted) value = quoted[2];
+    vars[match[1]] = value;
+  }
+  return vars;
+}

@@ -8,9 +8,11 @@
 //
 // Usage: node scripts/telemetry/export.mjs [--summary] [--cases out.json]
 // Needs GLITCHTIP_URL, GLITCHTIP_TOKEN, GLITCHTIP_ORG and
-// GLITCHTIP_PROJECT in the environment.
+// GLITCHTIP_PROJECT: from the environment, else from .env.local and the
+// keychain (see env.mjs and AGENTS.md).
 
 import { writeFileSync } from "node:fs";
+import { loadGlitchTipEnv } from "./env.mjs";
 import { nextPage, summarize, toCases } from "./lib.mjs";
 
 const args = process.argv.slice(2);
@@ -22,6 +24,7 @@ if (casesIndex !== -1 && !casesPath) {
   process.exit(1);
 }
 
+loadGlitchTipEnv();
 const REQUIRED = ["GLITCHTIP_URL", "GLITCHTIP_TOKEN", "GLITCHTIP_ORG", "GLITCHTIP_PROJECT"];
 const missing = REQUIRED.filter((name) => !process.env[name]);
 if (missing.length > 0) {

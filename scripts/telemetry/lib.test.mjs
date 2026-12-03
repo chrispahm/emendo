@@ -3,7 +3,7 @@
 // summary and the review cases. No server, no fetch, no environment.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { eventKind, nextLink, nextPage, summarize, toCases } from "./lib.mjs";
+import { eventKind, nextLink, nextPage, parseEnvFile, summarize, toCases } from "./lib.mjs";
 
 /// One GlitchTip event item: the tags carry the kind, the `context` is the
 /// event's extra, i.e. the Emendo payload it was sent with.
@@ -104,4 +104,15 @@ test("nextPage keeps the current URL and its path prefix, taking only the cursor
   assert.equal(String(nextPage("https://host/glitchtip/x/?cursor=old", '<https://host/x/?cursor=new>; rel="next"; results="true"')), "https://host/glitchtip/x/?cursor=new");
   assert.equal(nextPage(current, '<https://host/x/>; rel="next"; results="false"'), null);
   assert.equal(nextPage(current, '<https://host/x/>; rel="next"; results="true"'), null, "no cursor, no next page");
+});
+
+test("parseEnvFile reads KEY=VALUE lines and skips comments and blanks", () => {
+  const text = "# GlitchTip\nGLITCHTIP_URL=https://host.example/glitchtip\n\n  GLITCHTIP_ORG = org \nGLITCHTIP_PROJECT=\"emendo\"\nexport GLITCHTIP_X='y'\nnot a line\n";
+  assert.deepEqual(parseEnvFile(text), {
+    GLITCHTIP_URL: "https://host.example/glitchtip",
+    GLITCHTIP_ORG: "org",
+    GLITCHTIP_PROJECT: "emendo",
+    GLITCHTIP_X: "y",
+  });
+  assert.deepEqual(parseEnvFile(""), {});
 });
