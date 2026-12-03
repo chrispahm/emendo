@@ -451,18 +451,32 @@ fn walk_fresh<T>(
     None
 }
 
-/// The visible text `start..start + length` as it is now, after edits at or
-/// after `start` that the table has not seen yet.
-pub fn read_fresh(table: &Table, provider: &WordText, start: usize, length: usize) -> Option<String> {
+/// The visible text from `start`, up to `length` units, as it is now, and
+/// whether the text went on as far as `start + length`.
+fn read_units(table: &Table, provider: &WordText, start: usize, length: usize) -> (Vec<u16>, bool) {
     let end = start + length;
     let mut units = Vec::with_capacity(length);
-    walk_fresh(table, provider, start, |_, text, position| {
+    let complete = walk_fresh(table, provider, start, |_, text, position| {
         let from = start.saturating_sub(position).min(text.len());
         let to = end.saturating_sub(position).min(text.len());
         units.extend_from_slice(&text.visible[from..to.max(from)]);
         (position + text.len() >= end).then_some(())
-    })?;
-    Some(String::from_utf16_lossy(&units))
+    })
+    .is_some();
+    (units, complete)
+}
+
+/// The visible text `start..start + length` as it is now, after edits at or
+/// after `start` that the table has not seen yet.
+pub fn read_fresh(table: &Table, provider: &WordText, start: usize, length: usize) -> Option<String> {
+    let (units, complete) = read_units(table, provider, start, length);
+    complete.then(|| String::from_utf16_lossy(&units))
+}
+
+/// Like `read_fresh`, but what there is when the text ends before `start +
+/// length`: for the log of a replacement that did not read back.
+pub fn read_fresh_upto(table: &Table, provider: &WordText, start: usize, length: usize) -> Vec<u16> {
+    read_units(table, provider, start, length).0
 }
 
 /// The point at visible offset `offset` as the text is now, after edits at

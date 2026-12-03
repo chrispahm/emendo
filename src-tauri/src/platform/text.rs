@@ -114,9 +114,56 @@ pub fn login_label(label: &str) -> bool {
         || label.split(|c: char| !c.is_alphanumeric()).any(|word| WORDS.contains(&word))
 }
 
+/// Where the text read back from a field first differs from the text
+/// expected after a replacement, for the log: the offset, the offset from
+/// the start of the part just written (`part_start`), and what is there on
+/// each side — "letter", "digit", "end", or the code point of anything else
+/// (spaces, punctuation, paragraph marks), so the log names an AutoCorrect
+/// quote or a lost paragraph mark without holding any of the user's text.
+#[cfg_attr(not(windows), allow(dead_code))] // Windows reads back what it typed.
+pub fn mismatch(expected: &[u16], read: &[u16], part_start: usize) -> String {
+    let Some(at) = (0..expected.len().max(read.len())).find(|&i| expected.get(i) != read.get(i)) else {
+        return "same".into();
+    };
+    let describe = |unit: Option<&u16>| match unit {
+        None => "end".to_string(),
+        Some(&unit) => match char::from_u32(u32::from(unit)) {
+            Some(c) if c.is_alphabetic() => "letter".into(),
+            Some(c) if c.is_numeric() => "digit".into(),
+            _ => format!("U+{unit:04X}"),
+        },
+    };
+    format!(
+        "at={at} in_part={} expected={} got={}",
+        at as i64 - part_start as i64,
+        describe(expected.get(at)),
+        describe(read.get(at))
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{login_label, nearest_occurrence, paragraph_around, relocate, utf16_slice, whole_paragraphs};
+    use super::{login_label, mismatch, nearest_occurrence, paragraph_around, relocate, utf16_slice, whole_paragraphs};
+
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+
+    #[test]
+    fn mismatch_names_where_and_what_differs_without_the_text() {
+        // Word's AutoCorrect turned the typed apostrophe into ’.
+        let line = mismatch(&units("Das ist Peter's Haus."), &units("Das ist Peter’s Haus."), 8);
+        assert_eq!(line, "at=13 in_part=5 expected=U+0027 got=U+2019");
+        // Letters and digits say only what they are.
+        assert_eq!(mismatch(&units("Das ist gut."), &units("Das ist Gut."), 0), "at=8 in_part=8 expected=letter got=letter");
+        assert_eq!(mismatch(&units("1980 bis 2020"), &units("1980 bis 2021"), 9), "at=12 in_part=3 expected=digit got=digit");
+        // The field ends early, or holds more.
+        assert_eq!(mismatch(&units("Ein Satz.\r"), &units("Ein Satz."), 0), "at=9 in_part=9 expected=U+000D got=end");
+        assert_eq!(mismatch(&units("Ein Satz."), &units("Ein Satz. "), 0), "at=9 in_part=9 expected=end got=U+0020");
+        // Before the part: negative.
+        assert_eq!(mismatch(&units("ab"), &units("xb"), 1), "at=0 in_part=-1 expected=letter got=letter");
+        assert_eq!(mismatch(&units("same"), &units("same"), 0), "same");
+    }
 
     #[test]
     fn relocates_a_span_whose_text_moved() {

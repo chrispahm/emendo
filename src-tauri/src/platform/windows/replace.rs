@@ -45,7 +45,7 @@ use super::ranges::start_point;
 use super::word::{self, WordText};
 use super::{first_selection, offset_of, range_text, to_wide, Field, Located, Uia};
 use crate::i18n::t;
-use crate::platform::text::utf16_slice;
+use crate::platform::text::{mismatch, utf16_slice};
 
 /// `EM_REPLACESEL`.
 const EM_REPLACESEL: u32 = 0x00C2;
@@ -236,6 +236,20 @@ fn read_span(uia: &Uia, field: &Field, start: usize, length: usize) -> Option<St
     utf16_slice(&range_text(&document)?, start, length)
 }
 
+/// `start..start + length` of the field as it is now, or as much of it as
+/// there is: for the log of a replacement that did not read back.
+fn read_upto(uia: &Uia, field: &Field, start: usize, length: usize) -> Vec<u16> {
+    let Ok(document) = (unsafe { field.text.DocumentRange() }) else {
+        return Vec::new();
+    };
+    if field.word.is_some() {
+        let provider = WordText { document: &document };
+        return uia.word_table(field).map(|table| word::read_fresh_upto(table, &provider, start, length)).unwrap_or_default();
+    }
+    let units: Vec<u16> = range_text(&document).unwrap_or_default().encode_utf16().collect();
+    units.get(start..).map(|rest| rest[..rest.len().min(length)].to_vec()).unwrap_or_default()
+}
+
 /// The selection of the field as UTF-16 offsets.
 fn selection_offsets(uia: &Uia, field: &Field) -> Option<(usize, usize)> {
     let selection = first_selection(&field.text)?;
@@ -343,6 +357,7 @@ fn apply_hunk(
     hunk: &Hunk,
     original: &str,
     expected: &[u16],
+    part: (usize, usize),
 ) -> Result<&'static str, String> {
     let located = Located::new(uia, field).ok_or_else(|| t("fix.not_found"))?;
     // Word: the texts compared leave out tracked deletions.
@@ -388,15 +403,21 @@ fn apply_hunk(
     if typed && arrived(typing_attempts(hunk.text.len())) {
         return Ok("typed");
     }
-    // Why the field did not end where expected: without any text — only
-    // lengths and the position of the first difference.
-    let read = read_span(uia, field, segment_start, expected_length + 40).unwrap_or_default();
-    let (want, got): (Vec<char>, Vec<char>) = (expected.chars().collect(), read.chars().collect());
-    let first = want.iter().zip(&got).take_while(|(a, b)| a == b).count();
+    // Why the field did not end where expected: without any text — the
+    // part, the lengths, where the first difference is and what kind of
+    // character is there on each side (see `mismatch`). Read only as far as
+    // the field goes: a read past its end gives nothing at all.
+    let want: Vec<u16> = expected.encode_utf16().collect();
+    let read = read_upto(uia, field, segment_start, want.len() + 40);
     log!(
-        "[emendo] replace-mismatch typed={typed} at={first} expected_len={} read_len={}",
-        expected.chars().count(),
-        read.chars().count()
+        "[emendo] replace-mismatch typed={typed} part={}/{} old_len={} new_len={} expected_len={} read_len={} {}",
+        part.0,
+        part.1,
+        hunk.end - hunk.start,
+        hunk.text.len(),
+        want.len(),
+        read.len(),
+        mismatch(&want, &read, hunk.start - segment_start)
     );
     Err(t("fix.rejected"))
 }
@@ -424,12 +445,12 @@ pub fn replace(uia: &mut Uia, edit: &Edit) -> Result<(), String> {
     let caret = selection_offsets(uia, field);
     let mut expected = edit.segment.clone();
     let mut how = "";
-    for hunk in hunks.iter().rev() {
+    for (done, hunk) in hunks.iter().rev().enumerate() {
         let (start, end) = (hunk.start - edit.segment_start, hunk.end - edit.segment_start);
         // Later hunks are applied already; this part still reads as checked.
         let original = String::from_utf16_lossy(&edit.segment[start..end]);
         expected.splice(start..end, hunk.text.iter().copied());
-        how = apply_hunk(uia, field, edit.segment_start, hunk, &original, &expected)?;
+        how = apply_hunk(uia, field, edit.segment_start, hunk, &original, &expected, (done + 1, hunks.len()))?;
     }
     // Put the caret back where the user was (shifted by the length changes)
     // instead of after the last replaced part.
