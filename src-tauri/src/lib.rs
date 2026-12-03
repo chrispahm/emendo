@@ -2744,7 +2744,12 @@ Answer with the rewritten text only: no quotation marks around it, no preamble, 
 Keep the paragraph breaks, names, numbers, links and the meaning. \
 Keep the language of the text unless the instruction asks for another one.";
 
+/// The message of a rewrite. Its paragraph breaks are \n: Word and Outlook
+/// end paragraphs with a lone \r, which models do not read as a break, so
+/// they answered with one paragraph. The card writes the field's own breaks
+/// back (`matchLineBreaks` in rewrite.js).
 fn rewrite_message(text: &str, instruction: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     format!("Instruction: {}\n\nText:\n{}", instruction.trim(), text)
 }
 
@@ -5466,6 +5471,17 @@ mod tests {
     #[test]
     fn rewrite_message_puts_the_instruction_before_the_text() {
         assert_eq!(rewrite_message("Hallo", " Shorten it. "), "Instruction: Shorten it.\n\nText:\nHallo");
+    }
+
+    #[test]
+    fn rewrite_message_gives_the_model_paragraph_breaks_it_reads_as_such() {
+        // Word and Outlook end paragraphs with a lone \r, which models do
+        // not read as a break: they answered with one paragraph, and the
+        // card puts the field's breaks back only for as many paragraphs.
+        assert_eq!(
+            rewrite_message("Eins.\rZwei.\r\rDrei.\r\nVier.", "Rephrase."),
+            "Instruction: Rephrase.\n\nText:\nEins.\nZwei.\n\nDrei.\nVier."
+        );
     }
 
     #[test]
