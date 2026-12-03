@@ -1002,6 +1002,30 @@ fn on_app_activated(app: &AppHandle, pid: i32) {
     }
 }
 
+/// Why the marks were last hidden ("" while they are shown): the log gets a
+/// line when this changes, not on every tick.
+static UNDERLINES_HIDDEN: Mutex<&'static str> = Mutex::new("");
+
+/// Logs why the marks are hidden (or shown again), once per change.
+fn note_underlines_hidden(reason: &'static str) {
+    let Ok(mut last) = UNDERLINES_HIDDEN.lock() else {
+        return;
+    };
+    if *last == reason {
+        return;
+    }
+    *last = reason;
+    if reason.is_empty() {
+        log!("[emendo] underlines-shown");
+    } else {
+        log!(
+            "[emendo] underlines-hidden reason={reason} front_pid={:?} target_pid={:?}",
+            platform::frontmost_pid(),
+            platform::target_pid()
+        );
+    }
+}
+
 /// Recomputes the underline marks for the focused field and moves the
 /// click-through underline window over it. Runs on a timer, because text can
 /// scroll inside a field without any other change we would notice.
@@ -1020,10 +1044,19 @@ fn refresh_underlines(app: &AppHandle) {
         .map(|underlines| (underlines.spans.clone(), underlines.selection.clone()))
         .unwrap_or_default();
     let nothing = spans.is_empty() && selection.is_none();
-    let (Some(field), false, true) = (field, nothing, field_app_in_front()) else {
+    let in_front = field_app_in_front();
+    let (Some(field), false, true) = (field, nothing, in_front) else {
+        note_underlines_hidden(if field.is_none() {
+            "no-field"
+        } else if nothing {
+            "no-spans"
+        } else {
+            "app-not-in-front"
+        });
         clear_underlines(app);
         return;
     };
+    note_underlines_hidden("");
     let Some(window) = app.get_webview_window("underlines") else {
         return;
     };
@@ -1119,14 +1152,24 @@ fn refresh_underlines(app: &AppHandle) {
         let _ = window.show();
     }
     if let Some(marks) = send {
+        // Where the marks are drawn (window coordinates, the first few) and
+        // whether the window is on screen: a mark of height 0 or outside the
+        // frame, or a hidden window, is what "no underlines" looks like.
+        let rects: Vec<String> = marks
+            .iter()
+            .take(8)
+            .map(|mark| format!("{},{} {}x{}", mark.x, mark.y, mark.width, mark.height))
+            .collect();
         log!(
-            "[emendo] underline-marks spans={} marks={} frame=({},{} {}x{})",
+            "[emendo] underline-marks spans={} marks={} frame=({},{} {}x{}) window_visible={} rects=[{}]",
             spans.len(),
             marks.len(),
             frame.x,
             frame.y,
             frame.width,
-            frame.height
+            frame.height,
+            window.is_visible().unwrap_or(false),
+            rects.join("; ")
         );
         let _ = window.emit("underline-marks", &marks);
     }
@@ -3475,10 +3518,17 @@ fn local_time(seconds: u64) -> String {
 /// Updates the per-app menu entries for the app in front.
 fn update_app_items(app: &AppHandle, status: Option<platform::AppStatus>) {
     // Telemetry tag: the app in front (bundle id). Empty when there is none.
-    telemetry::set_tag(
-        "app",
-        status.as_ref().map(|s| s.bundle_id.as_str()).unwrap_or(""),
-    );
+    let bundle_id = status.as_ref().map(|s| s.bundle_id.as_str()).unwrap_or("");
+    telemetry::set_tag("app", bundle_id);
+    // The local log names the app too, once per switch: its lines on fields
+    // and marks say nothing about which app they belong to.
+    static LAST_APP: Mutex<String> = Mutex::new(String::new());
+    if let Ok(mut last) = LAST_APP.lock() {
+        if *last != bundle_id {
+            *last = bundle_id.to_string();
+            log!("[emendo] app-in-front bundle={bundle_id} pid={:?}", platform::target_pid());
+        }
+    }
     let tray = app.state::<Tray>();
     let (toggle, toggle_enabled, snooze, snooze_enabled) = match &status {
         None => (t("tray.off_in_this_app"), false, t("tray.off_for_hour"), false),
