@@ -18,7 +18,7 @@ import { hash } from "./segments.js";
  * @property {number} end offset of the span inside `segmentText`
  * @property {string} replacement the suggested replacement for the span
  * @property {string} [category] the issue's category, e.g. "spelling"
- * @property {"llm"|"lt"} [source] who found the issue; "llm" when missing
+ * @property {"llm"|"lt"|"rule"} [source] who found the issue; "llm" when missing
  * @property {string} [rule] the LanguageTool rule (for "lt" findings)
  * @property {string} [verdict] the model's verdict on the finding
  * @property {{before: string, after: string}} [context] the context sent to the model
@@ -39,20 +39,34 @@ export function identityOf(issue) {
 }
 
 /**
+ * Who found a suggestion, in the tracker's words: "lt" for LanguageTool
+ * ("languagetool" in the checker), "rule" for a local rule of Emendo's own
+ * (quotes.js), "llm" for the model.
+ *
+ * @param {string | undefined} source the checker's source
+ * @returns {"llm"|"lt"|"rule"}
+ */
+export function trackerSource(source) {
+  if (source === "languagetool" || source === "lt") return "lt";
+  return source === "rule" ? "rule" : "llm";
+}
+
+/**
  * One issue the checker's `view()` shows, as the tracker knows it — the one
  * mapping both windows use, so the card's events and the main window's
  * `observe` agree on every identity. The source in the tracker's words
- * ("languagetool" → "lt", the model's own "llm"), and the verdict in the
- * tracker's words too: "pending" while the model has yet to judge a
- * LanguageTool finding, "kept" or "unjudged" after, `null` for a finding of
- * the model's own. `context` stays `null` (the context is not stored per
+ * (see `trackerSource`), and the verdict in the tracker's words too:
+ * "pending" while the model has yet to judge a LanguageTool finding, "kept"
+ * or "unjudged" after, `null` for a finding of the model's own or of a local
+ * rule. `context` stays `null` (the context is not stored per
  * issue) and `app` stays `null` (Rust sends the focused app on every event).
  *
  * @param {Object} viewIssue an issue as `view()` reports it
  * @returns {Issue}
  */
 export function outcomeIssue(viewIssue) {
-  const lt = viewIssue.source === "languagetool";
+  const source = trackerSource(viewIssue.source);
+  const lt = source === "lt";
   return {
     segmentText: viewIssue.segmentText,
     segmentStart: viewIssue.segmentStart,
@@ -60,7 +74,7 @@ export function outcomeIssue(viewIssue) {
     end: viewIssue.end,
     replacement: viewIssue.replacement,
     category: viewIssue.category,
-    source: lt ? "lt" : "llm",
+    source,
     rule: viewIssue.rule,
     verdict: lt ? (viewIssue.unverified ? "pending" : viewIssue.verdict ?? "unjudged") : null,
     context: null,

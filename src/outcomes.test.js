@@ -260,6 +260,12 @@ test("outcomeIssue maps the view's source and verdict to the tracker's words", (
     context: null,
     app: null,
   });
+  // A local rule's finding: "rule", with its rule, no verdict (the model
+  // does not judge it).
+  const local = outcomeIssue(view({ source: "rule", rule: "EMENDO_DE_CLOSING_QUOTE" }));
+  assert.equal(local.source, "rule");
+  assert.equal(local.rule, "EMENDO_DE_CLOSING_QUOTE");
+  assert.equal(local.verdict, null);
   // A LanguageTool finding: "lt", with its rule and the stamped verdict.
   const lt = outcomeIssue(view({ source: "languagetool", rule: "TYPO", verdict: "kept" }));
   assert.equal(lt.source, "lt");

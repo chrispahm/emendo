@@ -38,6 +38,13 @@ test("wrongEntry maps LanguageTool to lt and keeps rule and spelling", () => {
   assert.equal(entry.spelling, true);
 });
 
+test("wrong entries and examples keep a local rule's source", () => {
+  assert.equal(wrongEntry(issue({ source: "rule", rule: "EMENDO_DE_CLOSING_QUOTE" }), "t").source, "rule");
+  assert.equal(exampleReport(issue({ source: "rule" }), null).source, "rule");
+  assert.equal(exampleReport(issue({ source: "lt" }), null).source, "lt");
+  assert.equal(exampleReport(issue(), null).source, "llm");
+});
+
 test("wrongKeyOf_is_stable", () => {
   const a = wrongKeyOf(SEGMENT, issue());
   assert.equal(wrongKeyOf(SEGMENT, issue()), a);

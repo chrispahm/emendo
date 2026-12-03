@@ -230,7 +230,7 @@ pub struct WrongSuggestion {
     pub reason: Option<String>,
     #[serde(default)]
     pub category: Option<String>,
-    /// "llm" or "lt".
+    /// "llm", "lt" or "rule" (a local rule, src/quotes.js).
     #[serde(default)]
     pub source: String,
     /// The LanguageTool rule.

@@ -2,6 +2,7 @@
 // stored case, the key that hides it again, and what the card and the
 // settings offer for it. Pure: no bridge, no window.
 import { hash } from "./segments.js";
+import { trackerSource } from "./outcomes.js";
 import { anchor } from "./sentence-verdicts.js";
 
 /** The optional reasons, as the card offers them and telemetry reports them. */
@@ -19,7 +20,7 @@ const RULE_OFFER_MIN = 3;
  * @property {string} replacement
  * @property {string|null} reason one of REASONS, or null
  * @property {string|null} category
- * @property {"llm"|"lt"} source
+ * @property {"llm"|"lt"|"rule"} source
  * @property {string|null} rule the LanguageTool rule
  * @property {boolean} spelling a spelling finding
  * @property {string} at when it was marked (ISO time)
@@ -43,7 +44,7 @@ export function wrongEntry(viewIssue, nowIso) {
     replacement: viewIssue.replacement ?? "",
     reason: null,
     category: viewIssue.category ?? null,
-    source: viewIssue.source === "languagetool" ? "lt" : "llm",
+    source: trackerSource(viewIssue.source),
     rule: viewIssue.rule ?? null,
     spelling: Boolean(viewIssue.spelling),
     at: nowIso,
@@ -76,7 +77,7 @@ export function exampleReport(viewIssue, reason) {
     replacement: viewIssue.replacement ?? null,
     reason: reason ?? null,
     category: viewIssue.category ?? null,
-    source: viewIssue.source === "languagetool" || viewIssue.source === "lt" ? "lt" : "llm",
+    source: trackerSource(viewIssue.source),
     rule: viewIssue.rule ?? null,
   };
 }

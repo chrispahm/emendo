@@ -14,6 +14,7 @@
 import { invoke } from "./bridge.js";
 import { doublesWord, settleFindings as settle } from "./findings.js";
 import { anchor, createVerdicts } from "./sentence-verdicts.js";
+import { quoteIssues, QUOTE_RULE, RULE_SOURCE } from "./quotes.js";
 import { capitalizesContinuation } from "./sentence-start.js";
 import { contextAround, contextFromSegments, hash, splitLong, splitSegments } from "./segments.js";
 import { wrongKey, wrongKeyOf } from "./wrong.js";
@@ -147,6 +148,8 @@ export function createChecker({
   // Words the user knows to be right: LanguageTool's spelling findings for
   // them are left out.
   let dictionary = new Set();
+  // Whether the local rules (quotes.js) report, see setLocalRules.
+  let localRules = false;
   /** LanguageTool's findings, including those the model has yet to judge. */
   const ltFindings = (text) => {
     const issues = ltFingerprint ? ltCache.get(ltKey(text)) : undefined;
@@ -547,6 +550,19 @@ export function createChecker({
       onChange();
     },
 
+    /**
+     * Whether the local rules (quotes.js) report: when "correctness" is on
+     * and their rule is not among the turned-off ones (`config.categories`,
+     * `config.disabled_rules`).
+     */
+    setLocalRules({ categories, disabledRules }) {
+      const enabled =
+        (categories || []).some((category) => category.enabled && category.id === "correctness") && !(disabledRules || []).includes(QUOTE_RULE);
+      if (enabled === localRules) return;
+      localRules = enabled;
+      onChange();
+    },
+
     /** Words whose spelling findings are not shown. */
     setDictionary(words) {
       dictionary = new Set(words);
@@ -620,7 +636,8 @@ export function createChecker({
 
     /** The overlay applied a fix: record the new segment text and its remaining issues. */
     applied({ segmentStart, oldText, newText, remaining, accepted }) {
-      remember(newText, stabilized(newText, remaining.filter((issue) => issue.source !== LT_SOURCE)));
+      // The local rules' findings are made anew in view(), not cached.
+      remember(newText, stabilized(newText, remaining.filter((issue) => issue.source !== LT_SOURCE && issue.source !== RULE_SOURCE)));
       verdicts.accept(newText, accepted);
       rememberLt(newText, remaining.filter((issue) => issue.source === LT_SOURCE));
       if (!doc) return;
@@ -676,16 +693,19 @@ export function createChecker({
         const previous = doc.segments[index - 1];
         const lt = (ltCached(segment.text) || []).filter((issue) => !capitalizesContinuation(issue, segment, previous));
         const duplicate = (issue, other) => overlaps(issue, other) && (other.category === issue.category || other.replacement === issue.replacement);
+        // The local rules' findings are certain: they come after
+        // LanguageTool's for the same span, but before the model's.
+        const local = localRules ? quoteIssues(segment.text).filter((issue) => !lt.some((other) => overlaps(issue, other))) : [];
         const answer = cached(segment.text) || partials.get(segment.text) || [];
-        const model = answer.filter((issue) => !lt.some((other) => duplicate(issue, other)));
-        for (const issue of [...lt, ...model]) {
+        const model = answer.filter((issue) => ![...lt, ...local].some((other) => duplicate(issue, other)));
+        for (const issue of [...lt, ...local, ...model]) {
           if (ignored.has(ignoreKey(segment.text, issue))) continue;
           if (wrongKeys.size && wrongKeys.has(wrongKeyOf(segment.text, issue))) continue;
           // "hope know" → "hope this" in front of "this": wrong whoever made it.
           if (doublesWord(segment.text, issue)) continue;
           issues.push({
             ...issue,
-            key: `${segment.start}:${issue.start}:${issue.end}${issue.source === LT_SOURCE ? ":lt" : ""}`,
+            key: `${segment.start}:${issue.start}:${issue.end}${issue.source === LT_SOURCE ? ":lt" : issue.source === RULE_SOURCE ? ":rule" : ""}`,
             segmentStart: segment.start,
             segmentText: segment.text,
           });
