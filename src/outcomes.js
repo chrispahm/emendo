@@ -124,6 +124,40 @@ export function applyPlan(issue, issues) {
  * show up before it closes the usual way. */
 const CARRY_WAIT_MS = 5_000;
 
+const WORD_CHAR = /[\p{L}\p{N}]/u;
+
+/**
+ * Where the span `start..end` of `oldText` is in `newText`, the same
+ * paragraph after the user typed: shifted when the change lies before it,
+ * where it was when the change lies after it. `null` when the change
+ * touches the span — inside it, or a letter or digit right next to it (the
+ * word grew) — or the paragraph is another one altogether. The change is
+ * the part between the common beginning and the common end of both texts.
+ *
+ * @param {string} oldText
+ * @param {string} newText
+ * @param {{ start: number, end: number }} span
+ * @returns {{ start: number, end: number } | null}
+ */
+export function followEdit(oldText, newText, { start, end }) {
+  const shortest = Math.min(oldText.length, newText.length);
+  let prefix = 0;
+  while (prefix < shortest && oldText[prefix] === newText[prefix]) prefix++;
+  let suffix = 0;
+  while (suffix < shortest - prefix && oldText[oldText.length - 1 - suffix] === newText[newText.length - 1 - suffix]) suffix++;
+  const changeEnd = oldText.length - suffix;
+  let shift;
+  if (changeEnd <= start) shift = newText.length - oldText.length;
+  else if (prefix >= end) shift = 0;
+  else return null;
+  const moved = { start: start + shift, end: end + shift };
+  if (newText.slice(moved.start, moved.end) !== oldText.slice(start, end)) return null;
+  // A neighbour may change, but not into (or out of) a letter or digit.
+  const same = (before, after) => before === after || (!WORD_CHAR.test(before ?? "") && !WORD_CHAR.test(after ?? ""));
+  if (!same(oldText[start - 1], newText[moved.start - 1]) || !same(oldText[end], newText[moved.end])) return null;
+  return moved;
+}
+
 /**
  * Tracks one open record per underlined suggestion and reports each
  * suggestion's one outcome.
@@ -215,8 +249,11 @@ export function createOutcomeTracker({ report, now }) {
      * One check of one field: open a record for new suggestions, and close
      * the ones that vanished from this field — as `rechecked` when the
      * unchanged segment no longer contains the issue, as `edited` when the
-     * segment has changed (its new text, when the caller knows it, comes
-     * back via `segmentAt`). Records of another field stay open: leaving a
+     * user's edit touched its span (the segment's new text, when the caller
+     * knows it, comes back via `segmentAt`). An edit elsewhere in the
+     * segment moves the record along (`followEdit`) until the new text is
+     * checked: the suggestion found there again keeps the record, else it
+     * closes as `rechecked`. Records of another field stay open: leaving a
      * field does not end a suggestion.
      *
      * @param {Object} snapshot
@@ -226,11 +263,19 @@ export function createOutcomeTracker({ report, now }) {
      *   still a segment of the field
      * @param {((start: number) => (string | undefined))|undefined} snapshot.segmentAt
      *   the text of the segment now starting at the offset, when known
+     * @param {((text: string) => boolean)|undefined} snapshot.isChecked whether
+     *   the segment `text` has been checked (its suggestions are in); without
+     *   it, every segment counts as checked
      */
-    observe({ fieldKey, issues, hasSegment, segmentAt }) {
+    observe({ fieldKey, issues, hasSegment, segmentAt, isChecked }) {
       const present = new Set((issues ?? []).map(identityOf));
       for (const [identity, record] of [...records]) {
-        if (present.has(identity) || record.fieldKey !== fieldKey || record.held) continue;
+        if (record.fieldKey !== fieldKey || record.held) continue;
+        if (present.has(identity)) {
+          // Its own text is back (undo): forget where typing had moved it.
+          if (record.move?.edit) record.move = null;
+          continue;
+        }
         // The fix being applied changed the paragraph: the card's "applied"
         // may still be on its way, the record closes as applied now.
         if (record.applying) {
@@ -244,11 +289,32 @@ export function createOutcomeTracker({ report, now }) {
           }
           // The field may show the new text before the checker knows the
           // carried suggestion in it (fix-applied comes after the fix).
-          if (now() - record.move.at < CARRY_WAIT_MS) continue;
-          record.move = null;
+          if (!record.move.edit) {
+            if (now() - record.move.at < CARRY_WAIT_MS) continue;
+            record.move = null;
+          }
         }
-        if (hasSegment?.(record.segmentText)) close(identity, record, "rechecked");
-        else close(identity, record, "edited", segmentAt?.(record.segmentStart) ?? null);
+        // Where the suggestion is now: in its own paragraph, or in the one
+        // the user's typing moved it to.
+        const at = record.move ?? record;
+        if (hasSegment?.(at.segmentText)) {
+          // The paragraph is there without the suggestion: the check dropped
+          // it — for a moved one, once the new text is checked at all.
+          if (at === record || (isChecked?.(at.segmentText) ?? true)) close(identity, record, "rechecked");
+          continue;
+        }
+        // The paragraph changed: an edit that touched the suggestion ends
+        // it, any other moves it along until the check of the new text.
+        const newText = segmentAt?.(record.segmentStart) ?? null;
+        const span = newText == null ? null : followEdit(at.segmentText, newText, at);
+        if (!span) {
+          close(identity, record, "edited", newText);
+          continue;
+        }
+        const to = identityOf({ ...record, segmentText: newText, ...span });
+        record.move = { edit: true, to, segmentText: newText, ...span, at: now() };
+        if (present.has(to)) carry(identity, record);
+        else if (hasSegment?.(newText) && (isChecked?.(newText) ?? true)) close(identity, record, "rechecked");
       }
       for (const issue of issues ?? []) if (!records.has(identityOf(issue))) open(issue, fieldKey);
     },

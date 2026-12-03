@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { hash } from "./segments.js";
-import { applyPlan, createOutcomeTracker, identityOf, outcomeIssue } from "./outcomes.js";
+import { applyPlan, createOutcomeTracker, followEdit, identityOf, outcomeIssue } from "./outcomes.js";
 
 const SEGMENT = "Der Chat kann jetzt selbst nachschauen.";
 const issue = (over = {}) => ({
@@ -375,7 +375,7 @@ test("a failed fix clears the marks: a later edit closes as edited", () => {
   assert.deepEqual(calls.map((c) => [c.data.original, c.data.outcome]), [["ok", "edited"], ["app", "edited"], ["verbesserungen", "edited"]]);
 });
 
-test("a carried record that never shows up again closes as usual after the wait", () => {
+test("a carried record that never shows up again closes as rechecked after the wait", () => {
   const { tracker, calls, tick } = clocked();
   const views = [okFix, appFix, nounFix];
   tracker.observe({ fieldKey: "a", issues: views.map(outcomeIssue), hasSegment: (text) => text === PARA });
@@ -383,8 +383,83 @@ test("a carried record that never shows up again closes as usual after the wait"
   tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === AFTER, segmentAt: () => AFTER });
   assert.deepEqual(calls.map((c) => c.data.outcome), ["applied"], "the carried ones wait");
   tick(6_000);
+  // The fix did not touch them, and the new paragraph was checked without
+  // them: the check dropped them.
   tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === AFTER, segmentAt: () => AFTER });
-  assert.deepEqual(calls.map((c) => [c.data.original, c.data.outcome]), [["verbesserungen", "applied"], ["ok", "edited"], ["app", "edited"]]);
+  assert.deepEqual(calls.map((c) => [c.data.original, c.data.outcome]), [["verbesserungen", "applied"], ["ok", "rechecked"], ["app", "rechecked"]]);
+});
+
+test("followEdit finds the span in the edited paragraph unless the edit touched it", () => {
+  const span = { start: 4, end: 13 }; // "Chat kann" in SEGMENT
+  // Before the span: shifted.
+  assert.deepEqual(followEdit(SEGMENT, `Ja. ${SEGMENT}`, span), { start: 8, end: 17 });
+  // After it: where it was.
+  assert.deepEqual(followEdit(SEGMENT, SEGMENT.replace(".", "!"), span), span);
+  assert.deepEqual(followEdit(SEGMENT, SEGMENT.replace(" selbst", ""), span), span);
+  // A space or punctuation right next to it does not touch it.
+  assert.deepEqual(followEdit("Der Chat kann", "Der Chat kann ", span), span);
+  // Inside it, or a letter right next to it (the word grew): touched.
+  assert.equal(followEdit(SEGMENT, SEGMENT.replace("kann", "koht"), span), null);
+  assert.equal(followEdit(SEGMENT, SEGMENT.replace("Der Chat", "Der sChat"), span), null);
+  assert.equal(followEdit(SEGMENT, SEGMENT.replace("kann", "kannst"), span), null);
+  // Another paragraph altogether.
+  assert.equal(followEdit(SEGMENT, "Ganz anders.", span), null);
+});
+
+test("an edit elsewhere in the paragraph keeps the record: it follows the suggestion", () => {
+  const { tracker, calls } = tracked();
+  // Telemetry, Windows: deleting the doubled "this" closed the suggestion
+  // for the name as edited, though nobody touched it.
+  const before = "I hope this this fits the plan of Estrada-Florez.";
+  const after = "I hope this fits the plan of Estrada-Florez.";
+  const name = issue({ segmentText: before, start: before.indexOf("Estrada"), end: before.length - 1, replacement: "Estrada-Flórez" });
+  tracker.observe({ fieldKey: "a", issues: [name], hasSegment: (text) => text === before });
+  // The paragraph changed; its new text is not checked yet.
+  const checking = { fieldKey: "a", issues: [], hasSegment: (text) => text === after, segmentAt: () => after, isChecked: () => false };
+  tracker.observe(checking);
+  tracker.observe(checking);
+  assert.equal(calls.length, 0, "the record waits for the check of the new text");
+  // The check brings the suggestion back at its new place.
+  const moved = { ...name, segmentText: after, start: after.indexOf("Estrada"), end: after.length - 1 };
+  tracker.observe({ ...checking, issues: [moved], isChecked: () => true });
+  assert.equal(calls.length, 0, "the same record, no outcome");
+  tracker.resolve(identityOf(name), "applied");
+  assert.deepEqual(calls.map((c) => [c.data.outcome, c.data.original, c.data.segment]), [["applied", "Estrada-Florez", after]]);
+});
+
+test("a record follows several edits before the check comes", () => {
+  const { tracker, calls } = tracked();
+  const i = issue();
+  tracker.observe({ fieldKey: "a", issues: [i], hasSegment: (text) => text === SEGMENT });
+  const one = `J ${SEGMENT}`;
+  const two = `Ja ${SEGMENT}`;
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === one, segmentAt: () => one, isChecked: () => false });
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === two, segmentAt: () => two, isChecked: () => false });
+  tracker.observe({ fieldKey: "a", issues: [{ ...i, segmentText: two, start: 7, end: 16 }], hasSegment: (text) => text === two, isChecked: () => true });
+  tracker.flush();
+  assert.deepEqual(calls.map((c) => [c.data.outcome, c.data.original, c.data.segment]), [["unresolved", "Chat kann", two]]);
+});
+
+test("an edit elsewhere whose check drops the suggestion closes it as rechecked", () => {
+  const { tracker, calls } = tracked();
+  const i = issue();
+  tracker.observe({ fieldKey: "a", issues: [i], hasSegment: (text) => text === SEGMENT });
+  const changed = SEGMENT.replace(".", "!");
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === changed, segmentAt: () => changed, isChecked: () => false });
+  assert.equal(calls.length, 0);
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === changed, segmentAt: () => changed, isChecked: () => true });
+  assert.deepEqual(calls.map((c) => [c.data.outcome, c.data.segment]), [["rechecked", SEGMENT]]);
+});
+
+test("an edit after the record moved closes it as edited when it touches the span", () => {
+  const { tracker, calls } = tracked();
+  const i = issue();
+  tracker.observe({ fieldKey: "a", issues: [i], hasSegment: (text) => text === SEGMENT });
+  const moved = `Ja. ${SEGMENT}`;
+  const touched = moved.replace("kann", "kan");
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === moved, segmentAt: () => moved, isChecked: () => false });
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === touched, segmentAt: () => touched, isChecked: () => false });
+  assert.deepEqual(calls.map((c) => [c.data.outcome, c.data.edited_text]), [["edited", touched]]);
 });
 
 test("held_record_is_not_closed_by_observe", () => {
@@ -430,4 +505,18 @@ test("release_lets_observe_close_again", () => {
   assert.equal(calls.length, 1);
   assert.equal(calls[0].data.outcome, "rechecked");
   assert.equal("reason" in calls[0].data, false, "only wrong outcomes carry a reason");
+});
+
+test("undoing the edit drops the move: a later edit is followed from the old text", () => {
+  const { tracker, calls } = tracked();
+  const i = issue();
+  tracker.observe({ fieldKey: "a", issues: [i], hasSegment: (text) => text === SEGMENT });
+  const typed = `Ja. ${SEGMENT}`;
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === typed, segmentAt: () => typed, isChecked: () => false });
+  // Undo: the old text and its suggestion are back.
+  tracker.observe({ fieldKey: "a", issues: [i], hasSegment: (text) => text === SEGMENT });
+  // Now an edit after the span; checked without the suggestion.
+  const later = SEGMENT.replace(".", "!");
+  tracker.observe({ fieldKey: "a", issues: [], hasSegment: (text) => text === later, segmentAt: () => later, isChecked: () => true });
+  assert.deepEqual(calls.map((c) => c.data.outcome), ["rechecked"]);
 });

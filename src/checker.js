@@ -766,6 +766,18 @@ export function createChecker({
       return doc?.segments.some((segment) => segment.text === text) ?? false;
     },
 
+    /**
+     * Whether the segment `text` has been checked: the model's answer is in,
+     * and LanguageTool's findings (when it is on) are in and judged. The
+     * outcome tracker asks, to tell a suggestion the check dropped from one
+     * not checked again yet.
+     */
+    isChecked(text) {
+      if (!cached(text)) return false;
+      const ltOpen = ltFingerprint && Date.now() >= ltPausedUntil && !ltCache.has(ltKey(text));
+      return !ltOpen && !verifyPending.has(text);
+    },
+
     /** The text of the segment now starting at `start`, when there is one. */
     segmentAt(start) {
       return doc?.segments.find((segment) => segment.start === start)?.text ?? null;

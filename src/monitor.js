@@ -139,6 +139,7 @@ async function publishOverlay() {
       issues: view.issues.map(outcomeIssue),
       hasSegment: checker.hasSegment,
       segmentAt: checker.segmentAt,
+      isChecked: checker.isChecked,
     });
   }
 }
