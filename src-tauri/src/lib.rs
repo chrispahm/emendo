@@ -3526,7 +3526,7 @@ fn update_app_items(app: &AppHandle, status: Option<platform::AppStatus>) {
     if let Ok(mut last) = LAST_APP.lock() {
         if *last != bundle_id {
             *last = bundle_id.to_string();
-            log!("[emendo] app-in-front bundle={bundle_id} pid={:?}", platform::target_pid());
+            log!("[emendo] app-in-front bundle={bundle_id}");
         }
     }
     let tray = app.state::<Tray>();
