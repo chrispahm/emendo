@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { baseUrlFor, createSaveQueue, detectOs, providerFor, listForSave, mergeWords, needsCacheReset, readableOn, textOnAccent, telemetryUrlToSave, validateField } from "./settings-model.js";
+import { baseUrlFor, createSaveQueue, detectOs, providerFor, listForSave, mergeWords, needsCacheReset, readableOn, textOnAccent, telemetryUrlToSave, validateField, updateMessage, versionLabel } from "./settings-model.js";
 
 test("telemetry url stays null until edited", () => {
   assert.equal(telemetryUrlToSave(false, "x"), null);
@@ -138,4 +138,20 @@ test("providers fill in their base URL; a custom server keeps the one entered", 
   assert.equal(providerFor("someday").id, "custom");
   assert.equal(providerFor(undefined).id, "custom");
   assert.equal(providerFor("openai").cloud, true);
+});
+
+test("versionLabel shows the version with the commit, and marks dev builds", () => {
+  assert.equal(versionLabel({ version: "0.2.1", commit: "8e947d9", dev: false }), "0.2.1 (8e947d9)");
+  assert.equal(versionLabel({ version: "0.2.1", commit: "8e947d9", dev: true }), "0.2.1 (8e947d9, dev)");
+  assert.equal(versionLabel({ version: "0.2.1", commit: "", dev: false }), "0.2.1");
+  assert.equal(versionLabel({ version: "0.2.1", commit: "", dev: true }), "0.2.1 (dev)");
+  assert.equal(versionLabel(null), "");
+});
+
+test("updateMessage names the translation key and its parameters per result", () => {
+  assert.deepEqual(updateMessage({ status: "none" }), { key: "general.update.none", params: {} });
+  assert.deepEqual(updateMessage({ status: "updating", version: "0.2.2" }), { key: "general.update.updating", params: { version: "0.2.2" } });
+  assert.deepEqual(updateMessage({ status: "dev" }), { key: "general.update.dev", params: {} });
+  assert.deepEqual(updateMessage({ status: "failed" }), { key: "general.update.failed", params: {} });
+  assert.deepEqual(updateMessage(undefined), { key: "general.update.failed", params: {} }, "anything else counts as failed");
 });

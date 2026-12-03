@@ -3,7 +3,7 @@ import { languageName, languages, setLanguage, t, translate } from "./i18n.js";
 import { IMPROVE } from "./rewrite.js";
 import { checker, refreshFingerprint, syncOutcomeTracker } from "./monitor.js";
 import { app, state } from "./state.js";
-import { PROVIDERS, baseUrlFor, createSaveQueue, listForSave, mergeWords, needsCacheReset, providerFor, telemetryUrlToSave, validateField } from "./settings-model.js";
+import { PROVIDERS, baseUrlFor, createSaveQueue, listForSave, mergeWords, needsCacheReset, providerFor, telemetryUrlToSave, updateMessage, validateField, versionLabel } from "./settings-model.js";
 import { formatShortcut, heldModifiers, recordShortcut } from "./shortcut.js";
 import { reportFailure } from "./telemetry.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
@@ -61,6 +61,30 @@ let urlEdited = false;
 // The consent dialog was answered (in this session): telemetry_asked saves as true.
 let consentAnswered = false;
 
+/** The version row: version and commit, and "Nach Updates suchen". */
+function renderVersion() {
+  const label = document.querySelector("#app-version");
+  const status = document.querySelector("#update-status");
+  const button = document.querySelector("#check-updates");
+  invoke("app_version")
+    .then((info) => (label.textContent = versionLabel(info)))
+    .catch((error) => console.warn("[emendo] reading the version failed", error));
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    status.textContent = t("general.update.checking");
+    let result;
+    try {
+      result = await invoke("check_updates");
+    } catch (error) {
+      console.warn("[emendo] checking for updates failed", error);
+    }
+    const { key, params } = updateMessage(result);
+    status.textContent = t(key, params);
+    // While the update installs, a second look makes no sense.
+    button.disabled = result?.status === "updating";
+  });
+}
+
 export function renderSettings() {
   document.documentElement.classList.add("settings-window");
   // Windows needs no permission for UI Automation, and has a taskbar icon
@@ -94,6 +118,12 @@ export function renderSettings() {
               <select id="language-select"></select>
             </div>
             <label class="row"><span class="row-text"><span class="row-label" data-i18n="general.start_at_login"></span><span class="row-desc" data-i18n="general.start_at_login.hint"></span></span><input name="start_at_login" type="checkbox" role="switch" /></label>
+          </div>
+          <div class="group">
+            <div class="row">
+              <span class="row-text"><span class="row-label" data-i18n="general.version"></span><span id="app-version" class="row-desc mono"></span><span id="update-status" class="row-desc" role="status"></span></span>
+              <button id="check-updates" class="button" type="button" data-i18n="general.check_updates"></button>
+            </div>
           </div>
           <p class="group-caption" data-i18n="shortcuts.title"></p>
           <div class="group" id="shortcut-list">
@@ -228,6 +258,7 @@ export function renderSettings() {
   form.elements.telemetry_errors.checked = Boolean(state.config.telemetry_errors);
   form.elements.telemetry_extended.checked = Boolean(state.config.telemetry_extended);
   document.querySelector("#telemetry-install-id").textContent = state.telemetry?.install_id ?? "";
+  renderVersion();
   renderDictionary();
   renderWrongSuggestions();
   renderCategories(state.config.categories || []);

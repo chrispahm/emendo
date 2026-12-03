@@ -1657,36 +1657,56 @@ fn apply_start_at_login(enabled: bool) {
     }
 }
 
-/// Looks for a newer release (the `latest.json` of the newest GitHub
-/// release, `plugins.updater` in tauri.conf.json) and installs it right
-/// away: the installer runs passively and Emendo starts again. Updates are
-/// signed with the project's update key; one that does not verify is
-/// refused. Release builds only.
+/// Looks for a newer release at start, see `update_now`.
 fn check_for_update(app: AppHandle) {
     if cfg!(debug_assertions) {
         return;
     }
     tauri::async_runtime::spawn(async move {
-        use tauri_plugin_updater::UpdaterExt;
-        let checked = match app.updater() {
-            Ok(updater) => updater.check().await,
-            Err(error) => Err(error),
-        };
-        let update = match checked {
-            Ok(Some(update)) => update,
-            Ok(None) => {
-                log!("[emendo] update none version={}", app.package_info().version);
-                return;
-            }
-            Err(error) => {
-                // The error is not logged: it can carry text from the server.
-                log!("[emendo] update check failed class={}", telemetry::class::of_message(&error));
-                telemetry::error("update", telemetry::class::of_message(&error), &[]);
-                return;
-            }
-        };
-        log!("[emendo] update from={} to={}", update.current_version, update.version);
-        platform::notify("Emendo", &tf("notify.updating", &[("version", &update.version)]));
+        update_now(&app).await;
+    });
+}
+
+/// What a look for a newer release found (`check_updates`): "none" (this
+/// is the newest), "updating" (it is being installed, Emendo starts again),
+/// "failed", or "dev" (a dev build, which does not update).
+#[derive(Serialize)]
+struct UpdateCheck {
+    status: &'static str,
+    /// The newer version, for "updating".
+    version: Option<String>,
+}
+
+/// Looks for a newer release (the `latest.json` of the newest GitHub
+/// release, `plugins.updater` in tauri.conf.json) and installs it right
+/// away: the installer runs passively and Emendo starts again. Updates are
+/// signed with the project's update key; one that does not verify is
+/// refused.
+async fn update_now(app: &AppHandle) -> UpdateCheck {
+    use tauri_plugin_updater::UpdaterExt;
+    let checked = match app.updater() {
+        Ok(updater) => updater.check().await,
+        Err(error) => Err(error),
+    };
+    let update = match checked {
+        Ok(Some(update)) => update,
+        Ok(None) => {
+            log!("[emendo] update none version={}", app.package_info().version);
+            return UpdateCheck { status: "none", version: None };
+        }
+        Err(error) => {
+            // The error is not logged: it can carry text from the server.
+            log!("[emendo] update check failed class={}", telemetry::class::of_message(&error));
+            telemetry::error("update", telemetry::class::of_message(&error), &[]);
+            return UpdateCheck { status: "failed", version: None };
+        }
+    };
+    log!("[emendo] update from={} to={}", update.current_version, update.version);
+    platform::notify("Emendo", &tf("notify.updating", &[("version", &update.version)]));
+    let version = update.version.clone();
+    let app = app.clone();
+    // Installed in the background: the caller hears "updating" at once.
+    tauri::async_runtime::spawn(async move {
         // The update restarts the app: the marker must not report it as an
         // unexpected exit.
         if let Ok(dir) = app.path().app_data_dir() {
@@ -1701,6 +1721,33 @@ fn check_for_update(app: AppHandle) {
             }
         }
     });
+    UpdateCheck { status: "updating", version: Some(version) }
+}
+
+/// "Nach Updates suchen" in the settings. Dev builds do not update.
+#[tauri::command]
+async fn check_updates(app: AppHandle) -> UpdateCheck {
+    if cfg!(debug_assertions) {
+        return UpdateCheck { status: "dev", version: None };
+    }
+    update_now(&app).await
+}
+
+/// The version and the commit the app was built from, for the settings.
+#[derive(Serialize)]
+struct AppVersion {
+    version: String,
+    commit: &'static str,
+    dev: bool,
+}
+
+#[tauri::command]
+fn app_version(app: AppHandle) -> AppVersion {
+    AppVersion {
+        version: app.package_info().version.to_string(),
+        commit: env!("EMENDO_COMMIT"),
+        dev: cfg!(debug_assertions),
+    }
 }
 
 /// The default action if it still names Improve or an enabled mode, else Improve.
@@ -4252,6 +4299,8 @@ pub fn run() {
             save_config,
             list_models,
             get_telemetry_info,
+            app_version,
+            check_updates,
             request_deletion,
             report_event,
             telemetry_flushed,

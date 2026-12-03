@@ -202,3 +202,30 @@ export function readableOn(accent, background) {
   }
   return target ? "#ffffff" : "#000000";
 }
+
+/**
+ * The version as the settings show it: "0.2.1 (8e947d9)", with "dev" for a
+ * dev build; empty while it is unknown.
+ *
+ * @param {{ version: string, commit: string, dev: boolean } | null | undefined} info `app_version`
+ * @returns {string}
+ */
+export function versionLabel(info) {
+  if (!info?.version) return "";
+  const details = [info.commit, info.dev ? "dev" : ""].filter(Boolean);
+  return details.length ? `${info.version} (${details.join(", ")})` : info.version;
+}
+
+const UPDATE_STATUSES = new Set(["none", "updating", "dev", "failed"]);
+
+/**
+ * What "Nach Updates suchen" says about `check_updates`' answer: the
+ * translation key and its parameters. An unknown answer counts as failed.
+ *
+ * @param {{ status: string, version?: string | null } | null | undefined} result
+ * @returns {{ key: string, params: Record<string, string> }}
+ */
+export function updateMessage(result) {
+  const status = UPDATE_STATUSES.has(result?.status) ? result.status : "failed";
+  return { key: `general.update.${status}`, params: status === "updating" ? { version: result.version ?? "" } : {} };
+}

@@ -8,10 +8,26 @@ fn main() {
     let preset = fs::read_to_string("preset/settings.json").unwrap_or_default();
     let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR is set")).join("preset.json");
     fs::write(out, preset).expect("write the embedded preset");
+    commit();
     #[cfg(windows)]
     windows_build();
     #[cfg(not(windows))]
     tauri_build::build()
+}
+
+/// The commit the app is built from (`EMENDO_COMMIT`, short hash), shown in
+/// the settings next to the version; empty outside a git checkout.
+fn commit() {
+    println!("cargo:rerun-if-changed=../.git/HEAD");
+    println!("cargo:rerun-if-changed=../.git/refs/heads");
+    let hash = std::process::Command::new("git")
+        .args(["rev-parse", "--short", "HEAD"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    println!("cargo:rustc-env=EMENDO_COMMIT={hash}");
 }
 
 /// tauri-build links its application manifest into the app binary only, so

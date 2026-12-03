@@ -22,6 +22,13 @@
   "interface.language": "Sprache",
   "general.start_at_login": "Beim Anmelden starten",
   "general.start_at_login.hint": "Emendo startet nach der Anmeldung am Computer und prüft sofort.",
+  "general.version": "Version",
+  "general.check_updates": "Nach Updates suchen",
+  "general.update.checking": "Suche nach Updates …",
+  "general.update.none": "Emendo ist auf dem neuesten Stand.",
+  "general.update.updating": "Version {version} wird installiert, danach startet Emendo neu.",
+  "general.update.failed": "Die Suche nach Updates ist fehlgeschlagen. Ist der Rechner online?",
+  "general.update.dev": "Entwicklerversionen aktualisieren sich nicht selbst.",
   "interface.system": "Systemsprache ({language})",
 
   "shortcuts.title": "Tastenkürzel",
