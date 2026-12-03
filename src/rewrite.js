@@ -3,6 +3,7 @@
 // and the target languages of a translation. Pure functions, tested with
 // `npm test`.
 
+import { doubledWords } from "./findings.js";
 import { identityOf, outcomeIssue } from "./outcomes.js";
 
 /** Longest selection (characters) the model is asked to rewrite. */
@@ -35,8 +36,10 @@ export function improveTarget(field) {
  * The suggestions "Improve" applies to `selection` ({ start, end, text } in
  * field offsets): those with a replacement that lie wholly inside it and
  * still match its text. Of overlapping ones (a word fix inside a rewritten
- * sentence) the smaller, more specific one wins. Returns the edits relative
- * to the selection, in text order, and the improved text.
+ * sentence) the smaller, more specific one wins. A suggestion that would
+ * double a word together with those already taken ("das das") is left out.
+ * Returns the edits relative to the selection, in text order, and the
+ * improved text.
  */
 export function improveSelection(selection, issues) {
   const candidates = [];
@@ -50,8 +53,11 @@ export function improveSelection(selection, issues) {
   }
   candidates.sort((a, b) => a.end - a.start - (b.end - b.start) || a.start - b.start);
   const edits = [];
+  const doubled = doubledWords(selection.text);
   for (const edit of candidates) {
-    if (!edits.some((other) => edit.start < other.end && other.start < edit.end)) edits.push(edit);
+    if (edits.some((other) => edit.start < other.end && other.start < edit.end)) continue;
+    if (doubledWords(applyEdits(selection.text, [...edits, edit])) > doubled) continue;
+    edits.push(edit);
   }
   edits.sort((a, b) => a.start - b.start);
   return { edits, text: applyEdits(selection.text, edits) };

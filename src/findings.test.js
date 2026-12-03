@@ -3,7 +3,7 @@
 // can be tested in node.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { settleFindings } from "./findings.js";
+import { doubledWords, doublesWord, settleFindings } from "./findings.js";
 
 const TEXT = "The results are good.";
 const spanOf = (word) => ({ start: TEXT.indexOf(word), end: TEXT.indexOf(word) + word.length });
@@ -66,4 +66,29 @@ test("a rejected finding without rule or replacement reports null for both", () 
   const dropped = { ...spanOf("good"), unverified: true };
   const { rejected } = settleFindings(TEXT, [dropped], [dropped], [{ ok: true }]);
   assert.deepEqual(rejected, [{ segment: TEXT, rule: null, original: "good", replacement: null }]);
+});
+
+test("a suggestion that doubles a word is caught, a doubling already there is not", () => {
+  // Telemetry, Windows: LanguageTool's MISSING_TO_BEFORE_A_VERB turned
+  // "hope know" into "hope this" in front of "this".
+  const text = "I hope know this fits.";
+  assert.equal(doublesWord(text, { start: 2, end: 11, replacement: "hope this" }), true);
+  assert.equal(doublesWord(text, { start: 7, end: 11, replacement: "this" }), true);
+  assert.equal(doublesWord(text, { start: 7, end: 12, replacement: "" }), false, "deleting the stray word is fine");
+  assert.equal(doublesWord("I hope know This fits.", { start: 7, end: 11, replacement: "this" }), true, "case does not matter");
+  // At the end of the replacement, too.
+  assert.equal(doublesWord("Wir haben das Ergebnis.", { start: 0, end: 3, replacement: "Wir haben" }), true);
+  // Words that only start alike, and doublings the text already had.
+  assert.equal(doublesWord("I hope know thistle.", { start: 7, end: 11, replacement: "this" }), false);
+  assert.equal(doublesWord("Er had had eine Idee.", { start: 11, end: 15, replacement: "einen" }), false);
+  assert.equal(doublesWord("Das ist das, das ich meine.", { start: 0, end: 3, replacement: "Dies" }), false);
+  // Without a replacement nothing is applied.
+  assert.equal(doublesWord(text, { start: 2, end: 6, replacement: null }), false);
+});
+
+test("doubledWords counts adjacent repeated words", () => {
+  assert.equal(doubledWords("I hope this this fits."), 1);
+  assert.equal(doubledWords("Das, das ist es."), 0);
+  assert.equal(doubledWords("Er had had Zeit und und Geld."), 2);
+  assert.equal(doubledWords("Die Diebe"), 0);
 });

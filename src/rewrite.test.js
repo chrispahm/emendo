@@ -114,3 +114,16 @@ test("rewrite outcome is null when nothing was shown", () => {
   assert.equal(rewriteOutcome(["closed"]), null);
   assert.equal(rewriteOutcome([]), null);
 });
+
+test("improve skips a suggestion that doubles a word together with another", () => {
+  // Each is fine alone; together they read "das das".
+  const text = "Er sagt dass es das Ergebnis ist.";
+  const at = (word) => text.indexOf(word);
+  const issues = [
+    { segmentStart: 0, segmentText: text, start: at("dass"), end: at("dass") + 4, replacement: "das" },
+    { segmentStart: 0, segmentText: text, start: at("es"), end: at("es") + 3, replacement: "" },
+  ];
+  const { edits, text: improved } = improveSelection({ start: 0, end: text.length, text }, issues);
+  assert.equal(edits.length, 1);
+  assert.doesNotMatch(improved, /das das/);
+});

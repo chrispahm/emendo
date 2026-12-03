@@ -1,8 +1,8 @@
-// The settle of LanguageTool's findings: the pure core of what the
-// checker's settleFindings does with a segment's cached findings and the
-// model's verdicts. No bridge here, so it stays testable in node: the
-// checker stores `issues` in its cache and reports `rejected` through
-// `onVerdicts`.
+// The settle of LanguageTool's findings, and the doubled-word check every
+// suggestion passes: the pure core of what the checker's settleFindings does
+// with a segment's cached findings and the model's verdicts. No bridge here,
+// so it stays testable in node: the checker stores `issues` in its cache and
+// reports `rejected` through `onVerdicts`.
 /**
  * Settles one segment's cached LanguageTool findings with the model's
  * verdicts: the findings the model found wrong are dropped (the text is
@@ -53,4 +53,35 @@ export function settleFindings(text, issues, judged, verdicts) {
     );
   }
   return { issues: settled, rejected };
+}
+
+/** A word repeated right after itself ("this this"), in any case. */
+const DOUBLED = /(?<![\p{L}\p{N}])(\p{L}+)\s+\1(?![\p{L}\p{N}])/giu;
+
+/**
+ * How many words in `text` follow themselves ("this this"; "das, das" is
+ * not one).
+ *
+ * @param {string} text
+ * @returns {number}
+ */
+export function doubledWords(text) {
+  return (String(text ?? "").match(DOUBLED) || []).length;
+}
+
+/**
+ * Whether applying `issue` (`start`/`end` into `text`, `replacement`) would
+ * leave a word doubled that was not doubled before: "hope know" → "hope
+ * this" in front of "this fits". Such a suggestion is wrong whoever made it,
+ * and the checker does not show it. A doubling the text already has ("had
+ * had") does not count.
+ *
+ * @param {string} text the segment
+ * @param {{ start: number, end: number, replacement?: string | null }} issue
+ * @returns {boolean}
+ */
+export function doublesWord(text, issue) {
+  if (issue?.replacement == null) return false;
+  const after = text.slice(0, issue.start) + issue.replacement + text.slice(issue.end);
+  return doubledWords(after) > doubledWords(text);
 }

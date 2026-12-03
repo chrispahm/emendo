@@ -12,7 +12,7 @@
 // whenever their text is known. All offsets are UTF-16 (JavaScript string
 // indices = Accessibility API units).
 import { invoke } from "./bridge.js";
-import { settleFindings as settle } from "./findings.js";
+import { doublesWord, settleFindings as settle } from "./findings.js";
 import { anchor, createVerdicts } from "./sentence-verdicts.js";
 import { capitalizesContinuation } from "./sentence-start.js";
 import { contextAround, contextFromSegments, hash, splitLong, splitSegments } from "./segments.js";
@@ -681,6 +681,8 @@ export function createChecker({
         for (const issue of [...lt, ...model]) {
           if (ignored.has(ignoreKey(segment.text, issue))) continue;
           if (wrongKeys.size && wrongKeys.has(wrongKeyOf(segment.text, issue))) continue;
+          // "hope know" → "hope this" in front of "this": wrong whoever made it.
+          if (doublesWord(segment.text, issue)) continue;
           issues.push({
             ...issue,
             key: `${segment.start}:${issue.start}:${issue.end}${issue.source === LT_SOURCE ? ":lt" : ""}`,
