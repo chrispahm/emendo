@@ -13,8 +13,18 @@
 //! annotation in it (0.6 ms); only a paragraph that contains a
 //! `DeletionChange` is gone through by format runs (about 3 ms per run), which
 //! separate the deleted text exactly (2026-11-11, 17 of 705 paragraphs).
+//!
+//! When the types vary across a paragraph (Outlook's own spelling and
+//! grammar marks do that on every flagged word), whether it holds a deletion
+//! is not known from them. Such a paragraph is only gone through when the
+//! document has tracked changes at all (`note_document`, asked through the
+//! object model): Outlook answers slowly after every change, and the runs of
+//! a paragraph full of flagged words took seconds per poll and per underline
+//! (2026-12-03).
 
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -51,6 +61,37 @@ const RUN_LIMIT: usize = 2_000;
 const FRESH_LIMIT: usize = 50;
 
 pub type Table = Paragraphs<IUIAutomationTextRange>;
+
+/// How long a document's answer to "any tracked changes?" is kept.
+const REVISIONS_KEPT: Duration = Duration::from_secs(2);
+/// The marks of a paragraph whose mixed annotation types were not gone
+/// through: never equal to real ones, so it is read fully once the document
+/// has tracked changes.
+const UNCHECKED: i32 = -2;
+
+thread_local! {
+    /// Per `_WwG` window: when it was asked and whether it has no tracked changes.
+    static REVISIONS: RefCell<HashMap<isize, (Instant, bool)>> = RefCell::new(HashMap::new());
+    /// The document read now has no tracked changes (`note_document`).
+    static WITHOUT_REVISIONS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Before reading the document of `window`: whether its paragraphs with
+/// mixed annotation types must be gone through for deletions.
+pub fn note_document(window: isize) {
+    let without = REVISIONS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        match cache.get(&window) {
+            Some((asked, without)) if asked.elapsed() < REVISIONS_KEPT => *without,
+            _ => {
+                let without = super::office::has_revisions(window) == Some(false);
+                cache.insert(window, (Instant::now(), without));
+                without
+            }
+        }
+    });
+    WITHOUT_REVISIONS.with(|flag| flag.set(without));
+}
 
 /// The ints of a one-dimensional SAFEARRAY (owned by its VARIANT).
 unsafe fn ints(array: *mut SAFEARRAY) -> Vec<i32> {
@@ -130,6 +171,9 @@ pub fn read_text(range: &IUIAutomationTextRange, previous: Option<&Text>) -> Opt
     let types = annotation_types(range);
     // Mixed types get a mark of their own, so a change to them is noticed.
     let has_deletion = types.as_ref().is_none_or(|types| types.contains(&DELETION_CHANGE));
+    if types.is_none() && WITHOUT_REVISIONS.with(Cell::get) {
+        return Some(Text::new(raw, vec![UNCHECKED], Vec::new()));
+    }
     let marks = types.unwrap_or_else(|| vec![-1]);
     if !has_deletion {
         return Some(Text::new(raw, marks, Vec::new()));
@@ -217,6 +261,7 @@ impl Document {
     /// Builds the table until `deadline`: whether it is complete, `None` when
     /// a read failed.
     fn build(&mut self, deadline: Instant) -> Option<bool> {
+        note_document(self.window);
         let range = self.range.clone();
         let complete = self.table.build(&WordText { document: &range }, deadline)?;
         if complete {
@@ -305,29 +350,13 @@ fn visible_ranges(pattern: &IUIAutomationTextPattern) -> Vec<IUIAutomationTextRa
     }
 }
 
-/// Brings the paragraphs at the caret and on screen (and a few others) up to
-/// date. `None`: the table can no longer be trusted.
-fn refresh(
-    table: &mut Table,
-    provider: &WordText,
-    caret: Option<&IUIAutomationTextRange>,
-    visible: &[IUIAutomationTextRange],
-) -> Option<()> {
-    if let Some(caret) = caret {
-        table.refresh_at(provider, caret)?;
-    }
-    for range in visible {
-        let index = table.index_of(provider, range)?;
-        table.refresh(provider, index)?;
-    }
-    table.sweep(provider, Instant::now() + SWEEP_BUDGET)
-}
-
 fn text_of(units: &[u16]) -> String {
     String::from_utf16_lossy(units)
 }
 
-/// Reads a Word document. `None` while its table is being built.
+/// Reads a Word document. `None` while its table is being built. The
+/// paragraphs at the caret and on screen (and a few others) are brought up
+/// to date first; a failure there means the table can no longer be trusted.
 pub fn read(
     window: isize,
     pattern: &IUIAutomationTextPattern,
@@ -335,11 +364,22 @@ pub fn read(
     documents: &mut Documents,
     selected: Option<&IUIAutomationTextRange>,
 ) -> Option<Reading> {
+    let started = Instant::now();
+    let mut phases: Vec<(&str, Duration)> = Vec::new();
+    let mut lap = Instant::now();
+    let mut mark = |name: &'static str, phases: &mut Vec<(&str, Duration)>| {
+        phases.push((name, lap.elapsed()));
+        lap = Instant::now();
+    };
+    note_document(window);
+    mark("note", &mut phases);
     let provider = WordText { document: document_range };
     let mut document = documents.take(window, document_range);
     let reading = (|| {
         if !document.table.is_complete() {
-            match document.build(Instant::now() + BUILD_BUDGET) {
+            let built = document.build(Instant::now() + BUILD_BUDGET);
+            mark("build", &mut phases);
+            match built {
                 Some(true) => {}
                 Some(false) => return Some(None),
                 None => return None,
@@ -347,9 +387,26 @@ pub fn read(
         }
         let caret_point = selected.and_then(start_point);
         let visible = visible_ranges(pattern);
-        refresh(&mut document.table, &provider, caret_point.as_ref(), &visible)?;
-        Some(Some(snapshot_parts(&document.table, &provider, caret_point.as_ref(), selected, &visible)))
+        mark("visible", &mut phases);
+        if let Some(caret) = caret_point.as_ref() {
+            document.table.refresh_at(&provider, caret)?;
+        }
+        mark("caret", &mut phases);
+        for range in &visible {
+            let index = document.table.index_of(&provider, range)?;
+            document.table.refresh(&provider, index)?;
+        }
+        mark("on-screen", &mut phases);
+        document.table.sweep(&provider, Instant::now() + SWEEP_BUDGET)?;
+        mark("sweep", &mut phases);
+        let parts = snapshot_parts(&document.table, &provider, caret_point.as_ref(), selected, &visible);
+        mark("parts", &mut phases);
+        Some(Some(parts))
     })();
+    if started.elapsed() >= Duration::from_millis(400) {
+        let phases: Vec<String> = phases.iter().map(|(name, took)| format!("{name}={}ms", took.as_millis())).collect();
+        log!("[emendo] word-read slow took={}ms {}", started.elapsed().as_millis(), phases.join(" "));
+    }
     match reading {
         Some(reading) => {
             documents.put(document);

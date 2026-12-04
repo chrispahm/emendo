@@ -758,7 +758,16 @@ struct Underlines {
     handle: Option<(Rect, Rect)>,
     window: Option<Rect>,
     sent: Vec<UnderlineMark>,
+    /// Counts changes of `spans`, `selection` and clearing: a layout made for
+    /// an older state is dropped (laying out can take seconds in a slow app,
+    /// and a late one drew the marks without the selection handle).
+    generation: u64,
 }
+
+/// Held while marks are recorded as sent and sent, so the window gets them
+/// in the order they were recorded. Never taken around window calls that
+/// wait for the main thread.
+static SENDING_MARKS: Mutex<()> = Mutex::new(());
 
 /// Room around the field so underlines below the last line stay visible.
 const UNDERLINE_MARGIN: f64 = 4.0;
@@ -993,18 +1002,27 @@ fn field_app_in_front() -> bool {
 /// Removes the marks and hides the underline window.
 fn clear_underlines(app: &AppHandle) {
     let state = app.state::<AppState>();
-    let was_shown = state.underlines.lock().is_ok_and(|mut underlines| {
-        underlines.hits.clear();
-        underlines.handle = None;
-        platform::set_click_target(None);
-        underlines.sent.clear();
-        underlines.window.take().is_some()
-    });
-    if let (true, Some(window)) = (was_shown, app.get_webview_window("underlines")) {
-        // Clear the drawing too: the window is reused for the next field,
-        // and stale marks would reappear there at the old offsets.
+    let window = app.get_webview_window("underlines");
+    let was_shown = {
+        let _sending = SENDING_MARKS.lock();
+        let was_shown = state.underlines.lock().is_ok_and(|mut underlines| {
+            underlines.generation += 1;
+            underlines.hits.clear();
+            underlines.handle = None;
+            platform::set_click_target(None);
+            underlines.sent.clear();
+            underlines.window.take().is_some()
+        });
+        if let (true, Some(window)) = (was_shown, &window) {
+            // Clear the drawing too: the window is reused for the next field,
+            // and stale marks would reappear there at the old offsets.
+            let _ = window.emit("underline-marks", Vec::<UnderlineMark>::new());
+        }
+        was_shown
+    };
+    // Outside SENDING_MARKS: hiding waits for the main thread.
+    if let (true, Some(window)) = (was_shown, window) {
         let _ = window.hide();
-        let _ = window.emit("underline-marks", Vec::<UnderlineMark>::new());
     }
 }
 
@@ -1051,12 +1069,12 @@ fn refresh_underlines(app: &AppHandle) {
         .lock()
         .ok()
         .and_then(|layout| layout.visible.then_some(layout.field));
-    let (spans, selection) = state
+    let (spans, selection, generation) = state
         .underlines
         .lock()
         .ok()
         .filter(|underlines| underlines.spans_pid == platform::target_pid())
-        .map(|underlines| (underlines.spans.clone(), underlines.selection.clone()))
+        .map(|underlines| (underlines.spans.clone(), underlines.selection.clone(), underlines.generation))
         .unwrap_or_default();
     let nothing = spans.is_empty() && selection.is_none();
     let in_front = field_app_in_front();
@@ -1075,17 +1093,17 @@ fn refresh_underlines(app: &AppHandle) {
     let Some(window) = app.get_webview_window("underlines") else {
         return;
     };
-    let mut ranges: Vec<(usize, usize, &str)> = spans
-        .iter()
-        .map(|span| (span.start, span.end, span.text.as_str()))
-        .collect();
+    // The selection first: where laying out runs out of time (a slow app),
+    // the handle is drawn before the underlines.
+    let mut ranges: Vec<(usize, usize, &str)> = Vec::new();
     if let Some(selection) = &selection {
         ranges.push((selection.start, selection.end, selection.text.as_str()));
     }
+    ranges.extend(spans.iter().map(|span| (span.start, span.end, span.text.as_str())));
     let mut rects = platform::span_rects(&ranges, &field);
     let selection_lines = match selection {
-        Some(_) => rects.pop().unwrap_or_default(),
-        None => Vec::new(),
+        Some(_) if !rects.is_empty() => rects.remove(0),
+        _ => Vec::new(),
     };
     let paragraph_left = selection.as_ref().and_then(|selection| selection.lead.as_ref()).and_then(|lead| {
         // Measured outside the visible part too: the paragraph may start
@@ -1141,23 +1159,20 @@ fn refresh_underlines(app: &AppHandle) {
             height: rect.height.round(),
         });
     }
-    // Update the shared state first and do window work without holding the
-    // lock: window calls hop to the main thread, which may itself be waiting
-    // for this lock in a command.
-    let (move_to, show, send) = {
+    // Window calls hop to the main thread, which may itself be waiting for a
+    // lock in a command: they run without holding one. A layout made for
+    // spans, a selection or a field that changed meanwhile is dropped.
+    let (move_to, show) = {
         let Ok(mut underlines) = state.underlines.lock() else {
             return;
         };
-        underlines.hits = hits;
-        underlines.handle = handle;
-        platform::set_click_target(handle.map(|(rect, _)| rect));
-        underlines.probe = probe;
+        if underlines.generation != generation {
+            return;
+        }
         let move_to = (underlines.window != Some(frame)).then_some(frame);
         let show = underlines.window.is_none();
         underlines.window = Some(frame);
-        let send = (underlines.sent != marks).then(|| marks.clone());
-        underlines.sent = marks;
-        (move_to, show, send)
+        (move_to, show)
     };
     if let Some(frame) = move_to {
         let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(frame.width, frame.height)));
@@ -1166,6 +1181,28 @@ fn refresh_underlines(app: &AppHandle) {
     if show {
         let _ = window.show();
     }
+    // Recorded and sent in one go: a layout that finished later but was
+    // recorded earlier must not overwrite the marks of a newer one.
+    let send = {
+        let _sending = SENDING_MARKS.lock();
+        let Ok(mut underlines) = state.underlines.lock() else {
+            return;
+        };
+        if underlines.generation != generation {
+            return;
+        }
+        underlines.hits = hits;
+        underlines.handle = handle;
+        platform::set_click_target(handle.map(|(rect, _)| rect));
+        underlines.probe = probe;
+        let send = (underlines.sent != marks).then(|| marks.clone());
+        underlines.sent = marks;
+        drop(underlines);
+        if let Some(marks) = &send {
+            let _ = window.emit("underline-marks", marks);
+        }
+        send
+    };
     if let Some(marks) = send {
         // Where the marks are drawn (window coordinates, the first few) and
         // whether the window is on screen: a mark of height 0 or outside the
@@ -1186,7 +1223,6 @@ fn refresh_underlines(app: &AppHandle) {
             window.is_visible().unwrap_or(false),
             rects.join("; ")
         );
-        let _ = window.emit("underline-marks", &marks);
     }
 }
 
@@ -1200,13 +1236,22 @@ fn start_underline_tracker(app: AppHandle) {
         const TICK: std::time::Duration = std::time::Duration::from_millis(50);
         const STILL_TICKS: u32 = 3;
         const REFRESH_EVERY: u64 = 4;
+        // Each round's questions to the app cost the app's own time (Outlook
+        // answers every one slowly, and more slowly the more it is asked):
+        // after a round that took long, the next one waits a multiple of it.
+        const SHARE: u32 = 4;
+        const LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
         let (mut tick, mut still, mut hidden) = (0u64, 0u32, false);
         let mut last_probe: Option<[i64; 4]> = None;
         let mut last_front = None;
         let own_pid = std::process::id() as i32;
         let (mut last_span, mut had_marks) = (None, false);
+        let mut round = std::time::Instant::now();
         loop {
-            std::thread::sleep(TICK);
+            // The previous round's cost (the body below, without the pause).
+            let cost = round.elapsed();
+            std::thread::sleep(TICK.max(cost * SHARE).min(LONGEST_PAUSE));
+            round = std::time::Instant::now();
             tick += 1;
             let state = app.state::<AppState>();
             let (probe, has_marks, frame) = state
@@ -1300,6 +1345,7 @@ fn set_underlines(app: AppHandle, state: State<'_, AppState>, spans: Vec<Underli
         let mut underlines = state.underlines.lock().map_err(|_| "underline mutex poisoned")?;
         underlines.spans = spans;
         underlines.spans_pid = platform::target_pid();
+        underlines.generation += 1;
     }
     refresh_underlines(&app);
     Ok(())
@@ -1314,6 +1360,7 @@ fn set_selection_handle(app: AppHandle, state: State<'_, AppState>, selection: O
         let mut underlines = state.underlines.lock().map_err(|_| "underline mutex poisoned")?;
         underlines.selection = selection;
         underlines.spans_pid = platform::target_pid();
+        underlines.generation += 1;
     }
     refresh_underlines(&app);
     Ok(())
@@ -1884,6 +1931,18 @@ struct LanguageInfo {
     resolved: &'static str,
     /// The language the system's preferences give.
     system: &'static str,
+}
+
+/// Set once setup has loaded the configuration and set the UI language.
+/// Tauri creates the windows of tauri.conf.json before setup runs, and on
+/// Windows creating a webview pumps messages: a window that loaded first
+/// could read the default configuration and English. The windows ask
+/// (`app_ready`) until this is set before reading either.
+static APP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn app_ready() -> bool {
+    APP_READY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[tauri::command]
@@ -3498,8 +3557,37 @@ fn parse_analysis(content: &str) -> Result<Analysis, String> {
     })
 }
 
+/// Applies one suggestion (or a rewrite). Windows: off the main thread, so
+/// Emendo's windows stay responsive while a slow app (Outlook) takes it.
+#[cfg(windows)]
+#[tauri::command]
+async fn apply_fix(
+    segment_start: usize,
+    segment_text: String,
+    start: usize,
+    end: usize,
+    replacement: String,
+    whole: Option<bool>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || apply_fix_now(segment_start, segment_text, start, end, replacement, whole))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[cfg(not(windows))]
 #[tauri::command]
 fn apply_fix(
+    segment_start: usize,
+    segment_text: String,
+    start: usize,
+    end: usize,
+    replacement: String,
+    whole: Option<bool>,
+) -> Result<(), String> {
+    apply_fix_now(segment_start, segment_text, start, end, replacement, whole)
+}
+
+fn apply_fix_now(
     segment_start: usize,
     segment_text: String,
     start: usize,
@@ -3512,6 +3600,37 @@ fn apply_fix(
     let result = platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false));
     log!(
         "[emendo] apply-fix ok={} after {:?}{}",
+        result.is_ok(),
+        started.elapsed(),
+        result.as_ref().err().map(|e| format!(" error={}", telemetry::scrub::short_error(e))).unwrap_or_default()
+    );
+    if result.is_err() {
+        telemetry::error("apply-fix", telemetry::class::OTHER, &[("ms", serde_json::json!(started.elapsed().as_millis() as u64))]);
+    }
+    result
+}
+
+/// The suggestions of a selection (`steps` of `fixPlan` in rewrite.js), in
+/// one call: Word and Outlook on Windows write them at once, as one undo
+/// step; elsewhere they are applied one by one, as `apply_fix` does.
+#[cfg(windows)]
+#[tauri::command]
+async fn apply_fixes(steps: Vec<platform::Fix>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || apply_fixes_now(steps)).await.map_err(|e| e.to_string())?
+}
+
+#[cfg(not(windows))]
+#[tauri::command]
+fn apply_fixes(steps: Vec<platform::Fix>) -> Result<(), String> {
+    apply_fixes_now(steps)
+}
+
+fn apply_fixes_now(steps: Vec<platform::Fix>) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    let result = platform::replace_fixes(&steps);
+    log!(
+        "[emendo] apply-fixes count={} ok={} after {:?}{}",
+        steps.len(),
         result.is_ok(),
         started.elapsed(),
         result.as_ref().err().map(|e| format!(" error={}", telemetry::scrub::short_error(e))).unwrap_or_default()
@@ -4388,6 +4507,7 @@ pub fn run() {
         })
         .manage(QuitFlush::default())
         .invoke_handler(tauri::generate_handler![
+            app_ready,
             get_config,
             save_config,
             list_models,
@@ -4418,6 +4538,7 @@ pub fn run() {
             explain_issues,
             verify_findings,
             apply_fix,
+            apply_fixes,
             read_field_text,
             show_overlay,
             set_overlay_expanded,
@@ -4529,6 +4650,7 @@ pub fn run() {
                 .config
                 .lock()
                 .expect("config mutex poisoned") = config;
+            APP_READY.store(true, std::sync::atomic::Ordering::SeqCst);
             register_shortcuts(app.handle(), &shortcuts);
             if let Some(overlay) = app.get_webview_window("overlay") {
                 match native_window(&overlay) {

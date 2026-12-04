@@ -298,6 +298,7 @@
   "fix.no_accessibility": "Accessibility access is unavailable",
   "fix.no_field": "No focused text field was found",
   "fix.field_gone": "The text field is no longer available",
+  "fix.timed_out": "The app took too long to apply the change",
   "fix.changed_before": "The text changed before the suggestion was applied",
   "fix.app_gone": "The text field's app is gone",
   "fix.changed_during": "The text changed while the suggestion was applied",

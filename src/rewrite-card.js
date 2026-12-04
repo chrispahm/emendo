@@ -488,8 +488,9 @@ async function acceptRewrite() {
       for (const [index, identity] of outcomes.applied.entries()) {
         await emitTo("main", "issue-applying", { identity, carried: index === 0 ? outcomes.carried : [] }).catch(() => {});
       }
+      // In one call: Word and Outlook on Windows write them at once, undone in one step.
       try {
-        for (const step of steps) await invoke("apply_fix", step);
+        await invoke("apply_fixes", { steps });
       } catch (error) {
         for (const identity of outcomes.applied) void emitTo("main", "issue-apply-failed", { identity, carried: outcomes.carried });
         throw error;

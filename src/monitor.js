@@ -1,4 +1,4 @@
-import { invoke, listen } from "./bridge.js";
+import { invoke, listen, whenReady } from "./bridge.js";
 import { createChecker } from "./checker.js";
 import { t } from "./i18n.js";
 import { createOutcomeTracker, outcomeIssue } from "./outcomes.js";
@@ -257,8 +257,9 @@ async function improveByShortcut() {
     const { steps, segments, outcomes } = fixPlan(edits.map((edit) => edit.issue), issues);
     // Marked before the fixes, as the card does (see applyIssue in overlay.js).
     markApplying(outcomes);
+    // In one call: Word and Outlook on Windows write them at once, undone in one step.
     try {
-      for (const step of steps) await invoke("apply_fix", step);
+      await invoke("apply_fixes", { steps });
     } catch (error) {
       for (const identity of outcomes.applied) state.outcomeTracker?.applyFailed(identity, outcomes.carried);
       throw error;
@@ -387,6 +388,7 @@ export async function initMain() {
     listen("language-changed", ({ payload }) => onLanguageChanged(payload)),
   ];
   await Promise.all(listeners);
+  await whenReady();
   await loadLanguage();
   state.config = await invoke("get_config");
   try {
