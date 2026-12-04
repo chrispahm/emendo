@@ -556,7 +556,9 @@ async function acceptRewrite() {
     rw.error = t("rewrite.apply_failed", { error: diagnosticError(error) });
     // What the card shows no longer matches the text: nothing to accept again.
     rw.stale = !sameSelection(state.overlay?.selection, rw.selection);
-    refreshRewriteCard();
+    // The error line makes the card taller: fit it even with the cursor inside.
+    renderOverlayState();
+    void fitExpandedCard({ force: true });
     return;
   }
   reportOutcomeWith(rw, "applied");
