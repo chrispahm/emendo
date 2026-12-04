@@ -1,6 +1,6 @@
 [package]
 name = "emendo"
-version = "0.2.2"
+version = "0.2.3"
 description = "The in-house editor: writing suggestions in any app, powered by your own LLM"
 authors = ["Christoph Pahmeyer"]
 license = "EUPL-1.2"
