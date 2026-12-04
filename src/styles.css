@@ -312,7 +312,9 @@ html[data-material="native"] .overlay-card { box-shadow: none; }
 .rw-text { color: var(--text); font-size: calc(var(--fs-body) + 1px); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
 .rw-text del { color: var(--danger); text-decoration-color: var(--danger); }
 .rw-text ins { color: var(--success); background: var(--success-soft); border-radius: 3px; text-decoration: none; }
-.rw-edit { border-radius: 3px; cursor: pointer; -webkit-user-select: none; user-select: none; }
+/* Padding with a negative margin: a wider target (an inserted comma alone is
+   one glyph) without moving the text. */
+.rw-edit { padding: 2px 4px; margin: -2px -4px; border-radius: 3px; cursor: pointer; -webkit-user-select: none; user-select: none; }
 .rw-edit:hover { background: var(--hover-bg); box-shadow: 0 0 0 2px var(--hover-bg); }
 .rw-edit:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .rw-edit[aria-pressed="false"] .kept { color: var(--text); text-decoration: underline dashed var(--text-tertiary); text-underline-offset: 3px; }
