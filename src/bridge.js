@@ -193,6 +193,18 @@ export async function listen(event, handler) {
   return () => mockListeners.delete(event);
 }
 
+/**
+ * Resolves once the native side has loaded the configuration and set the UI
+ * language. A window can load before that (on Windows, while the other
+ * windows are created) and would read the defaults and English otherwise.
+ * It asks until then: an event sent from setup did not reach the webviews
+ * on Windows.
+ */
+export async function whenReady() {
+  if (!isTauri) return;
+  while (!(await tauriInvoke("app_ready"))) await new Promise((resolve) => setTimeout(resolve, 50));
+}
+
 export async function emit(event, payload) {
   if (isTauri) return tauriEmit(event, payload);
   console.info("[mock] emit", event, payload);

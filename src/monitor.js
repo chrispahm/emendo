@@ -1,4 +1,4 @@
-import { invoke, listen } from "./bridge.js";
+import { invoke, listen, whenReady } from "./bridge.js";
 import { createChecker } from "./checker.js";
 import { t } from "./i18n.js";
 import { createOutcomeTracker, outcomeIssue } from "./outcomes.js";
@@ -387,6 +387,7 @@ export async function initMain() {
     listen("language-changed", ({ payload }) => onLanguageChanged(payload)),
   ];
   await Promise.all(listeners);
+  await whenReady();
   await loadLanguage();
   state.config = await invoke("get_config");
   try {

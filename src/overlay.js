@@ -1,4 +1,4 @@
-import { emit, emitTo, invoke, listen } from "./bridge.js";
+import { emit, emitTo, invoke, listen, whenReady } from "./bridge.js";
 import { getLanguage, setLanguage, t } from "./i18n.js";
 import { SELECTION_KEY, closeRevision, endRewrite, onRewriteChange, onRewriteClick, onRewritePartial, openSelectionCard, renderRewriteCard, submitRevision } from "./rewrite-card.js";
 import { applyPlan, identityOf, outcomeIssue } from "./outcomes.js";
@@ -529,6 +529,7 @@ export async function initOverlay() {
       app.dataset.direction = payload;
     }),
   ]);
+  await whenReady();
   await loadLanguage();
   renderOverlayState();
   void emit("overlay-ready");

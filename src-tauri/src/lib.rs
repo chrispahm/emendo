@@ -1933,6 +1933,18 @@ struct LanguageInfo {
     system: &'static str,
 }
 
+/// Set once setup has loaded the configuration and set the UI language.
+/// Tauri creates the windows of tauri.conf.json before setup runs, and on
+/// Windows creating a webview pumps messages: a window that loaded first
+/// could read the default configuration and English. The windows ask
+/// (`app_ready`) until this is set before reading either.
+static APP_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[tauri::command]
+fn app_ready() -> bool {
+    APP_READY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 #[tauri::command]
 fn get_language(state: State<'_, AppState>) -> Result<LanguageInfo, String> {
     let setting = state.config.lock().map_err(|_| "config mutex poisoned")?.language.clone();
@@ -4495,6 +4507,7 @@ pub fn run() {
         })
         .manage(QuitFlush::default())
         .invoke_handler(tauri::generate_handler![
+            app_ready,
             get_config,
             save_config,
             list_models,
@@ -4637,6 +4650,7 @@ pub fn run() {
                 .config
                 .lock()
                 .expect("config mutex poisoned") = config;
+            APP_READY.store(true, std::sync::atomic::Ordering::SeqCst);
             register_shortcuts(app.handle(), &shortcuts);
             if let Some(overlay) = app.get_webview_window("overlay") {
                 match native_window(&overlay) {
