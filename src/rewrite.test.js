@@ -66,6 +66,25 @@ test("fix plan names the outcome records: the fixes as applied, the untouched su
   }]);
 });
 
+test("fix plan ignores the deselected suggestions where they end up, and carries none of them", () => {
+  const fixes = [issue(38, 42, "Zeit")];
+  const deselected = [issue(21, 33, "gemacht, weil"), issue(54, 63, "Ergebnis"), { segmentStart: 200, segmentText: "Zwei Fehlr.", start: 5, end: 10, replacement: "Fehler" }];
+  const { steps, segments, outcomes } = fixPlan(fixes, [...fixes, ...deselected], deselected);
+  assert.deepEqual(steps.map((s) => s.replacement), ["Zeit"]);
+  const [first] = segments;
+  assert.deepEqual(first.remaining, []);
+  assert.deepEqual(outcomes.carried, []);
+  assert.deepEqual(outcomes.ignored, deselected.map((other) => identityOf(outcomeIssue(other))));
+  // Before the fix, where they are now, and in the segment's new text.
+  const where = (d) => [d.segmentText.slice(d.start, d.end), d.replacement];
+  const changed = outcomes.dismissed.filter((d) => d.segmentText === first.newText);
+  assert.deepEqual(changed.map(where), [["gemacht weil", "gemacht, weil"], ["Ergebniss", "Ergebnis"]]);
+  const untouched = outcomes.dismissed.filter((d) => d.segmentText === "Zwei Fehlr.");
+  assert.deepEqual(untouched.map(where), [["Fehlr", "Fehler"]]);
+  // Also in the text as it reads now, should applying fail.
+  assert.equal(outcomes.dismissed.filter((d) => d.segmentText === TEXT).length, 2);
+});
+
 test("word diff marks changed words and keeps the rest", () => {
   assert.deepEqual(wordDiff("Der Author ist da.", "Der Autor ist da."), [
     { type: "same", text: "Der " },

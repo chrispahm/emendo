@@ -81,12 +81,19 @@ export function applyEdits(text, edits) {
  * only replaces a segment that reads exactly so). `all` are the suggestions
  * shown, for what the checker keeps of each changed segment.
  *
+ * `dismissed` are suggestions the user deselected in the card: they count
+ * as ignored, so none is carried into the new text.
+ *
  * Returns `steps` (arguments of `apply_fix`, in order), `segments` (one
  * `fix-applied` message per changed segment) and `outcomes`: the identities
- * of the fixes, for the outcome tracker's `applying`, and the suggestions
- * carried into the new texts (see `applyPlan` in outcomes.js).
+ * of the fixes, for the outcome tracker's `applying`, the suggestions
+ * carried into the new texts (see `applyPlan` in outcomes.js), the
+ * identities of the dismissed ones (`ignored`), and where to ignore them
+ * (`dismissed`, `issue-ignored` messages): in the text as it reads now and,
+ * where a fix changes their segment, in its new text, so a re-check there
+ * does not bring them back.
  */
-export function fixPlan(chosen, all) {
+export function fixPlan(chosen, all, dismissed = []) {
   const bySegment = new Map();
   for (const issue of chosen) {
     const id = `${issue.segmentStart}\u0000${issue.segmentText}`;
@@ -107,7 +114,7 @@ export function fixPlan(chosen, all) {
     }
     const shift = (offset) => offset + fixes.filter((fix) => fix.end <= offset).reduce((sum, fix) => sum + fix.replacement.length - (fix.end - fix.start), 0);
     const survivors = all
-      .filter((other) => other.segmentStart === segmentStart && other.segmentText === segmentText && !fixes.includes(other))
+      .filter((other) => other.segmentStart === segmentStart && other.segmentText === segmentText && !fixes.includes(other) && !dismissed.includes(other))
       .filter((other) => fixes.every((fix) => other.end <= fix.start || other.start >= fix.end));
     const remaining = survivors.map(({ segmentStart: _start, segmentText: _text, key: _key, ...other }) => ({ ...other, start: shift(other.start), end: shift(other.end) }));
     for (const other of survivors) {
@@ -125,7 +132,18 @@ export function fixPlan(chosen, all) {
     const accepted = fixes.map((fix) => ({ start: shift(fix.start), end: shift(fix.start) + fix.replacement.length }));
     segments.push({ segmentStart, oldText: segmentText, newText: text, remaining, accepted });
   }
-  return { steps, segments, outcomes: { applied: chosen.map((issue) => identityOf(outcomeIssue(issue))), carried } };
+  const where = (issue, segmentText, start, end) => ({ segmentText, start, end, replacement: issue.replacement });
+  const ignoredAt = dismissed.map((issue) => where(issue, issue.segmentText, issue.start, issue.end));
+  for (const issue of dismissed) {
+    const segment = segments.find((s) => s.segmentStart === issue.segmentStart && s.oldText === issue.segmentText);
+    if (!segment) continue;
+    const fixes = bySegment.get(`${issue.segmentStart}\u0000${issue.segmentText}`);
+    if (!fixes.every((fix) => issue.end <= fix.start || issue.start >= fix.end)) continue;
+    const delta = fixes.filter((fix) => fix.end <= issue.start).reduce((sum, fix) => sum + fix.replacement.length - (fix.end - fix.start), 0);
+    ignoredAt.push(where(issue, segment.newText, issue.start + delta, issue.end + delta));
+  }
+  const identities = (issues) => issues.map((issue) => identityOf(outcomeIssue(issue)));
+  return { steps, segments, outcomes: { applied: identities(chosen), carried, ignored: identities(dismissed), dismissed: ignoredAt } };
 }
 
 /** A paragraph break, with the spaces before it and blank lines after it. */
