@@ -127,6 +127,28 @@ mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
 
+/// One suggestion of a selection, as `fixPlan` (rewrite.js) lists them:
+/// `start..end` of the segment at `segment_start`, which reads
+/// `segment_text` by then, becomes `replacement`.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fix {
+    pub segment_start: usize,
+    pub segment_text: String,
+    pub start: usize,
+    pub end: usize,
+    pub replacement: String,
+}
+
+/// The suggestions of a selection, one by one (Windows: `windows::replace_fixes`
+/// writes them at once into Word and Outlook).
+#[cfg(not(windows))]
+pub fn replace_fixes(fixes: &[Fix]) -> Result<(), String> {
+    fixes
+        .iter()
+        .try_for_each(|fix| replace_range(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false))
+}
+
 #[cfg(not(any(target_os = "macos", windows)))]
 mod unsupported {
     use super::*;

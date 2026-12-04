@@ -58,27 +58,27 @@ fn invoke(object: &IDispatch, name: &str, flags: DISPATCH_FLAGS, args: &[VARIANT
 }
 
 /// A property or a method with arguments.
-fn get(object: &IDispatch, name: &str, args: &[VARIANT]) -> Result<VARIANT> {
+pub(super) fn get(object: &IDispatch, name: &str, args: &[VARIANT]) -> Result<VARIANT> {
     invoke(object, name, DISPATCH_PROPERTYGET | DISPATCH_METHOD, args)
 }
 
-fn put(object: &IDispatch, name: &str, value: VARIANT) -> Result<()> {
+pub(super) fn put(object: &IDispatch, name: &str, value: VARIANT) -> Result<()> {
     invoke(object, name, DISPATCH_PROPERTYPUT, &[value]).map(drop)
 }
 
-fn object(object: &IDispatch, name: &str) -> Result<IDispatch> {
+pub(super) fn object(object: &IDispatch, name: &str) -> Result<IDispatch> {
     IDispatch::try_from(&get(object, name, &[])?)
 }
 
-fn int(object: &IDispatch, name: &str) -> Result<i32> {
+pub(super) fn int(object: &IDispatch, name: &str) -> Result<i32> {
     i32::try_from(&get(object, name, &[])?)
 }
 
-fn float(object: &IDispatch, name: &str) -> Result<f64> {
+pub(super) fn float(object: &IDispatch, name: &str) -> Result<f64> {
     f64::try_from(&get(object, name, &[])?)
 }
 
-fn text(object: &IDispatch) -> Result<String> {
+pub(super) fn text(object: &IDispatch) -> Result<String> {
     let value = get(object, "Text", &[])?;
     if value.vt() != VT_BSTR {
         return Ok(String::new());

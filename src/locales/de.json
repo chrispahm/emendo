@@ -297,6 +297,7 @@
   "fix.no_accessibility": "Kein Zugriff auf Bedienungshilfen",
   "fix.no_field": "Kein aktives Textfeld gefunden",
   "fix.field_gone": "Das Textfeld ist nicht mehr verfügbar",
+  "fix.timed_out": "Die App hat zu lange zum Übernehmen gebraucht",
   "fix.changed_before": "Der Text hat sich geändert, bevor der Vorschlag übernommen wurde",
   "fix.app_gone": "Die App des Textfelds ist nicht mehr da",
   "fix.changed_during": "Der Text hat sich beim Übernehmen des Vorschlags geändert",

@@ -151,6 +151,7 @@ const mockCommands = {
   notify: () => null,
   report_event: () => null,
   apply_fix: () => null,
+  apply_fixes: () => null,
   show_overlay: () => null,
   hide_overlay: () => null,
   refresh_field: () => null,

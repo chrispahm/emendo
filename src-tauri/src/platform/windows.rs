@@ -16,6 +16,7 @@ mod powerpoint;
 mod ranges;
 mod mouse;
 mod clipboard;
+mod office;
 mod replace;
 mod theme;
 mod tray;
@@ -33,7 +34,7 @@ use std::{
     ffi::c_void,
     sync::{
         atomic::{AtomicBool, AtomicI32, Ordering},
-        mpsc, OnceLock,
+        mpsc, Arc, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -82,7 +83,7 @@ use super::apps::{app_status, is_blocked};
 use super::text::{
     login_label, paragraph_around, relocate, utf16_slice, whole_paragraphs, FULL_TEXT_LIMIT, VISIBLE_LIMIT, VISIBLE_MARGIN,
 };
-use super::{AppStatus, FieldSnapshot, Rect, Segment, StatusDot, TextRange, SELECTION_LIMIT};
+use super::{AppStatus, FieldSnapshot, Fix, Rect, Segment, StatusDot, TextRange, SELECTION_LIMIT};
 use crate::i18n::t;
 
 /// How often the focused element is polled.
@@ -150,24 +151,62 @@ static UIA_THREAD: OnceLock<thread::ThreadId> = OnceLock::new();
 
 /// Runs `job` on the UIA thread and returns its answer; `None` when the
 /// monitor is not running or the thread did not answer in time.
+#[track_caller]
 fn with_uia<T: Send + 'static>(job: impl FnOnce(&mut Uia) -> T + Send + 'static) -> Option<T> {
     with_uia_within(JOB_TIMEOUT, job)
 }
 
 /// `with_uia` for jobs that may take longer than `JOB_TIMEOUT`.
+///
+/// A job whose caller stopped waiting is skipped, not run late: callers that
+/// ask again on a timer (the underline tracker) would otherwise fill the
+/// queue with stale work in a slow app (Outlook), and the polls that read
+/// the field would wait behind it for seconds.
+#[track_caller]
 fn with_uia_within<T: Send + 'static>(timeout: Duration, job: impl FnOnce(&mut Uia) -> T + Send + 'static) -> Option<T> {
     if UIA_THREAD.get() == Some(&thread::current().id()) {
         // Called from the monitor itself (one of its callbacks).
         return UIA.with(|uia| Some(job(uia.try_borrow_mut().ok()?.as_mut()?)));
     }
+    let caller = std::panic::Location::caller();
+    let abandoned = Arc::new(AtomicBool::new(false));
+    let skipped = abandoned.clone();
+    let queued = Instant::now();
     let (reply, answer) = mpsc::sync_channel(1);
     JOBS.get()?
         .send(Box::new(move |uia| {
+            if skipped.load(Ordering::SeqCst) {
+                return;
+            }
+            let started = Instant::now();
             let _ = reply.send(job(uia));
+            let took = started.elapsed();
+            if took >= SLOW_JOB {
+                log!(
+                    "[emendo] uia-job slow at {}:{} took={took:?} waited={:?}",
+                    caller.file().rsplit(['/', '\\']).next().unwrap_or_default(),
+                    caller.line(),
+                    started - queued
+                );
+            }
         }))
         .ok()?;
-    answer.recv_timeout(timeout).ok()
+    let answer = answer.recv_timeout(timeout).ok();
+    if answer.is_none() {
+        abandoned.store(true, Ordering::SeqCst);
+        log!(
+            "[emendo] uia-job timed out at {}:{} after {timeout:?}",
+            caller.file().rsplit(['/', '\\']).next().unwrap_or_default(),
+            caller.line()
+        );
+    }
+    answer
 }
+
+/// Jobs that take at least this long are logged with their caller.
+const SLOW_JOB: Duration = Duration::from_millis(400);
+/// How long one round of laying out underlines may take (`locate_spans`).
+const SPAN_BUDGET: Duration = Duration::from_millis(400);
 
 /// Process of the remembered field, readable without the UIA thread.
 static TARGET_PID: AtomicI32 = AtomicI32::new(0);
@@ -807,6 +846,7 @@ fn poll_slide(uia: &mut Uia, window: HWND, pid: i32) -> Focus {
     TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
     panels::set_target_window(HWND(snapshot.window as *mut c_void));
     uia.target = None;
+    TARGET_WORD.store(0, Ordering::Relaxed);
     uia.probe = None;
     uia.slide = Some(slide);
     Focus::Field(snapshot)
@@ -841,6 +881,7 @@ fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
             if !same_field {
                 uia.probe = None;
             }
+            TARGET_WORD.store(field.word.unwrap_or(0), Ordering::Relaxed);
             uia.target = Some(field);
             Focus::Field(snapshot)
         }
@@ -924,10 +965,14 @@ pub fn start_monitor(
                 if RESEND.swap(false, Ordering::Relaxed) {
                     last_text = None;
                 }
+                let polled = Instant::now();
                 let focus = UIA.with(|uia| match uia.borrow_mut().as_mut() {
                     Some(uia) => poll_focus(uia, own_pid),
                     None => Focus::None,
                 });
+                if polled.elapsed() >= SLOW_JOB {
+                    log!("[emendo] uia-poll slow took={:?}", polled.elapsed());
+                }
                 match focus {
                     Focus::Own => {}
                     Focus::Field(snapshot) => {
@@ -1084,7 +1129,8 @@ struct Located<'a> {
 
 impl Located<'_> {
     fn new<'a>(uia: &'a Uia, field: &Field) -> Option<Located<'a>> {
-        if field.word.is_some() {
+        if let Some(window) = field.word {
+            word::note_document(window);
             let table = uia.word_table(field)?;
             return Some(Located { units: table.units(), anchors: Vec::new(), table: Some(table) });
         }
@@ -1135,10 +1181,15 @@ fn locate_spans(uia: &mut Uia, spans: &[(usize, usize, String)], clip: &Rect) ->
     let Some(field) = &uia.target else { return empty() };
     let Some(located) = Located::new(uia, field) else { return empty() };
     let mut probe = None;
+    // Outlook answers each question slowly after a change: past the budget
+    // the rest wait for a later round, so the field's poll is not held up.
+    // The first span (the selection, when there is one) is always laid out.
+    let deadline = Instant::now() + SPAN_BUDGET;
     let rects = spans
         .iter()
-        .map(|(start, end, text)| {
-            if end <= start {
+        .enumerate()
+        .map(|(index, (start, end, text))| {
+            if end <= start || (index > 0 && Instant::now() >= deadline) {
                 return Vec::new();
             }
             let Some(found) = relocate(&located.units, *start, text) else { return Vec::new() };
@@ -1214,8 +1265,60 @@ pub fn replace_range(
         return Err(t("fix.invalid_range"));
     }
     let edit = replace::Edit { segment_start, segment, start, end, replacement: replacement.to_string(), whole };
+    // Word and Outlook: through the object model, without the UIA thread.
+    let grid = TARGET_WORD.load(Ordering::Relaxed);
+    if grid != 0 {
+        let edits = [edit.clone()];
+        if let Some(result) = in_com_thread(move || replace::replace_in_word(grid, &edits)).flatten() {
+            return result;
+        }
+    }
     let timeout = replace::job_timeout(replacement.encode_utf16().count(), whole);
-    with_uia_within(timeout, move |uia| replace::replace(uia, &edit)).unwrap_or_else(|| Err(t("fix.field_gone")))
+    // No answer in time: the app is slow, or the UIA thread is stuck. The job
+    // may still finish, so this is not "the field is gone".
+    let queued = std::time::Instant::now();
+    with_uia_within(timeout, move |uia| {
+        log!("[emendo] replace-job started after {:?} in the queue", queued.elapsed());
+        replace::replace(uia, &edit)
+    })
+    .unwrap_or_else(|| Err(t("fix.timed_out")))
+}
+
+/// The `_WwG` window of the remembered field when it is a Word or Outlook
+/// document (0 otherwise), for what runs outside the UIA thread.
+static TARGET_WORD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Runs `job` on a thread of its own in the multithreaded apartment: calls
+/// into Word's object model that must not wait in the UIA thread's queue.
+fn in_com_thread<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    thread::spawn(move || {
+        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        let result = job();
+        if initialized {
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+        result
+    })
+    .join()
+    .ok()
+}
+
+/// The suggestions of a selection (`fixPlan` in rewrite.js). Word and Outlook
+/// take them at once: each segment's change in as few writes as its
+/// formatting allows, all one undo step. Elsewhere, and where the object
+/// model does not take them, one by one.
+pub fn replace_fixes(fixes: &[Fix]) -> Result<(), String> {
+    let grid = TARGET_WORD.load(Ordering::Relaxed);
+    if grid != 0 {
+        if let Some(edits) = replace::segment_edits(fixes) {
+            if let Some(result) = in_com_thread(move || replace::replace_in_word(grid, &edits)).flatten() {
+                return result;
+            }
+        }
+    }
+    fixes
+        .iter()
+        .try_for_each(|fix| replace_range(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false))
 }
 
 // ---------------------------------------------------------------------------

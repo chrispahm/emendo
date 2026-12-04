@@ -48,11 +48,13 @@ use windows::{
 };
 
 use super::clipboard;
+use super::office;
 use super::ranges::start_point;
 use super::word::{self, WordText};
 use super::{first_selection, offset_of, range_text, to_wide, Field, Located, Uia};
 use crate::i18n::t;
 use crate::platform::text::{mismatch, utf16_slice};
+use crate::platform::Fix;
 
 /// `EM_REPLACESEL`.
 const EM_REPLACESEL: u32 = 0x00C2;
@@ -64,6 +66,7 @@ const DIFF_LIMIT: usize = 2_000;
 
 /// One suggestion: in the segment `segment` (UTF-16) at `segment_start`,
 /// replace `start..end` (relative to the segment) by `replacement`.
+#[derive(Clone)]
 pub struct Edit {
     pub segment_start: usize,
     pub segment: Vec<u16>,
@@ -475,6 +478,99 @@ fn apply_hunk(
     Err(t("fix.rejected"))
 }
 
+/// Word ends paragraphs with a lone \r (a line break is \v): a rewrite's \n
+/// breaks are written as Word's own.
+fn word_breaks(edit: &Edit) -> Edit {
+    Edit { replacement: edit.replacement.replace("\r\n", "\r").replace('\n', "\r"), ..edit.clone() }
+}
+
+/// Word and Outlook (`grid`: the document's `_WwG` window): the edits
+/// (segments that do not overlap) through the object model (`office`), in
+/// one undo step. It runs outside the UIA thread, whose queue Outlook's slow
+/// answers to the monitor keep busy for seconds. `None` when the object model
+/// does not take them: then nothing is written, and they are typed as
+/// everywhere else (`replace`).
+pub fn replace_in_word(grid: isize, edits: &[Edit]) -> Option<Result<(), String>> {
+    let started = Instant::now();
+    let edits: Vec<Edit> = edits.iter().map(word_breaks).collect();
+    let hunks: Vec<Vec<Hunk>> = edits.iter().map(Edit::hunks).collect();
+    let expected: Vec<Vec<u16>> = edits
+        .iter()
+        .zip(&hunks)
+        .map(|(edit, hunks)| {
+            let mut expected = edit.segment.clone();
+            for hunk in hunks.iter().rev() {
+                expected.splice(hunk.start - edit.segment_start..hunk.end - edit.segment_start, hunk.text.iter().copied());
+            }
+            expected
+        })
+        .collect();
+    let changes: Vec<office::Change> = edits
+        .iter()
+        .zip(&hunks)
+        .zip(&expected)
+        .filter(|((_, hunks), _)| !hunks.is_empty())
+        .map(|((edit, hunks), expected)| office::Change {
+            segment_start: edit.segment_start,
+            segment: &edit.segment,
+            hunks,
+            expected,
+        })
+        .collect();
+    if changes.is_empty() {
+        return None;
+    }
+    match office::replace(grid, &changes) {
+        office::Outcome::Written { writes } => {
+            log!(
+                "[emendo] replace-object-model verified after {:?} segments={} parts={} writes={writes}",
+                started.elapsed(),
+                changes.len(),
+                hunks.iter().map(Vec::len).sum::<usize>()
+            );
+            Some(Ok(()))
+        }
+        office::Outcome::Failed(error) => Some(Err(error)),
+        office::Outcome::Unavailable(reason) => {
+            log!("[emendo] replace-object-model unavailable reason={reason}");
+            None
+        }
+    }
+}
+
+/// The suggestions of a selection as `fixPlan` (rewrite.js) orders them, per
+/// segment back to front, each with its segment's text by then: one edit per
+/// segment, from its text before to its text after. `None` when they do not
+/// chain so or segments overlap.
+pub fn segment_edits(fixes: &[Fix]) -> Option<Vec<Edit>> {
+    let edit = |(segment_start, segment, now): (usize, Vec<u16>, Vec<u16>)| Edit {
+        segment_start,
+        start: 0,
+        end: segment.len(),
+        segment,
+        replacement: String::from_utf16_lossy(&now),
+        whole: false,
+    };
+    let mut edits = Vec::new();
+    let mut current: Option<(usize, Vec<u16>, Vec<u16>)> = None;
+    for fix in fixes {
+        let text: Vec<u16> = fix.segment_text.encode_utf16().collect();
+        let continues = current.as_ref().is_some_and(|(start, _, now)| *start == fix.segment_start && *now == text);
+        if !continues {
+            edits.extend(current.take().map(edit));
+            current = Some((fix.segment_start, text.clone(), text));
+        }
+        let (_, _, now) = current.as_mut()?;
+        if fix.start > fix.end || fix.end > now.len() {
+            return None;
+        }
+        now.splice(fix.start..fix.end, fix.replacement.encode_utf16());
+    }
+    edits.extend(current.map(edit));
+    let mut spans: Vec<(usize, usize)> = edits.iter().map(|edit| (edit.segment_start, edit.segment_start + edit.segment.len())).collect();
+    spans.sort();
+    spans.windows(2).all(|pair| pair[0].1 <= pair[1].0).then_some(edits)
+}
 pub fn replace(uia: &mut Uia, edit: &Edit) -> Result<(), String> {
     if let Some(slide) = &uia.slide {
         return super::powerpoint::replace(slide, edit);
@@ -482,6 +578,13 @@ pub fn replace(uia: &mut Uia, edit: &Edit) -> Result<(), String> {
     let started = Instant::now();
     let field = uia.target.as_ref().ok_or_else(|| t("fix.no_field"))?;
     unsafe { field.element.CurrentProcessId() }.map_err(|_| t("fix.field_gone"))?;
+    let normalized;
+    let edit = if field.word.is_some() {
+        normalized = word_breaks(edit);
+        &normalized
+    } else {
+        edit
+    };
     let segment_text = String::from_utf16_lossy(&edit.segment);
     // Right after an edit (the previous suggestion), editors can briefly
     // report an intermediate text: read again for a moment.
@@ -631,6 +734,43 @@ mod tests {
         };
         assert_eq!(edit.hunks(), vec![Hunk { start: 100, end: 111, text: units("Eins.\rZwei und drei.") }]);
         assert!(Edit { replacement: "Eins.\rZwei.".into(), ..edit }.hunks().is_empty());
+    }
+
+    #[test]
+    fn fixes_become_one_edit_per_segment() {
+        let fix = |segment_start: usize, segment_text: &str, start: usize, end: usize, replacement: &str| Fix {
+            segment_start,
+            segment_text: segment_text.into(),
+            start,
+            end,
+            replacement: replacement.into(),
+        };
+        // As fixPlan lists them: the later segment first, each back to front.
+        let fixes = [
+            fix(200, "Ein Feler.", 4, 9, "Fehler"),
+            fix(100, "Das ist gemacht weil die zeit fehlt.", 25, 29, "Zeit"),
+            fix(100, "Das ist gemacht weil die Zeit fehlt.", 8, 20, "gemacht, weil"),
+        ];
+        let edits = segment_edits(&fixes).expect("they chain");
+        assert_eq!(edits.len(), 2);
+        assert_eq!((edits[0].segment_start, edits[0].replacement.as_str()), (200, "Ein Fehler."));
+        assert_eq!(edits[1].segment, units("Das ist gemacht weil die zeit fehlt."));
+        assert_eq!(edits[1].replacement, "Das ist gemacht, weil die Zeit fehlt.");
+        assert_eq!((edits[1].start, edits[1].end, edits[1].whole), (0, 36, false));
+        // A step whose text does not follow from the one before, or a range
+        // outside its segment: not taken at once.
+        assert!(segment_edits(&[fixes[1].clone(), fix(100, "Das ist gemacht weil die Zeit fehlt.", 5, 40, "x")]).is_none());
+        let overlapping = [fix(100, "Ein Feler.", 4, 9, "Fehler"), fix(105, "Feler.", 0, 5, "Fehler")];
+        assert!(segment_edits(&overlapping).is_none());
+    }
+
+    #[test]
+    fn fixes_arrive_as_fix_plan_writes_them() {
+        let steps: Vec<Fix> = serde_json::from_value(serde_json::json!([
+            { "segmentStart": 200, "segmentText": "Ein Feler.", "start": 4, "end": 9, "replacement": "Fehler" }
+        ]))
+        .expect("camelCase steps");
+        assert_eq!((steps[0].segment_start, steps[0].segment_text.as_str(), steps[0].end), (200, "Ein Feler.", 9));
     }
 
     #[test]
