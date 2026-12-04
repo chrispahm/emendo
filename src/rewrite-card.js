@@ -1,6 +1,7 @@
 import { emitTo, invoke } from "./bridge.js";
 import { getLanguage, t } from "./i18n.js";
-import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, defaultTarget, fillLanguage, fixPlan, improveSelection, matchLineBreaks, needsLanguage, rewriteOutcome, wordDiff } from "./rewrite.js";
+import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, matchLineBreaks, needsLanguage, rewriteOutcome, wordDiff } from "./rewrite.js";
+import { identityOf, outcomeIssue } from "./outcomes.js";
 import { fitExpandedCard, overlay, renderOverlayState, setOverlayExpanded } from "./overlay.js";
 import { app, state } from "./state.js";
 import { report, reportFailure } from "./telemetry.js";
@@ -9,7 +10,7 @@ import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 /* ---------- Rewrite card at the selection ----------
    Hovering the handle left of a selection opens it. "Improve" shows the
    suggestions already found inside the selection and applies them without
-   a request; the other tabs are the configured modes, answered by the model
+   a request; a click on one leaves it out, and Accept ignores those left out; the other tabs are the configured modes, answered by the model
    (streamed, cached per selection and mode). */
 
 /** Hover key of the selection handle (SELECTION_KEY in lib.rs). */
@@ -83,6 +84,8 @@ export async function openSelectionCard(hover) {
     applying: false,
     error: null,
     copied: false,
+    // Improve's suggestions the user left out (identities): ignored on Accept.
+    deselected: new Set(),
     // Record of the output currently shown (see trackReadyOutput), null when
     // nothing was shown for this session or the record was reported.
     outcome: null,
@@ -204,18 +207,36 @@ function rewriteView(rw) {
     if (coverage === "failed") return { kind: "unchecked", note: t("rewrite.unchecked") };
     return { kind: "clean", note: t("rewrite.clean.hint") };
   }
-  const note = coverage === "checking" ? t("rewrite.checking") : coverage === "failed" ? t("rewrite.unchecked") : "";
-  return { kind: "improve", title: t("rewrite.improve.title", { count: edits.length }), edits, text, note };
+  const marked = edits.map((edit) => ({ ...edit, off: rw.deselected.has(editIdentity(edit)) }));
+  const chosen = marked.filter((edit) => !edit.off);
+  const title = !chosen.length
+    ? t("rewrite.improve.none")
+    : chosen.length < edits.length
+      ? t("rewrite.improve.some", { count: chosen.length, total: edits.length })
+      : t("rewrite.improve.title", { count: edits.length });
+  const note = coverage === "checking" ? t("rewrite.checking") : coverage === "failed" ? t("rewrite.unchecked") : t("rewrite.toggle.hint");
+  return { kind: "improve", title, edits: marked, text: chosen.length === edits.length ? text : applyEdits(rw.selection.text, chosen), note };
 }
+
+const editIdentity = (edit) => identityOf(outcomeIssue(edit.issue));
 
 const diffHtml = (runs) => runs.map((run) => (run.type === "same" ? escapeHtml(run.text) : `<${run.type}>${escapeHtml(run.text)}</${run.type}>`)).join("");
 
-/** The selection with each suggestion marked; only the words it changes are struck. */
+/** A left-out suggestion: the words stay as they are, the suggestion is crossed out. */
+const skippedHtml = (runs) => runs.map((run) => (run.type === "same" ? escapeHtml(run.text) : run.type === "del" ? `<span class="kept">${escapeHtml(run.text)}</span>` : `<s>${escapeHtml(run.text)}</s>`)).join("");
+
+/**
+ * The selection with each suggestion marked; only the words it changes are
+ * struck. Each suggestion is a toggle: a click leaves it out or takes it back.
+ */
 function improveHtml(text, edits) {
   let html = "";
   let at = 0;
-  for (const edit of edits) {
-    html += escapeHtml(text.slice(at, edit.start)) + diffHtml(wordDiff(text.slice(edit.start, edit.end), edit.replacement));
+  for (const [index, edit] of edits.entries()) {
+    const runs = wordDiff(text.slice(edit.start, edit.end), edit.replacement);
+    const label = t(edit.off ? "rewrite.toggle.on" : "rewrite.toggle.off");
+    html += escapeHtml(text.slice(at, edit.start))
+      + `<span class="rw-edit" role="button" tabindex="0" data-action="toggle" data-index="${index}" aria-pressed="${!edit.off}" title="${escapeHtml(label)}">${edit.off ? skippedHtml(runs) : diffHtml(runs)}</span>`;
     at = edit.end;
   }
   return html + escapeHtml(text.slice(at));
@@ -295,6 +316,8 @@ export function renderRewriteCard(card) {
   if (signature === overlay.renderedSignature) return;
   overlay.renderedSignature = signature;
   const insert = !rw.revision && mode && needsLanguage(mode.prompt);
+  // Every suggestion left out: Accept ignores them all.
+  const acceptLabel = insert ? "rewrite.insert" : view.kind === "improve" && view.edits.every((edit) => edit.off) ? "overlay.ignore" : "rewrite.accept";
   const tabs = [{ id: IMPROVE, name: t("rewrite.improve") }, ...modes];
   card.querySelector(".rw-main").innerHTML = `
     <nav class="rw-tabs" role="tablist">
@@ -305,7 +328,7 @@ export function renderRewriteCard(card) {
       <div class="rw-result" data-kind="${view.kind}">${rewriteBodyHtml(rw, view)}</div>
       ${rw.error ? `<p class="rw-error-text">${escapeHtml(rw.error)}</p>` : ""}
       <div class="rw-actions">
-        ${view.kind === "clean" || view.kind === "unchecked" || view.kind === "error" ? "" : `<button class="rw-button primary" data-action="accept" type="button" ${ready && !rw.applying && !rw.stale ? "" : "disabled"}>${escapeHtml(t(insert ? "rewrite.insert" : "rewrite.accept"))}</button>`}
+        ${view.kind === "clean" || view.kind === "unchecked" || view.kind === "error" ? "" : `<button class="rw-button primary" data-action="accept" type="button" ${ready && !rw.applying && !rw.stale ? "" : "disabled"}>${escapeHtml(t(acceptLabel))}</button>`}
         ${rw.revising ? "" : `<button class="rw-button" data-action="revise" type="button" ${ready || view.kind === "clean" || view.kind === "unchecked" ? "" : "disabled"}>${ICONS.sparkle}${escapeHtml(t("rewrite.revise"))}</button>`}
         ${insert ? `<label class="rw-language"><select data-action="language" aria-label="${escapeHtml(t("rewrite.language"))}">${languageOptions(rw.language)}</select></label>` : ""}
         <span class="rw-spacer"></span>
@@ -357,6 +380,14 @@ export function onRewriteClick(button) {
     case "tab":
       switchTab(button.dataset.tab);
       break;
+    case "toggle": {
+      const edit = rewriteView(rw).edits?.[Number(button.dataset.index)];
+      if (!edit || rw.applying) break;
+      const identity = editIdentity(edit);
+      if (!rw.deselected.delete(identity)) rw.deselected.add(identity);
+      refreshRewriteCard();
+      break;
+    }
     case "accept":
       void acceptRewrite();
       break;
@@ -483,20 +514,35 @@ async function acceptRewrite() {
       await invoke("set_overlay_focus", { focus: false });
     }
     if (view.kind === "improve") {
-      const { steps, segments, outcomes } = fixPlan(view.edits.map((edit) => edit.issue), state.overlay.issues || []);
+      const chosen = view.edits.filter((edit) => !edit.off).map((edit) => edit.issue);
+      const left = view.edits.filter((edit) => edit.off).map((edit) => edit.issue);
+      const { steps, segments, outcomes } = fixPlan(chosen, state.overlay.issues || [], left);
+      // Left out counts as ignored, without asking for each: resolved before
+      // the fixes change the text, as the card's Ignore does (see ignoreIssue
+      // in overlay.js), so no observe closes them as edited first.
+      for (const identity of outcomes.ignored) await emitTo("main", "issue-outcome", { identity, outcome: "ignored" }).catch(() => {});
+      for (const where of outcomes.dismissed) await emitTo("main", "issue-ignored", where).catch(() => {});
       // Marked before the fixes, as the card does (see applyIssue in overlay.js).
       for (const [index, identity] of outcomes.applied.entries()) {
         await emitTo("main", "issue-applying", { identity, carried: index === 0 ? outcomes.carried : [] }).catch(() => {});
       }
-      // In one call: Word and Outlook on Windows write them at once, undone in one step.
-      try {
-        await invoke("apply_fixes", { steps });
-      } catch (error) {
-        for (const identity of outcomes.applied) void emitTo("main", "issue-apply-failed", { identity, carried: outcomes.carried });
-        throw error;
+      if (steps.length) {
+        // In one call: Word and Outlook on Windows write them at once, undone in one step.
+        try {
+          await invoke("apply_fixes", { steps });
+        } catch (error) {
+          for (const identity of outcomes.applied) void emitTo("main", "issue-apply-failed", { identity, carried: outcomes.carried });
+          throw error;
+        }
       }
       for (const identity of outcomes.applied) void emitTo("main", "issue-outcome", { identity, outcome: "applied" });
       for (const segment of segments) void emitTo("main", "fix-applied", segment);
+      if (!steps.length) {
+        // Nothing written: the card's text is what the field still reads.
+        reportOutcomeWith(rw, "closed");
+        closeSelectionCard();
+        return;
+      }
     } else {
       const { start, text } = rw.selection;
       // As a whole, undone in one step: on Windows not word by word.
@@ -510,7 +556,9 @@ async function acceptRewrite() {
     rw.error = t("rewrite.apply_failed", { error: diagnosticError(error) });
     // What the card shows no longer matches the text: nothing to accept again.
     rw.stale = !sameSelection(state.overlay?.selection, rw.selection);
-    refreshRewriteCard();
+    // The error line makes the card taller: fit it even with the cursor inside.
+    renderOverlayState();
+    void fitExpandedCard({ force: true });
     return;
   }
   reportOutcomeWith(rw, "applied");

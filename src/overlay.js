@@ -63,9 +63,14 @@ export function renderOverlay() {
   });
   card.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && overlay.kind === "selection") closeRevision();
+    // The suggestions in Improve's text are toggles, not <button>s, so they wrap with the text.
+    if ((event.key === "Enter" || event.key === " ") && event.target.classList.contains("rw-edit")) {
+      event.preventDefault();
+      onRewriteClick(event.target);
+    }
   });
   card.addEventListener("click", (event) => {
-    const button = event.target.closest("button");
+    const button = event.target.closest("button, .rw-edit");
     if (!button || button.disabled) return;
     if (overlay.kind === "selection") {
       onRewriteClick(button);

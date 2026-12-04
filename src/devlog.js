@@ -22,7 +22,7 @@ if (import.meta.env.DEV) {
   }, true);
   // Element positions on demand: console.info is not enough when an agent
   // drives the app with synthetic clicks, so log the clickable layout.
-  window.__devLayout = () => send("info", ["layout", [...document.querySelectorAll("button")].map((b) => {
+  window.__devLayout = () => send("info", ["layout", [...document.querySelectorAll("button, [role=button]")].map((b) => {
     const r = b.getBoundingClientRect();
     return `${b.id || b.className}@${Math.round(r.x)},${Math.round(r.y)} ${Math.round(r.width)}x${Math.round(r.height)}`;
   })]);
