@@ -118,6 +118,11 @@ export function createVerdicts({ keyOf }) {
       }
     },
 
+    /** The user asked for a fresh check of `text`: its sentences lose their verdicts, accepted marks included. */
+    forget(text) {
+      for (const s of splitSentences(text)) verdicts.delete(keyOf(text.slice(s.start, s.end)));
+    },
+
     /** [key, issues] pairs, for persisting. */
     entries() {
       return [...verdicts];

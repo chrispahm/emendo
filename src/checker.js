@@ -16,7 +16,7 @@ import { doublesWord, settleFindings as settle } from "./findings.js";
 import { anchor, createVerdicts } from "./sentence-verdicts.js";
 import { quoteIssues, QUOTE_RULE, RULE_SOURCE } from "./quotes.js";
 import { capitalizesContinuation } from "./sentence-start.js";
-import { contextAround, contextFromSegments, hash, splitLong, splitSegments } from "./segments.js";
+import { contextAround, contextFromSegments, hash, rewrittenSegments, splitLong, splitSegments } from "./segments.js";
 import { wrongKey, wrongKeyOf } from "./wrong.js";
 
 /** Fields up to this length are checked completely without being asked. */
@@ -141,6 +141,10 @@ export function createChecker({
   const ltCache = new Map();
   const ltKey = (text) => `${ltFingerprint}:${hash(text)}:${text.length}`;
   const ltPending = new Set();
+  // LanguageTool results that were carried over from the text before a fix
+  // (see applied): shown until LanguageTool has checked the new text, since
+  // a fix can make a new error ("en ,wobei" -> "en,wobei").
+  const ltStale = new Set();
   let ltInflight = 0;
   let ltPausedUntil = 0;
   let ltError = null;
@@ -216,9 +220,30 @@ export function createChecker({
   function rememberLt(text, issues) {
     if (!ltFingerprint) return;
     const key = ltKey(text);
+    ltStale.delete(key);
     ltCache.delete(key);
     ltCache.set(key, issues);
     if (ltCache.size > CACHE_LIMIT) ltCache.delete(ltCache.keys().next().value);
+  }
+
+  /**
+   * The field's text in `from..to`: read, or for large fields put together
+   * from the known segments, with the selection's `oldText` at `start` and
+   * line breaks between.
+   */
+  function regionText(from, to, start, oldText) {
+    if (doc.text != null) return doc.text.slice(from, to);
+    const chars = Array.from({ length: to - from }, (_, i) => {
+      const at = from + i;
+      return at >= start && at < start + oldText.length ? oldText[at - start] : "\n";
+    });
+    for (const segment of doc.segments) {
+      for (let i = 0; i < segment.text.length; i++) {
+        const at = segment.start + i;
+        if (at >= from && at < to) chars[at - from] = segment.text[i];
+      }
+    }
+    return chars.join("");
   }
 
   /** Focus left the field; its state is kept for when the user comes back. */
@@ -336,7 +361,7 @@ export function createChecker({
   function ltWanted(segment) {
     return (
       isCheckable(segment.text) &&
-      !ltCache.has(ltKey(segment.text)) &&
+      (!ltCache.has(ltKey(segment.text)) || ltStale.has(ltKey(segment.text))) &&
       !ltPending.has(segment.text) &&
       caretSegmentReady(segment)
     );
@@ -363,7 +388,13 @@ export function createChecker({
         .then((result) => {
           ltError = null;
           if (ltFingerprint !== fingerprintAtStart) return;
-          rememberLt(text, (result.issues || []).map((issue) => ({ ...issue, source: LT_SOURCE, unverified: true })));
+          // Findings carried over from before a fix keep the model's verdict.
+          const earlier = ltStale.has(ltKey(text)) ? ltCache.get(ltKey(text)) || [] : [];
+          const same = (a, b) => a.start === b.start && a.end === b.end && a.rule === b.rule && (a.replacement ?? "") === (b.replacement ?? "");
+          rememberLt(
+            text,
+            (result.issues || []).map((issue) => earlier.find((old) => !old.unverified && same(old, issue)) || { ...issue, source: LT_SOURCE, unverified: true }),
+          );
         })
         .catch((error) => {
           console.warn("[emendo] LanguageTool check failed", error);
@@ -543,6 +574,7 @@ export function createChecker({
       if (value === ltFingerprint) return;
       ltFingerprint = value;
       ltCache.clear();
+      ltStale.clear();
       ltPausedUntil = 0;
       ltError = null;
       clearTimeout(timer);
@@ -640,6 +672,7 @@ export function createChecker({
       remember(newText, stabilized(newText, remaining.filter((issue) => issue.source !== LT_SOURCE && issue.source !== RULE_SOURCE)));
       verdicts.accept(newText, accepted);
       rememberLt(newText, remaining.filter((issue) => issue.source === LT_SOURCE));
+      if (ltFingerprint) ltStale.add(ltKey(newText));
       if (!doc) return;
       const delta = newText.length - oldText.length;
       doc.segments = doc.segments.map((s) => {
@@ -650,9 +683,49 @@ export function createChecker({
       onChange();
     },
 
-    /** The user took `text` over from a rewrite: the model does not judge it again. */
-    accepted(text) {
-      verdicts.accept(text);
+    /**
+     * The user took `newText` over from a rewrite of the field's `oldText` at
+     * `start`: the model does not judge it again. A rewrite of part of a
+     * sentence locks the sentence it ends up in, which the rewrite alone is
+     * not. LanguageTool and the local rules still check it.
+     */
+    accepted({ start, oldText, newText }) {
+      verdicts.accept(newText);
+      if (!doc || start == null || oldText == null) return;
+      const end = start + oldText.length;
+      const touched = doc.segments.filter((s) => s.start <= end && start <= s.start + s.text.length);
+      if (!touched.length) return;
+      const from = Math.min(start, touched[0].start);
+      const to = Math.max(end, touched.at(-1).start + touched.at(-1).text.length);
+      const region = regionText(from, to, start, oldText);
+      if (region.slice(start - from, end - from) !== oldText) return;
+      for (const { text, range } of rewrittenSegments(region, start - from, oldText.length, newText, { blocks: doc.full })) {
+        verdicts.accept(text, [range]);
+      }
+    },
+
+    /**
+     * "Check again" in the card: the segments in `start..end` are checked
+     * anew by the model and LanguageTool, without the verdicts they had
+     * (accepted sentences included).
+     */
+    recheck(start, end) {
+      if (!doc) return;
+      for (const segment of doc.segments.filter((s) => s.start <= end && start <= s.start + s.text.length)) {
+        const key = keyOf(segment.text);
+        cache.delete(key);
+        adopted.delete(key);
+        partials.delete(segment.text);
+        failed.delete(segment.text);
+        solo.delete(segment.text);
+        ltCache.delete(ltKey(segment.text));
+        ltStale.delete(ltKey(segment.text));
+        verdicts.forget(segment.text);
+      }
+      onCacheChange();
+      clearTimeout(timer);
+      timer = setTimeout(pump, 0);
+      onChange();
     },
 
     /** Suggestions a running check has streamed so far (`check-partial`). */
@@ -677,6 +750,7 @@ export function createChecker({
       failed.clear();
       solo.clear();
       ltCache.clear();
+      ltStale.clear();
       ltPausedUntil = 0;
       clearTimeout(timer);
       timer = setTimeout(pump, 0);
@@ -753,7 +827,7 @@ export function createChecker({
       if (!doc) return "failed";
       const inside = doc.segments.filter((s) => isCheckable(s.text) && s.start < end && start < s.start + s.text.length);
       if (inside.some((s) => !cached(s.text) && failed.has(s.text))) return "failed";
-      const ltOpen = (text) => ltFingerprint && Date.now() >= ltPausedUntil && !ltCache.has(ltKey(text));
+      const ltOpen = (text) => ltFingerprint && Date.now() >= ltPausedUntil && (!ltCache.has(ltKey(text)) || ltStale.has(ltKey(text)));
       if (inside.some((s) => !cached(s.text) || ltOpen(s.text) || verifyPending.has(s.text))) return "checking";
       return "done";
     },
@@ -774,7 +848,7 @@ export function createChecker({
      */
     isChecked(text) {
       if (!cached(text)) return false;
-      const ltOpen = ltFingerprint && Date.now() >= ltPausedUntil && !ltCache.has(ltKey(text));
+      const ltOpen = ltFingerprint && Date.now() >= ltPausedUntil && (!ltCache.has(ltKey(text)) || ltStale.has(ltKey(text)));
       return !ltOpen && !verifyPending.has(text);
     },
 

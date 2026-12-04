@@ -311,7 +311,8 @@ export async function initMain() {
     }),
     listen("check-partial", ({ payload }) => checker.partial(payload)),
     listen("fix-applied", ({ payload }) => checker.applied(payload)),
-    listen("rewrite-accepted", ({ payload }) => checker.accepted(payload.text)),
+    listen("rewrite-accepted", ({ payload }) => checker.accepted(payload)),
+    listen("recheck-selection", ({ payload }) => checker.recheck(payload.start, payload.end)),
     listen("issue-ignored", ({ payload }) => checker.ignore(payload)),
     // The card closed a suggestion's life (applied, ignored, dictionary, wrong):
     // resolve the record before the next observe could close it as

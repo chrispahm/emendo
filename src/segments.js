@@ -89,6 +89,24 @@ export function splitSegments(text, offset = 0, { blocks = false } = {}) {
 }
 
 /**
+ * The segments of `text` after a rewrite replaced its `oldLength` characters
+ * at `at` with `newText`: those the new text touches, each with the new
+ * text's range in it. A rewrite of part of a sentence (or of several
+ * paragraphs) is no sentence of its own: the checker locks the sentences it
+ * ends up in (see checker.js `accepted`).
+ */
+export function rewrittenSegments(text, at, oldLength, newText, options) {
+  const after = text.slice(0, at) + newText + text.slice(at + oldLength);
+  const end = at + newText.length;
+  return splitSegments(after, 0, options)
+    .filter((segment) => segment.start <= end && at <= segment.start + segment.text.length)
+    .map((segment) => ({
+      text: segment.text,
+      range: { start: Math.max(0, at - segment.start), end: Math.min(segment.text.length, end - segment.start) },
+    }));
+}
+
+/**
  * The text before `start` and after `end` in `text`, at most CONTEXT_BEFORE
  * and CONTEXT_AFTER characters, cut at a line break (or else a space) so it
  * starts and ends with whole lines or words. The separators next to the

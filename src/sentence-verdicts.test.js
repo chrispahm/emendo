@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { anchor, createVerdicts, splitSentences } from "./sentence-verdicts.js";
+import { rewrittenSegments } from "./segments.js";
 
 const keyOf = (text) => `k:${text}`;
 const spanOf = (text, part, replacement, category) => {
@@ -152,4 +153,29 @@ test("accepted marks survive persisting", () => {
   loaded.load(JSON.parse(JSON.stringify(verdicts.entries())));
   const clarity = spanOf(first, "von uns", "durch uns", "clarity");
   assert.deepEqual(loaded.stabilize(first, [clarity]).issues, []);
+});
+
+test("a rewrite of part of a sentence locks the sentence it ends up in", () => {
+  // The user rewrote only the middle of a sentence: the rewrite itself is no
+  // sentence, the field's sentence is the one to lock.
+  const verdicts = createVerdicts({ keyOf });
+  const old = "im Rahmen der Durchführung der Maßnahme";
+  const rewritten = "bei der Maßnahme";
+  const at = second.indexOf(old);
+  const region = paragraph;
+  const regionAt = first.length + 1 + at;
+  for (const { text, range } of rewrittenSegments(region, regionAt, old.length, rewritten)) verdicts.accept(text, [range]);
+  const text = paragraph.replace(old, rewritten);
+  const correctness = spanOf(text, "Verzögerung", "Verzögerungen", "correctness");
+  const untouched = spanOf(text, "von uns", "durch uns", "clarity");
+  assert.deepEqual(verdicts.stabilize(text, [untouched, correctness]).issues, [untouched]);
+});
+
+test("a recheck forgets the verdicts of a text, accepted marks included", () => {
+  const verdicts = createVerdicts({ keyOf });
+  verdicts.accept(paragraph);
+  verdicts.forget(paragraph);
+  const correctness = spanOf(paragraph, "von uns", "durch uns", "correctness");
+  const clarity = spanOf(paragraph, "im Rahmen der Durchführung der Maßnahme", "bei der Maßnahme", "clarity");
+  assert.deepEqual(verdicts.stabilize(paragraph, [correctness, clarity]).issues, [correctness, clarity]);
 });

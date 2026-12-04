@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { contextAround, contextFromSegments, joinLines, splitParagraphs, splitSegments } from "./segments.js";
+import { contextAround, contextFromSegments, joinLines, rewrittenSegments, splitParagraphs, splitSegments } from "./segments.js";
 
 const mail = [
   "Hallo Frau Büttner,",
@@ -96,4 +96,13 @@ test("large fields get the known segments next to the checked ones as context", 
   ];
   assert.deepEqual(contextFromSegments(segments, 15, 30), { before: "Erster Absatz.\n", after: "\nFerner Absatz." });
   assert.deepEqual(contextFromSegments(segments.slice(0, 1), 0, 14), { before: "", after: "" });
+});
+
+test("a rewrite's segments are those of the text after it, with its range in each", () => {
+  const region = "Erster Absatz bleibt.\nZweiter Absatz wird teils umformuliert, hier.";
+  const old = "teils umformuliert";
+  const at = region.indexOf(old);
+  const parts = rewrittenSegments(region, at, old.length, "zum Teil neu\n\nund weiter");
+  assert.deepEqual(parts.map((p) => p.text), ["Zweiter Absatz wird zum Teil neu", "und weiter, hier."]);
+  assert.deepEqual(parts.map((p) => p.range), [{ start: 20, end: 32 }, { start: 0, end: 10 }]);
 });

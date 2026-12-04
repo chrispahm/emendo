@@ -306,11 +306,11 @@ export function renderRewriteCard(card) {
       ${rw.error ? `<p class="rw-error-text">${escapeHtml(rw.error)}</p>` : ""}
       <div class="rw-actions">
         ${view.kind === "clean" || view.kind === "unchecked" || view.kind === "error" ? "" : `<button class="rw-button primary" data-action="accept" type="button" ${ready && !rw.applying && !rw.stale ? "" : "disabled"}>${escapeHtml(t(insert ? "rewrite.insert" : "rewrite.accept"))}</button>`}
-        ${rw.revising || view.kind === "clean" || view.kind === "unchecked" ? "" : `<button class="rw-button" data-action="revise" type="button" ${ready ? "" : "disabled"}>${ICONS.sparkle}${escapeHtml(t("rewrite.revise"))}</button>`}
+        ${rw.revising ? "" : `<button class="rw-button" data-action="revise" type="button" ${ready || view.kind === "clean" || view.kind === "unchecked" ? "" : "disabled"}>${ICONS.sparkle}${escapeHtml(t("rewrite.revise"))}</button>`}
         ${insert ? `<label class="rw-language"><select data-action="language" aria-label="${escapeHtml(t("rewrite.language"))}">${languageOptions(rw.language)}</select></label>` : ""}
         <span class="rw-spacer"></span>
         ${ready ? `<button class="rw-icon" data-action="copy" type="button" title="${escapeHtml(t(rw.copied ? "rewrite.copied" : "rewrite.copy"))}">${rw.copied ? ICONS.check : ICONS.copy}</button>` : ""}
-        ${rw.revision || rw.tab !== IMPROVE ? `<button class="rw-icon" data-action="again" type="button" title="${escapeHtml(t("rewrite.again"))}" ${rw.running ? "disabled" : ""}>${ICONS.again}</button>` : ""}
+        ${rw.revision || rw.tab !== IMPROVE ? `<button class="rw-icon" data-action="again" type="button" title="${escapeHtml(t("rewrite.again"))}" ${rw.running ? "disabled" : ""}>${ICONS.again}</button>` : `<button class="rw-icon" data-action="recheck" type="button" title="${escapeHtml(t("rewrite.recheck"))}" ${view.kind === "loading" ? "disabled" : ""}>${ICONS.again}</button>`}
         <label class="rw-icon rw-gear" title="${escapeHtml(t("rewrite.default_action"))}">${ICONS.options}<select data-action="default" aria-label="${escapeHtml(t("rewrite.default_action"))}"><optgroup label="${escapeHtml(t("rewrite.default_action"))}">
           ${tabs.map((tab) => `<option value="${escapeHtml(tab.id)}"${tab.id === defaultAction ? " selected" : ""}>${escapeHtml(tab.name)}</option>`).join("")}
         </optgroup></select></label>
@@ -380,6 +380,13 @@ export function onRewriteClick(button) {
         console.warn("[emendo] copy failed", error);
         reportFailure("copy", error);
       });
+      break;
+    }
+    case "recheck": {
+      // Improve shows what the checker found: check the selection anew,
+      // without what it remembered (also not the lock on accepted text).
+      const { start, text } = rw.selection;
+      void emitTo("main", "recheck-selection", { start, end: start + text.length });
       break;
     }
     case "again":
@@ -493,7 +500,7 @@ async function acceptRewrite() {
       const { start, text } = rw.selection;
       // As a whole, undone in one step: on Windows not word by word.
       await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text, whole: true });
-      void emitTo("main", "rewrite-accepted", { text: view.text });
+      void emitTo("main", "rewrite-accepted", { start, oldText: text, newText: view.text });
     }
   } catch (error) {
     console.warn("[emendo] applying the rewrite failed", error);
