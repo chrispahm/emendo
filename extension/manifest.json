@@ -1,0 +1,44 @@
+{
+  "manifest_version": 3,
+  "name": "__MSG_name__",
+  "description": "__MSG_description__",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsj7S87nzV/vRUOozml0hJbbAD1n1um9KS8fHwVAyJ1Ej2lpBa/XatNFaSBBgDzJKG1OaTNC0njhamvQN0Dlxp7YmXiyRsEPCAlFfC+78cENDKwgTsZ/OMlLXMhghbPmAtPJRTPJZmtkg40Qflqy/aRlznQzVFAik5wO3aoagZFGl/NUstuxUWOlmX9HGOwq0pA91CoY49Idv5HaDvV+i6J2NC5PCqiF8As5loRBMAr7AEyu8/QJ0iAAcrrUut+Bsoy2rhsjjRzXSuqsd0xgbw+2wsZOrHTqakkEKxx3yuAdHOZVNu+5u0C3gXFLKQTbMLJETG68SpZPvDPA5t2MAGQIDAQAB",
+  "default_locale": "en",
+  "minimum_chrome_version": "111",
+  "permissions": ["nativeMessaging"],
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "__MSG_name__",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    }
+  },
+  "background": {
+    "service_worker": "src/background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://docs.google.com/document/*"],
+      "js": ["src/extension-id.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["https://docs.google.com/document/*"],
+      "js": ["src/annotate.js", "src/geometry.js", "src/canvas-hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://docs.google.com/document/*"],
+      "js": ["src/geometry.js", "src/document.js", "src/apply.js", "src/probe.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

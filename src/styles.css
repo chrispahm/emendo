@@ -260,6 +260,7 @@ html[data-material="native"] .overlay-card { box-shadow: none; }
 .replacement ins { text-decoration: none; }
 .replacement em { font-style: normal; }
 .replacement.failed { cursor: not-allowed; color: var(--danger); background: var(--danger-soft); }
+.replacement.applying { cursor: progress; background: linear-gradient(90deg, var(--success-soft), color-mix(in srgb, var(--success) 30%, transparent), var(--success-soft)); background-size: 200% 100%; animation: shimmer 1s linear infinite; }
 .suggestion p { margin: 8px 0 0; color: var(--text-secondary); line-height: 1.45; }
 .explaining { width: 75%; height: 10px; border-radius: 5px; background: linear-gradient(90deg, var(--hover-bg), var(--selected-bg), var(--hover-bg)); background-size: 200% 100%; animation: shimmer 1.2s linear infinite; }
 @keyframes shimmer { to { background-position: -200% 0; } }

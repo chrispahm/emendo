@@ -1,0 +1,166 @@
+use windows::Win32::{
+    Foundation::HWND,
+    UI::Accessibility::{
+        IUIAutomation, IUIAutomationElement, IUIAutomationLegacyIAccessiblePattern,
+        IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_LegacyIAccessiblePatternId,
+        UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
+    },
+};
+
+use crate::docs_bridge::{self, DocsDocument, DocsKey};
+
+use super::{bstr_text, logical, paragraph_around, rect_from, rounded, FieldSnapshot, Rect};
+
+pub(super) struct Target {
+    pub key: DocsKey,
+    web_area: IUIAutomationElement,
+}
+
+impl Target {
+    pub fn current(&self) -> Option<(DocsDocument, Rect)> {
+        let doc = docs_bridge::focused_document().filter(|doc| doc.key == self.key)?;
+        Some((doc, web_rect(&self.web_area)?))
+    }
+}
+
+pub(super) type Geometry = (u64, [i64; 4]);
+
+pub(super) fn is_browser(executable: &str) -> bool {
+    // app_info supplies the lower-case executable name. Chrome channels all
+    // use chrome.exe, and Edge and Brave also share names across channels.
+    matches!(
+        executable,
+        "chrome.exe" | "chromium.exe" | "msedge.exe" | "brave.exe"
+    )
+}
+
+fn outermost_document<T>(
+    ancestors: impl IntoIterator<Item = (UIA_CONTROLTYPE_ID, T)>,
+) -> Option<T> {
+    ancestors
+        .into_iter()
+        .filter_map(|(kind, ancestor)| (kind == UIA_DocumentControlTypeId).then_some(ancestor))
+        .last()
+}
+
+fn web_area(
+    automation: &IUIAutomation,
+    focused: &IUIAutomationElement,
+    window: HWND,
+) -> Option<IUIAutomationElement> {
+    unsafe {
+        // The raw tree includes the iframe and the page around it. Stop at
+        // this browser window so another document above it cannot win.
+        let walker = automation.RawViewWalker().ok()?;
+        let mut current = focused.clone();
+        let mut ancestors = Vec::new();
+        for _ in 0..64 {
+            let kind = current.CurrentControlType().ok()?;
+            let at_window = current.CurrentNativeWindowHandle().ok() == Some(window);
+            ancestors.push((kind, current));
+            if at_window {
+                return outermost_document(ancestors);
+            }
+            current = walker.GetParentElement(&ancestors.last()?.1).ok()?;
+        }
+    }
+    None
+}
+
+fn url(element: &IUIAutomationElement) -> Option<String> {
+    unsafe {
+        let value = element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .map(|pattern| bstr_text(pattern.CurrentValue()))
+            .unwrap_or_default();
+        if !value.is_empty() {
+            return Some(value);
+        }
+        let legacy = element
+            .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                UIA_LegacyIAccessiblePatternId,
+            )
+            .ok()?;
+        let value = bstr_text(legacy.CurrentValue());
+        (!value.is_empty()).then_some(value)
+    }
+}
+
+fn web_rect(element: &IUIAutomationElement) -> Option<Rect> {
+    // UIA gives physical pixels. The bridge maps the CSS viewport onto this
+    // logical rectangle so its marks share the overlay's coordinate space.
+    let rect = logical(rect_from(
+        unsafe { element.CurrentBoundingRectangle() }.ok()?,
+    ));
+    (rect.width > 0.0 && rect.height > 0.0).then_some(rect)
+}
+
+pub(super) fn snapshot(
+    automation: &IUIAutomation,
+    focused: &IUIAutomationElement,
+    window: HWND,
+    doc: DocsDocument,
+    pid: i32,
+) -> Option<(Target, FieldSnapshot, Geometry)> {
+    let web_area = web_area(automation, focused, window)?;
+    // The URL guards against a tab switch racing the extension's blur.
+    // Providers without either value pattern leave focus up to the bridge.
+    if !docs_bridge::matches_url(url(&web_area).as_deref(), &doc.key.doc) {
+        return None;
+    }
+    let web = web_rect(&web_area)?;
+    let mut field = docs_bridge::snapshot(&doc, &web, pid);
+    if let Some(offset) = field.selection.map(|range| range.start).or(field.caret) {
+        field.paragraph = field
+            .text
+            .as_deref()
+            .map(|text| paragraph_around(text, 0, offset));
+    }
+    let geometry = (doc.layout_version, rounded(&web));
+    Some((
+        Target {
+            key: doc.key,
+            web_area,
+        },
+        field,
+        geometry,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Accessibility::{UIA_EditControlTypeId, UIA_PaneControlTypeId};
+
+    #[test]
+    fn recognizes_supported_chromium_executables() {
+        for executable in ["chrome.exe", "chromium.exe", "msedge.exe", "brave.exe"] {
+            assert!(is_browser(executable));
+        }
+        for executable in [
+            "firefox.exe",
+            "msedgewebview2.exe",
+            "chromedriver.exe",
+            "notchrome.exe",
+        ] {
+            assert!(!is_browser(executable));
+        }
+    }
+
+    #[test]
+    fn uses_the_page_document_outside_the_hidden_input_iframe() {
+        assert_eq!(
+            outermost_document([
+                (UIA_EditControlTypeId, "hidden input"),
+                (UIA_DocumentControlTypeId, "iframe"),
+                (UIA_DocumentControlTypeId, "page"),
+                (UIA_PaneControlTypeId, "browser pane"),
+            ]),
+            Some("page"),
+        );
+        assert_eq!(
+            outermost_document([(UIA_EditControlTypeId, "address bar")]),
+            None
+        );
+    }
+}

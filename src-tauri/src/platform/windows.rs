@@ -16,6 +16,7 @@ mod powerpoint;
 mod ranges;
 mod mouse;
 mod clipboard;
+mod docs;
 mod office;
 mod replace;
 mod theme;
@@ -84,7 +85,7 @@ use super::text::{
     login_label, paragraph_around, relocate, utf16_slice, whole_paragraphs, FULL_TEXT_LIMIT, VISIBLE_LIMIT, VISIBLE_MARGIN,
 };
 use super::{AppStatus, FieldSnapshot, Fix, Rect, Segment, StatusDot, TextRange, SELECTION_LIMIT};
-use crate::i18n::t;
+use crate::{docs_bridge::{self, DocsKey}, i18n::t};
 
 /// How often the focused element is polled.
 const POLL: Duration = Duration::from_millis(250);
@@ -109,6 +110,7 @@ struct Uia {
     /// move the focus to Emendo, so actions target this field instead of
     /// whatever is focused at click time.
     target: Option<Field>,
+    docs: Option<docs::Target>,
     /// The span `probe_rect` watches (start, end) and the range of its first
     /// character: asked every 50 ms, so it is located once, not every time.
     probe: Option<((usize, usize), IUIAutomationTextRange)>,
@@ -392,12 +394,6 @@ fn app_info(pid: i32) -> Option<(String, String)> {
     let file = full.rsplit(['\\', '/']).next()?.to_string();
     let name = file_description(&path).unwrap_or_else(|| file.trim_end_matches(".exe").to_string());
     Some((file.to_lowercase(), name))
-}
-
-/// Whether Emendo is off in the app with `pid` (excluded or snoozed). Text of
-/// such apps is never read.
-fn app_blocked(pid: i32) -> bool {
-    app_info(pid).is_some_and(|(id, name)| is_blocked(&id, &name))
 }
 
 fn window_rect(window: HWND) -> Option<Rect> {
@@ -711,6 +707,7 @@ fn snapshot(element: &IUIAutomationElement, documents: &mut word::Documents) -> 
         let snapshot = FieldSnapshot {
             pid,
             window: window.0 as u64,
+            docs_view: None,
             role: role_name(control_type),
             secure: false,
             own_process: pid == std::process::id() as i32,
@@ -735,7 +732,7 @@ enum Focus {
     None,
     /// Focus is in one of Emendo's own windows (usually a click on the overlay).
     Own,
-    Field(FieldSnapshot),
+    Field(FieldSnapshot, Option<docs::Geometry>),
 }
 
 /// The `_WwG` window of each visible Word window (`OpusApp` › `_WwF` ›
@@ -846,10 +843,11 @@ fn poll_slide(uia: &mut Uia, window: HWND, pid: i32) -> Focus {
     TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
     panels::set_target_window(HWND(snapshot.window as *mut c_void));
     uia.target = None;
+    uia.docs = None;
     TARGET_WORD.store(0, Ordering::Relaxed);
     uia.probe = None;
     uia.slide = Some(slide);
-    Focus::Field(snapshot)
+    Focus::Field(snapshot, None)
 }
 
 fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
@@ -863,8 +861,33 @@ fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
     if pid == own_pid {
         return Focus::Own;
     }
-    if app_blocked(pid) {
+    let app = app_info(pid);
+    if app.as_ref().is_some_and(|(id, name)| is_blocked(id, name)) {
         return Focus::None;
+    }
+    if app.as_ref().is_some_and(|(id, _)| docs::is_browser(id)) {
+        if let Some(doc) = docs_bridge::focused_document() {
+            // The input iframe can expose a TextPattern with unrelated text.
+            // While the bridge owns focus, only the rendered page can be a field.
+            let window = unsafe { GetForegroundWindow() };
+            let mut front_pid = 0;
+            unsafe { GetWindowThreadProcessId(window, Some(&mut front_pid)) };
+            if front_pid != pid as u32 {
+                return Focus::None;
+            }
+            let Some((target, snapshot, geometry)) = docs::snapshot(&uia.automation, &element, window, doc, pid) else {
+                return Focus::None;
+            };
+            TARGET_PID.store(pid, Ordering::Relaxed);
+            TARGET_WORD.store(0, Ordering::Relaxed);
+            // The snapshot's window is a tab identity, not a native HWND.
+            panels::set_target_window(window);
+            uia.target = None;
+            uia.probe = None;
+            uia.slide = None;
+            uia.docs = Some(target);
+            return Focus::Field(snapshot, Some(geometry));
+        }
     }
     if let Some(window) = powerpoint_window(&element) {
         return poll_slide(uia, window, pid);
@@ -872,6 +895,7 @@ fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
     match snapshot(&element, &mut uia.documents) {
         Some((field, snapshot)) => {
             uia.slide = None;
+            uia.docs = None;
             TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
             panels::set_target_window(HWND(snapshot.window as *mut c_void));
             // A cached probe belongs to the field it was located in.
@@ -883,7 +907,7 @@ fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
             }
             TARGET_WORD.store(field.word.unwrap_or(0), Ordering::Relaxed);
             uia.target = Some(field);
-            Focus::Field(snapshot)
+            Focus::Field(snapshot, None)
         }
         None => Focus::None,
     }
@@ -926,6 +950,7 @@ pub fn start_monitor(
         UIA.with(|uia| *uia.borrow_mut() = Some(Uia {
             automation,
             target: None,
+            docs: None,
             probe: None,
             documents: word::Documents::default(),
             comment: None,
@@ -941,9 +966,10 @@ pub fn start_monitor(
         let own_pid = std::process::id() as i32;
         let mut last_app: Option<AppStatus> = None;
         // See the macOS monitor: what a change means for the checker.
-        type TextKey = (i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>, Option<TextRange>);
+        type TextKey = (i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>, Option<TextRange>, Option<String>);
         let mut last_text: Option<TextKey> = None;
-        let mut last_geometry: Option<[i64; 4]> = None;
+        let mut last_geometry = None;
+        let mut last_docs = None;
         let mut had_field = false;
         let mut misses = 0;
         let mut next_discovery = Instant::now();
@@ -967,7 +993,14 @@ pub fn start_monitor(
                 }
                 let polled = Instant::now();
                 let focus = UIA.with(|uia| match uia.borrow_mut().as_mut() {
-                    Some(uia) => poll_focus(uia, own_pid),
+                    Some(uia) => {
+                        let focus = poll_focus(uia, own_pid);
+                        if matches!(focus, Focus::None) && uia.docs.take().is_some() {
+                            TARGET_PID.store(0, Ordering::Relaxed);
+                            panels::set_target_window(HWND::default());
+                        }
+                        focus
+                    }
                     None => Focus::None,
                 });
                 if polled.elapsed() >= SLOW_JOB {
@@ -975,7 +1008,10 @@ pub fn start_monitor(
                 }
                 match focus {
                     Focus::Own => {}
-                    Focus::Field(snapshot) => {
+                    Focus::Field(snapshot, docs_geometry) => {
+                        let docs = docs_geometry.map(|_| snapshot.window);
+                        let docs_changed = last_docs != docs;
+                        last_docs = docs;
                         had_field = true;
                         misses = 0;
                         let text_key = (
@@ -986,10 +1022,14 @@ pub fn start_monitor(
                             snapshot.paragraph.clone(),
                             snapshot.visible,
                             snapshot.selection,
+                            snapshot.docs_view.clone(),
                         );
-                        let geometry = rounded(&snapshot.bounds);
-                        if last_text.as_ref() != Some(&text_key) {
+                        let geometry = (rounded(&snapshot.bounds), docs_geometry);
+                        if docs_changed || last_text.as_ref() != Some(&text_key) {
                             last_text = Some(text_key);
+                            if !docs_changed && docs.is_some() && last_geometry != Some(geometry) {
+                                on_geometry(&snapshot);
+                            }
                             last_geometry = Some(geometry);
                             log!(
                                 "[emendo] field-update role={} length={} full={} paragraph={:?} visible={:?} visible-text={:?} bounds=({},{} {}x{}) caret={:?} caret-bounds={}",
@@ -1017,8 +1057,9 @@ pub fn start_monitor(
                     }
                     // A busy app sometimes fails a single query; only repeated
                     // misses count as focus loss.
-                    Focus::None if had_field && misses < 2 => misses += 1,
+                    Focus::None if last_docs.is_none() && had_field && misses < 2 => misses += 1,
                     Focus::None => {
+                        last_docs = None;
                         last_text = None;
                         last_geometry = None;
                         if had_field {
@@ -1077,6 +1118,9 @@ pub fn start_monitor(
 /// Reads the whole text of the remembered field (for "check whole document").
 pub fn read_target_text() -> Result<String, String> {
     with_uia(|uia| {
+        if uia.docs.is_some() {
+            return Err(t("fix.google_docs_rendered_only"));
+        }
         if let Some(slide) = &uia.slide {
             return powerpoint::whole_text(slide).ok_or_else(|| t("fix.field_gone"));
         }
@@ -1175,6 +1219,13 @@ fn first_character(range: &IUIAutomationTextRange) -> Option<IUIAutomationTextRa
 
 fn locate_spans(uia: &mut Uia, spans: &[(usize, usize, String)], clip: &Rect) -> Vec<Vec<Rect>> {
     let empty = || vec![Vec::new(); spans.len()];
+    if let Some(target) = &uia.docs {
+        let Some((doc, web)) = target.current() else {
+            return empty();
+        };
+        let spans: Vec<_> = spans.iter().map(|(start, end, text)| (*start, *end, text.as_str())).collect();
+        return docs_bridge::span_rects(&doc, &web, &spans, clip);
+    }
     if let Some(slide) = uia.slide.as_mut() {
         return powerpoint::span_rects(slide, spans, clip);
     }
@@ -1227,6 +1278,10 @@ pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>>
 /// once and then only asked for its rectangle.
 pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
     with_uia(move |uia| {
+        if let Some(target) = &uia.docs {
+            let (doc, web) = target.current()?;
+            return docs_bridge::probe_rect(&doc, &web, start, end);
+        }
         if let Some(slide) = uia.slide.as_mut() {
             return powerpoint::probe_rect(slide, start, end);
         }
@@ -1260,13 +1315,28 @@ pub fn replace_range(
     replacement: &str,
     whole: bool,
 ) -> Result<(), String> {
+    replace_range_for_view(segment_start, segment_text, start, end, replacement, whole, None)
+}
+
+pub(crate) fn replace_range_for_view(
+    segment_start: usize,
+    segment_text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+    whole: bool,
+    view: Option<&str>,
+) -> Result<(), String> {
+    let (grid, docs) = edit_target(view)?;
+    if let Some(key) = docs {
+        return docs_bridge::replace_range_for_view(&key, view, segment_start, segment_text, start, end, replacement).map(|_| ());
+    }
     let segment: Vec<u16> = segment_text.encode_utf16().collect();
     if start > end || end > segment.len() {
         return Err(t("fix.invalid_range"));
     }
     let edit = replace::Edit { segment_start, segment, start, end, replacement: replacement.to_string(), whole };
     // Word and Outlook: through the object model, without the UIA thread.
-    let grid = TARGET_WORD.load(Ordering::Relaxed);
     if grid != 0 {
         let edits = [edit.clone()];
         if let Some(result) = in_com_thread(move || replace::replace_in_word(grid, &edits)).flatten() {
@@ -1278,6 +1348,8 @@ pub fn replace_range(
     // may still finish, so this is not "the field is gone".
     let queued = std::time::Instant::now();
     with_uia_within(timeout, move |uia| {
+        // Focus may have changed while the native edit waited in the queue.
+        docs_bridge::check_view(uia.docs.is_some(), Some(""))?;
         log!("[emendo] replace-job started after {:?} in the queue", queued.elapsed());
         replace::replace(uia, &edit)
     })
@@ -1287,6 +1359,21 @@ pub fn replace_range(
 /// The `_WwG` window of the remembered field when it is a Word or Outlook
 /// document (0 otherwise), for what runs outside the UIA thread.
 static TARGET_WORD: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+fn edit_target(view: Option<&str>) -> Result<(isize, Option<DocsKey>), String> {
+    let grid = TARGET_WORD.load(Ordering::Relaxed);
+    // Word and Outlook's object model must remain independent of UIA.
+    if grid != 0 && view.is_none_or(str::is_empty) {
+        return Ok((grid, None));
+    }
+    let (grid, docs) = with_uia(|uia| {
+        (TARGET_WORD.load(Ordering::Relaxed), uia.docs.as_ref().map(|target| target.key.clone()))
+    }).ok_or_else(|| t("fix.timed_out"))?;
+    docs_bridge::check_view(docs.is_some(), view)?;
+    // The bridge may wait for Chrome's reply. Return just the key so the UIA
+    // thread can keep polling and serving geometry while the caller waits.
+    Ok((grid, docs))
+}
 
 /// Runs `job` on a thread of its own in the multithreaded apartment: calls
 /// into Word's object model that must not wait in the UIA thread's queue.
@@ -1308,7 +1395,14 @@ fn in_com_thread<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) ->
 /// formatting allows, all one undo step. Elsewhere, and where the object
 /// model does not take them, one by one.
 pub fn replace_fixes(fixes: &[Fix]) -> Result<(), String> {
-    let grid = TARGET_WORD.load(Ordering::Relaxed);
+    replace_fixes_for_view(fixes, None)
+}
+
+pub(crate) fn replace_fixes_for_view(fixes: &[Fix], view: Option<&str>) -> Result<(), String> {
+    let (grid, docs) = edit_target(view)?;
+    if let Some(key) = docs {
+        return docs_bridge::replace_fixes_for_view(&key, fixes, view);
+    }
     if grid != 0 {
         if let Some(edits) = replace::segment_edits(fixes) {
             if let Some(result) = in_com_thread(move || replace::replace_in_word(grid, &edits)).flatten() {
@@ -1318,7 +1412,7 @@ pub fn replace_fixes(fixes: &[Fix]) -> Result<(), String> {
     }
     fixes
         .iter()
-        .try_for_each(|fix| replace_range(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false))
+        .try_for_each(|fix| replace_range_for_view(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false, Some("")))
 }
 
 // ---------------------------------------------------------------------------
