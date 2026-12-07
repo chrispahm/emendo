@@ -20,6 +20,7 @@ macro_rules! log {
     }};
 }
 
+pub mod docs_bridge;
 mod i18n;
 mod platform;
 mod telemetry;
@@ -4718,6 +4719,7 @@ pub fn run() {
             }
             let handle = app.handle().clone();
             let app_handle = app.handle().clone();
+            docs_bridge::start();
             platform::start_monitor(
                 app.handle().clone(),
                 move |field| {

@@ -1,0 +1,8 @@
+{
+  "name": { "message": "Emendo für Google Docs" },
+  "description": { "message": "Damit Emendo deine Texte in Google Docs prüfen kann. Deine Texte bleiben bei Emendo und deinem eigenen Sprachmodell." },
+  "modeAnnotated": { "message": "Google Docs liefert den Text und seine Position (Annotated Canvas)." },
+  "modeCanvas": { "message": "Der Text wird aus der Zeichnung auf dem Canvas gelesen (Ersatzweg)." },
+  "modeNone": { "message": "In diesem Dokument wurde noch kein Text gefunden." },
+  "clickForOutlines": { "message": "Klicken, um die Umrisse des gefundenen Texts zu zeigen oder auszublenden." }
+}

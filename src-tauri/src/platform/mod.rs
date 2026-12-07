@@ -144,6 +144,10 @@ pub struct Fix {
 /// writes them at once into Word and Outlook).
 #[cfg(not(windows))]
 pub fn replace_fixes(fixes: &[Fix]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    if let Some(error) = macos::docs_apply_error() {
+        return Err(error);
+    }
     fixes
         .iter()
         .try_for_each(|fix| replace_range(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false))

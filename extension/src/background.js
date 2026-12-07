@@ -1,0 +1,109 @@
+// Service worker: shows on the icon's badge how the text of the Google Docs
+// document in a tab is read (src/probe.js), and passes a click on the icon to
+// that tab, where it toggles the outlines of the text found.
+const BADGE = {
+  annotated: { text: "A", color: "#2e7d32", title: "modeAnnotated" },
+  canvas: { text: "C", color: "#ef6c00", title: "modeCanvas" },
+  none: { text: "–", color: "#9e9e9e", title: "modeNone" },
+};
+
+chrome.runtime.onMessage.addListener((message, sender) => {
+  const badge = message?.type === "mode" && BADGE[message.mode];
+  const tabId = sender.tab?.id;
+  if (!badge || tabId === undefined) return;
+  chrome.action.setBadgeText({ tabId, text: badge.text });
+  chrome.action.setBadgeBackgroundColor({ tabId, color: badge.color });
+  chrome.action.setTitle({
+    tabId,
+    title: `${chrome.i18n.getMessage("name")}\n${chrome.i18n.getMessage(badge.title)}\n${chrome.i18n.getMessage("clickForOutlines")}`,
+  });
+});
+
+chrome.action.onClicked.addListener((tab) => {
+  if (tab.id === undefined) return;
+  // Fails in tabs without the probe (not a document): nothing to toggle there.
+  chrome.tabs.sendMessage(tab.id, { type: "toggle-outlines" }).catch(() => {});
+});
+
+const tabs = new Map();
+let native = null;
+let retryTimer;
+let retryDelay = 1000;
+
+function retryNative() {
+  if (!tabs.size || retryTimer) return;
+  retryTimer = setTimeout(() => {
+    retryTimer = undefined;
+    connectNative();
+  }, retryDelay);
+  retryDelay = Math.min(retryDelay * 2, 30_000);
+}
+
+function connectNative() {
+  if (native || retryTimer || !tabs.size) return;
+  let port;
+  try {
+    port = chrome.runtime.connectNative("org.emendo.docs");
+  } catch {
+    retryNative();
+    return;
+  }
+  native = port;
+  port.onMessage.addListener((message) => {
+    if (native !== port || message?.type !== "resend") return;
+    retryDelay = 1000;
+    for (const { port: tab } of tabs.values()) {
+      try {
+        tab.postMessage({ type: "resend" });
+      } catch {
+        // A tab may have closed while Chrome was delivering the request.
+      }
+    }
+  });
+  port.onDisconnect.addListener(() => {
+    // Chrome reports a missing app here too. The badge still works on its own.
+    void chrome.runtime.lastError;
+    if (native !== port) return;
+    native = null;
+    retryNative();
+  });
+}
+
+function sendNative(message) {
+  try {
+    native?.postMessage(message);
+  } catch {
+    // A disconnect can reach the tab before it reaches onDisconnect above.
+  }
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  const tab = port.sender?.tab?.id;
+  if (port.name !== "emendo-docs" || tab === undefined || port.sender.frameId !== 0) return;
+  const previous = tabs.get(tab);
+  if (previous?.doc) sendNative({ type: "blur", tab, doc: previous.doc });
+  previous?.port.disconnect();
+  const entry = { port, doc: null };
+  tabs.set(tab, entry);
+  connectNative();
+  port.onMessage.addListener((message) => {
+    if (tabs.get(tab) !== entry) return;
+    if (message?.type === "state") entry.doc = message.doc;
+    else if (message?.type === "blur" && entry.doc === message.doc) entry.doc = null;
+    else return;
+    sendNative({ ...message, tab });
+  });
+  port.onDisconnect.addListener(() => {
+    void chrome.runtime.lastError;
+    if (tabs.get(tab) !== entry) return;
+    tabs.delete(tab);
+    if (entry.doc) sendNative({ type: "blur", tab, doc: entry.doc });
+    if (tabs.size) return;
+    clearTimeout(retryTimer);
+    retryTimer = undefined;
+    retryDelay = 1000;
+    const port = native;
+    native = null;
+    port?.disconnect();
+  });
+});

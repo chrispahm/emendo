@@ -301,6 +301,7 @@
 
   "fix.invalid_range": "Der vorgeschlagene Textbereich ist ungültig",
   "fix.no_accessibility": "Kein Zugriff auf Bedienungshilfen",
+  "fix.google_docs_read_only": "Vorschläge können in Google Docs noch nicht übernommen werden",
   "fix.no_field": "Kein aktives Textfeld gefunden",
   "fix.field_gone": "Das Textfeld ist nicht mehr verfügbar",
   "fix.timed_out": "Die App hat zu lange zum Übernehmen gebraucht",

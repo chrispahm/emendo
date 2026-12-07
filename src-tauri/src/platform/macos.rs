@@ -17,6 +17,7 @@ use core_foundation::{
     dictionary::{CFDictionary, CFDictionaryRef},
     number::CFNumber,
     string::{CFString, CFStringGetCharacters, CFStringGetLength, CFStringRef},
+    url::CFURL,
 };
 use objc2::{
     msg_send,
@@ -25,6 +26,7 @@ use objc2::{
 };
 use tauri::{AppHandle, Emitter};
 
+use crate::docs_bridge::{self, DocsDocument, DocsKey};
 use crate::i18n::{t, tf};
 
 use super::apps::{app_status, is_blocked};
@@ -694,6 +696,75 @@ static TARGET: Mutex<Option<AxElement>> = Mutex::new(None);
 /// field monitor down with it, so a poisoned lock is used as it is.
 fn target() -> MutexGuard<'static, Option<AxElement>> {
     TARGET.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+// Docs ranges belong to the annotated page, so AX text editing must never
+// fall back to the hidden input or to a previously focused AX text field.
+struct DocsTarget {
+    key: DocsKey,
+    web_area: AxElement,
+}
+
+impl DocsTarget {
+    fn current(&self) -> Option<(DocsDocument, Rect)> {
+        let doc = docs_bridge::focused_document().filter(|doc| doc.key == self.key)?;
+        Some((doc, self.web_area.rect()?))
+    }
+}
+
+static DOCS_TARGET: Mutex<Option<DocsTarget>> = Mutex::new(None);
+
+fn docs_target() -> MutexGuard<'static, Option<DocsTarget>> {
+    DOCS_TARGET.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(super) fn docs_apply_error() -> Option<String> {
+    docs_target().as_ref().map(|_| t("fix.google_docs_read_only"))
+}
+
+fn docs_snapshot(element: &AxElement, front_pid: Option<i32>) -> Option<(FieldSnapshot, DocsTarget, (u64, [i64; 4]))> {
+    let pid = element.pid()?;
+    if front_pid != Some(pid) {
+        return None;
+    }
+    let doc = docs_bridge::focused_document()?;
+    let (bundle, _) = app_info(pid)?;
+    if !matches!(
+        bundle.as_str(),
+        "com.google.Chrome" | "com.google.Chrome.beta" | "com.google.Chrome.canary"
+            | "org.chromium.Chromium" | "com.microsoft.edgemac" | "com.brave.Browser"
+    ) {
+        return None;
+    }
+
+    // The hidden Docs input can be inside an iframe with its own web area.
+    let mut web_area = None;
+    let mut ancestor = element.child("AXParent");
+    while let Some(current) = ancestor {
+        let role = current.string("AXRole");
+        if role.as_deref() == Some("AXWindow") {
+            break;
+        }
+        ancestor = current.child("AXParent").filter(|parent| !parent.is_same(&current));
+        if role.as_deref() == Some("AXWebArea") {
+            web_area = Some(current);
+        }
+    }
+    let web_area = web_area?;
+    let url = web_area.string("AXURL").or_else(|| {
+        web_area.value("AXURL")?.downcast::<CFURL>().map(|url| url.get_string().to_string())
+    });
+    // Blur and the AX focus change come through different channels.
+    if url.is_some_and(|url| {
+        url.strip_prefix("https://docs.google.com/document/d/")
+            .and_then(|path| path.split(['/', '?', '#']).next())
+            != Some(doc.key.doc.as_str())
+    }) {
+        return None;
+    }
+    let web = web_area.rect()?;
+    let field = docs_bridge::snapshot(&doc, &web, pid);
+    Some((field, DocsTarget { key: doc.key, web_area }, (doc.layout_version, rounded(&web))))
 }
 
 /// Process of the remembered element, readable without waiting for the
@@ -1499,7 +1570,8 @@ pub fn start_monitor(
         // So does the selection, for the rewrite card (the checker ignores it).
         type TextKey = (i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>, Option<TextRange>);
         let mut last_text: Option<TextKey> = None;
-        let mut last_geometry: Option<[i64; 4]> = None;
+        let mut last_geometry = None;
+        let mut last_docs = None;
         let mut last_trusted: Option<bool> = None;
         let mut had_field = false;
         // Apps under load (e.g. Mail while it processes typed text) sometimes
@@ -1523,14 +1595,23 @@ pub fn start_monitor(
                 last_text = None;
             }
             // In apps the user turned Emendo off in, not even the text is read.
-            if let Some(pid) = frontmost_pid().filter(|pid| !app_blocked(*pid)) {
+            let front_pid = frontmost_pid().filter(|pid| !app_blocked(*pid));
+            if let Some(pid) = front_pid {
                 expose_web_content(pid);
             }
             let focused = focused_element().filter(|element| !element.pid().is_some_and(app_blocked));
-            let current = focused.as_ref().and_then(snapshot);
+            let mut current = focused.as_ref().and_then(snapshot);
+            let mut docs = None;
+            let mut docs_geometry = None;
             if current.is_none() {
                 if let Some(element) = &focused {
-                    wake_lazy_documents(element);
+                    if let Some((field, target, geometry)) = docs_snapshot(element, front_pid) {
+                        current = Some(field);
+                        docs = Some(target);
+                        docs_geometry = Some(geometry);
+                    } else {
+                        wake_lazy_documents(element);
+                    }
                 }
             }
             match (focused, current) {
@@ -1541,7 +1622,15 @@ pub fn start_monitor(
                     had_field = true;
                     misses = 0;
                     TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
-                    *target() = Some(element);
+                    let docs_key = docs.as_ref().map(|target| target.key.clone());
+                    {
+                        let mut docs_target = docs_target();
+                        *target() = docs.is_none().then_some(element);
+                        *docs_target = docs;
+                    }
+                    let geometry = (rounded(&snapshot.bounds), docs_geometry);
+                    let docs_changed = last_docs != docs_key;
+                    last_docs = docs_key;
                     let text_key = (
                         snapshot.pid,
                         snapshot.role.clone(),
@@ -1551,8 +1640,7 @@ pub fn start_monitor(
                         snapshot.visible,
                         snapshot.selection,
                     );
-                    let geometry = rounded(&snapshot.bounds);
-                    if last_text.as_ref() != Some(&text_key) {
+                    if docs_changed || last_text.as_ref() != Some(&text_key) {
                         last_text = Some(text_key);
                         last_geometry = Some(geometry);
                         log!(
@@ -1578,8 +1666,12 @@ pub fn start_monitor(
                         on_geometry(&snapshot);
                     }
                 }
-                _ if had_field && misses < 2 => misses += 1,
+                _ if last_docs.is_none() && had_field && misses < 2 => misses += 1,
                 _ => {
+                    if last_docs.take().is_some() {
+                        *docs_target() = None;
+                        TARGET_PID.store(0, Ordering::Relaxed);
+                    }
                     last_text = None;
                     last_geometry = None;
                     if had_field {
@@ -1650,6 +1742,10 @@ pub fn replace_range(
     replacement: &str,
     _whole: bool,
 ) -> Result<(), String> {
+    let docs = docs_target();
+    if docs.is_some() {
+        return Err(t("fix.google_docs_read_only"));
+    }
     let segment: Vec<u16> = segment_text.encode_utf16().collect();
     if start > end || end > segment.len() {
         return Err(t("fix.invalid_range"));
@@ -1658,6 +1754,7 @@ pub fn replace_range(
         return Err(t("fix.no_accessibility"));
     }
     let target = target();
+    drop(docs);
     let element = target.as_ref().ok_or_else(|| t("fix.no_field"))?;
     let model = text_model(element).ok_or_else(|| t("fix.field_gone"))?;
     // Right after an edit (the previous suggestion of a rewrite card's
@@ -2020,7 +2117,15 @@ fn locate(element: &AxElement, model: TextModel, start: usize, text: &str) -> Op
 /// Rectangles (one per line) for each `(start, end, expected text)` span of
 /// the remembered field, limited to what is visible inside `clip`.
 pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>> {
+    let docs = docs_target();
+    if let Some(target) = docs.as_ref() {
+        let Some((doc, web)) = target.current() else {
+            return vec![Vec::new(); spans.len()];
+        };
+        return docs_bridge::span_rects(&doc, &web, spans, clip);
+    }
     let target = target();
+    drop(docs);
     let Some(element) = target.as_ref() else {
         return Vec::new();
     };
@@ -2156,7 +2261,13 @@ pub fn millis_since_scroll_in(area: &Rect, except: Option<&Rect>) -> Option<u64>
 /// Cheap motion probe: the screen rectangle of the first character of a span
 /// (one AX call), used to notice scrolling and window moves quickly.
 pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
+    let docs = docs_target();
+    if let Some(target) = docs.as_ref() {
+        let (doc, web) = target.current()?;
+        return docs_bridge::probe_rect(&doc, &web, start, end);
+    }
     let target = target();
+    drop(docs);
     let element = target.as_ref()?;
     let model = text_model(element)?;
     range_bounds(element, model, start, (start + 1).min(end))
@@ -2164,7 +2275,12 @@ pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
 
 /// Reads the whole text of the remembered field (for "check whole document").
 pub fn read_target_text() -> Result<String, String> {
+    let docs = docs_target();
+    if docs.is_some() {
+        return Err(t("fix.google_docs_read_only"));
+    }
     let target = target();
+    drop(docs);
     let element = target.as_ref().ok_or_else(|| t("fix.no_field"))?;
     let model = text_model(element).ok_or_else(|| t("fix.field_gone"))?;
     read_all(element, model).ok_or_else(|| t("fix.unreadable"))
