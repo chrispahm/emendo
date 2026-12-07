@@ -44,7 +44,7 @@ shows **A** and the outlines sit on the words (December 2026).
 
 ## Applying suggestions
 
-On macOS, the app verifies the checked segment against the tab's latest text
+The app verifies the checked segment against the tab's latest text
 and sends the replacement range in UTF-16. The probe checks the view and text
 again, collapses the old selection, and clicks the new endpoints. A click
 inside an old selection can start a drag and leave the wrong text selected.
@@ -75,11 +75,18 @@ undo history for each suggestion.
 
 1. Open `chrome://extensions`, turn on *Developer mode*.
 2. *Load unpacked* → choose this `extension` folder.
-3. Start Emendo on macOS with Accessibility access. On startup it registers the
-   native host for compatible browsers whose profile directory exists.
+3. Start Emendo. On startup it registers the native host: on macOS (with
+   Accessibility access) in the `NativeMessagingHosts` folder of each
+   compatible browser whose profile directory exists; on Windows as
+   `%APPDATA%\org.emendo.app\NativeMessagingHosts\org.emendo.docs.json`,
+   named by a registry key under
+   `HKCU\Software\<browser>\NativeMessagingHosts\org.emendo.docs` for Chrome,
+   Chromium, Edge, and Brave.
 4. Open and focus a document on `docs.google.com`. With checking enabled for
    the browser, findings appear as underlines. Look for `docs-` lines in
-   `~/Library/Logs/org.emendo.app/emendo.log` to confirm the connection.
+   `~/Library/Logs/org.emendo.app/emendo.log` (macOS) or
+   `%LOCALAPPDATA%\org.emendo.app\logs\emendo.log` (Windows) to confirm the
+   connection.
 5. After changing the extension, click the reload arrow on its card and
    reload the document tab.
 

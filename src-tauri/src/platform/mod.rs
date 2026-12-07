@@ -43,7 +43,7 @@ impl Rect {
 
 /// A range of a field's text in UTF-16 offsets, `end` exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-#[cfg_attr(target_os = "macos", derive(serde::Deserialize))]
+#[cfg_attr(any(target_os = "macos", windows), derive(serde::Deserialize))]
 pub struct TextRange {
     pub start: usize,
     pub end: usize,
@@ -64,7 +64,7 @@ pub struct FieldSnapshot {
     /// documents of the same app keep separate checker state.
     pub window: u64,
     /// The rendered Docs view owns the offsets, even when two pages have the same text.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub docs_view: Option<String>,
     pub role: String,

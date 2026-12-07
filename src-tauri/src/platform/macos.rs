@@ -718,46 +718,15 @@ fn docs_target() -> MutexGuard<'static, Option<DocsTarget>> {
     DOCS_TARGET.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn replace_docs_range(
-    key: &DocsKey,
-    view: Option<&str>,
-    segment_start: usize,
-    segment_text: &str,
-    start: usize,
-    end: usize,
-    replacement: &str,
-) -> Result<String, String> {
-    let document = docs_bridge::focused_document().filter(|doc| &doc.key == key)
-        .ok_or_else(|| t("fix.field_gone"))?;
-    if view.is_some() && document.view.as_deref() != view {
-        return Err(t("fix.changed_before"));
-    }
-    docs_bridge::replace_range(&document, segment_start, segment_text, start, end, replacement)
-        .map_err(|error| t(error.message_key()))
-}
-
 pub(crate) fn replace_fixes_for_view(fixes: &[super::Fix], view: Option<&str>) -> Result<(), String> {
     let key = docs_target().as_ref().map(|target| target.key.clone());
-    check_docs_view(key.is_some(), view)?;
-    let mut next_view = view.map(str::to_owned);
-    // Keep using the same tab and read its fresh state for each step. The
-    // card already supplies the fixes back to front and the new segment text.
-    fixes.iter().try_for_each(|fix| {
-        if let Some(key) = &key {
-            next_view = Some(replace_docs_range(key, next_view.as_deref(), fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement)?);
-            Ok(())
-        } else {
-            replace_range_for_view(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false, Some(""))
-        }
-    })
-}
-
-fn check_docs_view(is_docs: bool, view: Option<&str>) -> Result<(), String> {
-    // An empty view identifies a card that was opened for a native field.
-    if view.is_some_and(|view| view.is_empty() == is_docs) {
-        return Err(t("fix.field_gone"));
+    docs_bridge::check_view(key.is_some(), view)?;
+    if let Some(key) = &key {
+        return docs_bridge::replace_fixes_for_view(key, fixes, view);
     }
-    Ok(())
+    fixes.iter().try_for_each(|fix| {
+        replace_range_for_view(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false, Some(""))
+    })
 }
 
 fn docs_snapshot(element: &AxElement, front_pid: Option<i32>) -> Option<(FieldSnapshot, DocsTarget, (u64, [i64; 4]))> {
@@ -793,11 +762,7 @@ fn docs_snapshot(element: &AxElement, front_pid: Option<i32>) -> Option<(FieldSn
         web_area.value("AXURL")?.downcast::<CFURL>().map(|url| url.get_string().to_string())
     });
     // Blur and the AX focus change come through different channels.
-    if url.is_some_and(|url| {
-        url.strip_prefix("https://docs.google.com/document/d/")
-            .and_then(|path| path.split(['/', '?', '#']).next())
-            != Some(doc.key.doc.as_str())
-    }) {
+    if !docs_bridge::matches_url(url.as_deref(), &doc.key.doc) {
         return None;
     }
     let web = web_area.rect()?;
@@ -1801,10 +1766,10 @@ pub(crate) fn replace_range_for_view(
     view: Option<&str>,
 ) -> Result<(), String> {
     let docs = docs_target();
-    check_docs_view(docs.is_some(), view)?;
+    docs_bridge::check_view(docs.is_some(), view)?;
     if let Some(key) = docs.as_ref().map(|target| target.key.clone()) {
         drop(docs);
-        return replace_docs_range(&key, view, segment_start, segment_text, start, end, replacement).map(|_| ());
+        return docs_bridge::replace_range_for_view(&key, view, segment_start, segment_text, start, end, replacement).map(|_| ());
     }
     let segment: Vec<u16> = segment_text.encode_utf16().collect();
     if start > end || end > segment.len() {

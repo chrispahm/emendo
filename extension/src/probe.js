@@ -14,6 +14,7 @@
   const CARET = ".kix-cursor-caret";
   const INTERVAL = 150;
   const CLICK_PAUSE = 600;
+  const OVERLAY_FOCUS_GRACE = 250;
   const geometry = globalThis.emendoDocsGeometry;
   const { buildDocument, charPositions, paragraphsFromLines } = globalThis.emendoDocsDocument;
   const { canLocateRange, offsetPosition, pointOffset, matchesCaret, selectionBoxes, matchesSelection, selectionRange, shiftCaret } = globalThis.emendoDocsApply;
@@ -29,6 +30,8 @@
   let signature;
   let sentDoc;
   let sentView;
+  let overlayFocusGrace = false;
+  let blurTimer;
   let applying;
   // The last click Docs saw (ours or the user's): two clicks within a few px
   // and CLICK_PAUSE ms count as a double click and select the whole word.
@@ -117,11 +120,27 @@
     }
   }
 
+  function cancelBlur() {
+    clearTimeout(blurTimer);
+    blurTimer = undefined;
+  }
+
   function blur() {
+    cancelBlur();
     if (sentDoc) post({ type: "blur", doc: sentDoc });
     sentDoc = undefined;
     sentView = undefined;
     signature = undefined;
+  }
+
+  function windowBlur() {
+    if (!overlayFocusGrace || hidden || document.hidden) {
+      blur();
+    } else if (blurTimer === undefined) {
+      // The desktop card can activate briefly while delivering a click.
+      // Delay discarding the view, but still require focus before editing.
+      blurTimer = setTimeout(blur, OVERLAY_FOCUS_GRACE);
+    }
   }
 
   function focusedDoc() {
@@ -170,9 +189,10 @@
     showMode(found.length ? found : canvas);
     const doc = focusedDoc();
     if (!doc) {
-      blur();
+      windowBlur();
       return;
     }
+    cancelBlur();
     if (!port) return;
     if (sentDoc && sentDoc !== doc) blur();
     const snapshot = readDocument(found.length || !canvas.length ? annotated : [], canvas);
@@ -265,6 +285,14 @@
       return code;
     };
     const { doc, start, end, expected, replacement, view, deadline } = message;
+    if (blurTimer !== undefined && !focusedDoc()) {
+      // A click can reach the bridge before the card restores browser focus.
+      // The normal blur timer bounds this wait and invalidates the view.
+      while (blurTimer !== undefined && !focusedDoc() && port === connection && !operation.cancelled && Date.now() < deadline) {
+        await pause(16);
+      }
+      if (port !== connection || operation.cancelled) return fail(1, "changed");
+    }
     const snapshot = readDocument(fromAnnotated());
     if (doc !== sentDoc || doc !== focusedDoc() || sentView?.id !== view) return fail(1, "changed");
     if (!snapshot.runs.length) return fail(2, "offscreen");
@@ -429,11 +457,15 @@
     current.onMessage.addListener((message) => {
       if (message?.type === "replace") void handleReplace(message, current);
       if (message?.type === "cancel-replace" && applying?.request === message.request) applying.cancelled = true;
-      if (message?.type === "resend" && !applying) publish(true);
+      if (message?.type === "resend") {
+        overlayFocusGrace = message.overlayFocusGrace === true;
+        if (!applying) publish(true);
+      }
     });
     current.onDisconnect.addListener(() => {
       void chrome.runtime.lastError;
       port = undefined;
+      overlayFocusGrace = false;
       blur();
       setTimeout(connect, 1000);
     });
@@ -442,8 +474,11 @@
 
   window.addEventListener("scroll", schedule, true);
   window.addEventListener("resize", schedule);
-  window.addEventListener("focus", schedule);
-  window.addEventListener("blur", blur);
+  window.addEventListener("focus", () => {
+    cancelBlur();
+    schedule();
+  });
+  window.addEventListener("blur", windowBlur);
   window.addEventListener("pagehide", () => {
     hidden = true;
     blur();

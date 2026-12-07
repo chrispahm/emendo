@@ -27,6 +27,7 @@ chrome.action.onClicked.addListener((tab) => {
 
 const tabs = new Map();
 let native = null;
+let overlayFocusGrace = false;
 let nextRequest = 0;
 let retryTimer;
 let retryDelay = 1000;
@@ -38,6 +39,14 @@ function retryNative() {
     connectNative();
   }, retryDelay);
   retryDelay = Math.min(retryDelay * 2, 30_000);
+}
+
+function resend(tab) {
+  try {
+    tab.postMessage({ type: "resend", overlayFocusGrace });
+  } catch {
+    // A tab may have closed while Chrome was delivering the request.
+  }
 }
 
 function connectNative() {
@@ -70,12 +79,9 @@ function connectNative() {
     }
     if (message?.type !== "resend") return;
     retryDelay = 1000;
+    overlayFocusGrace = message.overlayFocusGrace === true;
     for (const { port: tab } of tabs.values()) {
-      try {
-        tab.postMessage({ type: "resend" });
-      } catch {
-        // A tab may have closed while Chrome was delivering the request.
-      }
+      resend(tab);
     }
   });
   port.onDisconnect.addListener(() => {
@@ -83,6 +89,7 @@ function connectNative() {
     void chrome.runtime.lastError;
     if (native !== port) return;
     native = null;
+    overlayFocusGrace = false;
     for (const entry of tabs.values()) {
       for (const request of entry.pending.keys()) {
         takeRequest(entry, request);
@@ -148,6 +155,8 @@ chrome.runtime.onConnect.addListener((port) => {
     else return;
     sendNative({ ...message, tab });
   });
+  // A tab can connect after the host's first resend, which set the option.
+  if (overlayFocusGrace) resend(port);
   port.onDisconnect.addListener(() => {
     void chrome.runtime.lastError;
     if (tabs.get(tab) !== entry) return;
@@ -159,6 +168,7 @@ chrome.runtime.onConnect.addListener((port) => {
     retryDelay = 1000;
     const port = native;
     native = null;
+    overlayFocusGrace = false;
     port?.disconnect();
   });
 });

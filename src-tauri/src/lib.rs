@@ -3600,13 +3600,13 @@ fn apply_fix_now(
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
     // `whole`: a rewrite, which replaces the selection in one step.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let result = if docs_view.is_some() {
         platform::replace_range_for_view(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false), docs_view)
     } else {
         platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false))
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let result = {
         let _ = docs_view;
         platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false))
@@ -3640,13 +3640,13 @@ fn apply_fixes(steps: Vec<platform::Fix>) -> Result<(), String> {
 
 fn apply_fixes_now(steps: Vec<platform::Fix>, docs_view: Option<&str>) -> Result<(), String> {
     let started = std::time::Instant::now();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     let result = if docs_view.is_some() {
         platform::replace_fixes_for_view(&steps, docs_view)
     } else {
         platform::replace_fixes(&steps)
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     let result = {
         let _ = docs_view;
         platform::replace_fixes(&steps)
