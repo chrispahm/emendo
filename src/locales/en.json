@@ -301,7 +301,10 @@
 
   "fix.invalid_range": "The suggested text range is invalid",
   "fix.no_accessibility": "Accessibility access is unavailable",
-  "fix.google_docs_read_only": "Applying suggestions in Google Docs is not supported yet",
+  "fix.google_docs_rendered_only": "Emendo can only read the rendered part of a Google Docs document",
+  "fix.google_docs_offscreen": "Scroll until the entire suggested change is visible in Google Docs, then try again",
+  "fix.google_docs_selection": "Emendo could not verify the selection or caret in Google Docs",
+  "fix.google_docs_busy": "Google Docs is still applying another change",
   "fix.no_field": "No focused text field was found",
   "fix.field_gone": "The text field is no longer available",
   "fix.timed_out": "The app took too long to apply the change",

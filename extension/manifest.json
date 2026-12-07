@@ -37,7 +37,7 @@
     },
     {
       "matches": ["https://docs.google.com/document/*"],
-      "js": ["src/geometry.js", "src/document.js", "src/probe.js"],
+      "js": ["src/geometry.js", "src/document.js", "src/apply.js", "src/probe.js"],
       "run_at": "document_idle"
     }
   ]

@@ -38,9 +38,38 @@ A click on the icon outlines every text run found, green or orange by
 source; hover an outline to see its text. The console of the document
 logs a line `[emendo] Google Docs: …` whenever the mode changes.
 
-The selector for the annotated elements (`ANNOTATED` in `src/probe.js`)
+The selector for the annotated elements (`PARAGRAPH` in `src/probe.js`)
 finds the text in a live document: on the publisher's account the badge
 shows **A** and the outlines sit on the words (December 2026).
+
+## Applying suggestions
+
+On macOS, the app verifies the checked segment against the tab's latest text
+and sends the replacement range in UTF-16. The probe checks the view and text
+again, collapses the old selection, and clicks the new endpoints. A click
+inside an old selection can start a drag and leave the wrong text selected.
+The probe compares Docs' own selection rectangles, or the caret for an
+insertion, with the expected positions before sending a single plain-text
+paste. Applying requires the annotated canvas and visible, verifiable geometry.
+
+Docs' selection also covers what separates a line from the next: the space
+at a wrap and the paragraph mark, whose widths are not in the annotated text.
+Where the range goes on to the next line, the line's selection may reach
+that far past the text. A user's selection read for the state (which gets the
+app's selection handle) may also end there, after a triple click for
+instance; the range then stops before the space or mark. The check before a
+paste never allows that at the end of the range.
+
+The probe confirms the change in the annotated text, restores the caret
+when it can, and publishes fresh state before acknowledging success. Improve
+sends one paste per suggestion, back to front, and stops on the first error.
+
+The events are dispatched from the isolated content script. The page-world
+sequence was tested manually. To verify the isolated-world version, rebuild
+with `scripts/dev-app.sh`, reload the extension and the document tab, and apply
+a suggestion in a document with badge **A**. Check that one Cmd+Z undoes the
+paste. For Improve, select text with several findings and check the result and
+undo history for each suggestion.
 
 ## Loading it for development
 
@@ -68,4 +97,4 @@ selector, not the allowlist: check with another Google account.
 
 ## Tests
 
-`npm test` runs the extension’s geometry and document tests with the app’s tests.
+`npm test` runs the extension’s document, geometry, and selection tests with the app’s tests.

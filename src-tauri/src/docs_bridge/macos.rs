@@ -9,15 +9,18 @@ use std::{
     net::{Ipv4Addr, Shutdown, TcpListener, TcpStream},
     os::unix::fs::OpenOptionsExt,
     path::Path,
-    sync::{mpsc, Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex, MutexGuard, OnceLock,
+    },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::platform::{FieldSnapshot, Rect, TextRange};
+use crate::platform::{FieldSnapshot, Rect, TextRange, SELECTION_LIMIT};
 
 use super::{application_support, connection_path};
 
@@ -25,6 +28,7 @@ const ROLE: &str = "GoogleDocs";
 const MAX_FRAME: usize = 8 * 1024 * 1024;
 const FOCUS_AGE: Duration = Duration::from_secs(30);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
+const REPLACE_TIMEOUT: Duration = Duration::from_secs(4);
 const HOST: &str = "org.emendo.docs";
 
 #[derive(Deserialize, Serialize)]
@@ -160,10 +164,77 @@ fn read_frame(socket: &mut impl Read, frame: &mut Vec<u8>) -> io::Result<()> {
     socket.read_exact(frame)
 }
 
-fn send_resend(socket: &mut TcpStream) -> io::Result<()> {
-    let message = br#"{"type":"resend"}"#;
-    socket.write_all(&(message.len() as u32).to_le_bytes())?;
-    socket.write_all(message)
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+type ReplaceResult = Result<String, ReplaceError>;
+
+#[derive(Default)]
+struct Pending(Mutex<HashMap<(u64, u64), mpsc::Sender<ReplaceResult>>>);
+
+impl Pending {
+    fn register(&self, id: u64, tab: u64) -> mpsc::Receiver<ReplaceResult> {
+        let (sender, receiver) = mpsc::channel();
+        lock(&self.0).insert((id, tab), sender);
+        receiver
+    }
+
+    fn take(&self, id: u64, tab: u64) -> Option<mpsc::Sender<ReplaceResult>> {
+        lock(&self.0).remove(&(id, tab))
+    }
+
+    fn answer(&self, id: u64, tab: u64, result: ReplaceResult) {
+        if let Some(waiter) = self.take(id, tab) {
+            let _ = waiter.send(result);
+        }
+    }
+
+    fn wait(
+        &self,
+        id: u64,
+        tab: u64,
+        receiver: mpsc::Receiver<ReplaceResult>,
+        timeout: Duration,
+    ) -> ReplaceResult {
+        let result = receiver.recv_timeout(timeout).unwrap_or_else(|error| {
+            Err(match error {
+                mpsc::RecvTimeoutError::Timeout => ReplaceError::Timeout,
+                mpsc::RecvTimeoutError::Disconnected => ReplaceError::Gone,
+            })
+        });
+        self.take(id, tab);
+        result
+    }
+}
+
+struct Connection {
+    writer: Mutex<TcpStream>,
+    pending: Pending,
+}
+
+impl Connection {
+    fn send(&self, message: &[u8]) -> io::Result<()> {
+        if message.len() > MAX_FRAME {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut writer = lock(&self.writer);
+        let result = writer
+            .write_all(&(message.len() as u32).to_le_bytes())
+            .and_then(|_| writer.write_all(message));
+        if result.is_err() {
+            // After a partial frame the receiver can no longer find message boundaries.
+            let _ = writer.shutdown(Shutdown::Both);
+        }
+        result
+    }
+}
+
+fn connections() -> MutexGuard<'static, HashMap<Uuid, Arc<Connection>>> {
+    static CONNECTIONS: OnceLock<Mutex<HashMap<Uuid, Arc<Connection>>>> = OnceLock::new();
+    lock(CONNECTIONS.get_or_init(|| Mutex::new(HashMap::new())))
 }
 
 fn serve(mut socket: TcpStream, token: &[u8]) -> io::Result<()> {
@@ -177,13 +248,19 @@ fn serve(mut socket: TcpStream, token: &[u8]) -> io::Result<()> {
         ));
     }
     socket.set_read_timeout(None)?;
-    let mut writer = socket.try_clone()?;
-    writer.set_write_timeout(Some(Duration::from_secs(5)))?;
+    let writer = socket.try_clone()?;
+    writer.set_write_timeout(Some(Duration::from_millis(250)))?;
+    let connection = Uuid::new_v4();
+    let peer = Arc::new(Connection {
+        writer: Mutex::new(writer),
+        pending: Pending::default(),
+    });
+    connections().insert(connection, Arc::clone(&peer));
     let (active, closed) = mpsc::channel::<()>();
     // Refresh the focus lease even while a document sits unchanged.
+    let refresh = Arc::clone(&peer);
     thread::spawn(move || loop {
-        if send_resend(&mut writer).is_err() {
-            let _ = writer.shutdown(Shutdown::Both);
+        if refresh.send(br#"{"type":"resend"}"#).is_err() {
             break;
         }
         if closed.recv_timeout(REFRESH_INTERVAL) != Err(mpsc::RecvTimeoutError::Timeout) {
@@ -191,15 +268,16 @@ fn serve(mut socket: TcpStream, token: &[u8]) -> io::Result<()> {
         }
     });
 
-    let connection = Uuid::new_v4();
     log!("[emendo] docs-connected");
     let mut frame = Vec::new();
     while read_frame(&mut socket, &mut frame).is_ok() {
         if let Ok(message) = serde_json::from_slice(&frame) {
-            update(connection, message);
+            update(connection, &peer.pending, message);
         }
     }
     drop(active);
+    connections().remove(&connection);
+    lock(&peer.pending.0).clear();
     tabs().retain(|(owner, _), _| *owner != connection);
     log!("[emendo] docs-disconnected");
     Ok(())
@@ -237,18 +315,151 @@ enum Message {
         text: String,
         runs: Vec<Run>,
         viewport: Viewport,
+        view: Option<String>,
+        selection: Option<TextRange>,
+        caret: Option<usize>,
     },
     Blur {
         tab: u64,
         doc: String,
     },
+    Replaced {
+        id: u64,
+        tab: u64,
+        ok: bool,
+        error: Option<String>,
+    },
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReplaceError {
+    InvalidRange,
+    Changed,
+    Gone,
+    Offscreen,
+    Selection,
+    Busy,
+    Timeout,
+    Rejected,
+}
+
+impl ReplaceError {
+    fn from_code(code: Option<&str>) -> Self {
+        match code {
+            Some("changed") => Self::Changed,
+            Some("offscreen") => Self::Offscreen,
+            Some("selection") => Self::Selection,
+            Some("busy") => Self::Busy,
+            Some("timeout") => Self::Timeout,
+            _ => Self::Rejected,
+        }
+    }
+
+    pub(crate) fn message_key(&self) -> &'static str {
+        match self {
+            Self::InvalidRange => "fix.invalid_range",
+            Self::Changed => "fix.changed_before",
+            Self::Gone => "fix.field_gone",
+            Self::Offscreen => "fix.google_docs_offscreen",
+            Self::Selection => "fix.google_docs_selection",
+            Self::Busy => "fix.google_docs_busy",
+            Self::Timeout => "fix.timed_out",
+            Self::Rejected => "fix.rejected",
+        }
+    }
+}
+
+fn document_range(
+    units: &[u16],
+    segment_start: usize,
+    segment_text: &str,
+    start: usize,
+    end: usize,
+) -> Result<(TextRange, String), ReplaceError> {
+    let segment: Vec<_> = segment_text.encode_utf16().collect();
+    let expected = segment
+        .get(start..end)
+        .and_then(|slice| String::from_utf16(slice).ok())
+        .ok_or(ReplaceError::InvalidRange)?;
+    let segment_end = segment_start
+        .checked_add(segment.len())
+        .ok_or(ReplaceError::InvalidRange)?;
+    if units.get(segment_start..segment_end) != Some(segment.as_slice()) {
+        return Err(ReplaceError::Changed);
+    }
+    // An empty insertion must also sit between Unicode characters.
+    if start == end
+        && units
+            .get(segment_start + start)
+            .is_some_and(|unit| (0xdc00..=0xdfff).contains(unit))
+    {
+        return Err(ReplaceError::InvalidRange);
+    }
+    Ok((
+        TextRange {
+            start: segment_start + start,
+            end: segment_start + end,
+        },
+        expected,
+    ))
+}
+
+pub(crate) fn replace_range(
+    document: &DocsDocument,
+    segment_start: usize,
+    segment_text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> ReplaceResult {
+    let (range, expected) =
+        document_range(&document.units, segment_start, segment_text, start, end)?;
+    let view = document.view.as_deref().ok_or(ReplaceError::Rejected)?;
+    let key = &document.key;
+    let peer = connections()
+        .get(&key.connection)
+        .cloned()
+        .ok_or(ReplaceError::Gone)?;
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let started = Instant::now();
+    let deadline = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        + REPLACE_TIMEOUT;
+    let message = serde_json::to_vec(&serde_json::json!({
+        "type": "replace", "id": id, "tab": key.tab, "doc": key.doc,
+        "start": range.start, "end": range.end, "expected": expected,
+        "replacement": replacement, "caret": null, "view": view,
+        "deadline": deadline.as_millis() as u64,
+    }))
+    .map_err(|_| ReplaceError::Rejected)?;
+    let receiver = peer.pending.register(id, key.tab);
+    if peer.send(&message).is_err() {
+        peer.pending.take(id, key.tab);
+        return Err(ReplaceError::Gone);
+    }
+    peer.pending.wait(
+        id,
+        key.tab,
+        receiver,
+        REPLACE_TIMEOUT.saturating_sub(started.elapsed()),
+    )
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct DocsKey {
     connection: Uuid,
     tab: u64,
     pub(crate) doc: String,
+}
+
+impl DocsKey {
+    pub(crate) fn window(&self) -> u64 {
+        let mut hash = DefaultHasher::new();
+        self.hash(&mut hash);
+        hash.finish()
+    }
 }
 
 #[derive(Clone)]
@@ -259,6 +470,9 @@ pub(crate) struct DocsDocument {
     units: Arc<[u16]>,
     runs: Arc<[Run]>,
     viewport: Viewport,
+    pub(crate) view: Option<String>,
+    selection: Option<TextRange>,
+    caret: Option<usize>,
 }
 
 struct TabState {
@@ -299,7 +513,7 @@ fn valid_runs(runs: &[Run], units: &[u16]) -> bool {
     true
 }
 
-fn update(connection: Uuid, message: Message) {
+fn update(connection: Uuid, pending: &Pending, message: Message) {
     match message {
         Message::State {
             tab,
@@ -307,6 +521,9 @@ fn update(connection: Uuid, message: Message) {
             text,
             runs,
             viewport,
+            view,
+            selection,
+            caret,
         } => {
             let units: Vec<_> = text.encode_utf16().collect();
             if doc.is_empty()
@@ -316,6 +533,9 @@ fn update(connection: Uuid, message: Message) {
             {
                 return;
             }
+            let selection =
+                selection.filter(|range| range.start < range.end && range.end <= units.len());
+            let caret = caret.filter(|&offset| offset <= units.len());
             let mut tabs = tabs();
             let previous = tabs.get(&(connection, tab));
             let layout_version = previous.map_or(0, |state| {
@@ -349,6 +569,9 @@ fn update(connection: Uuid, message: Message) {
                         units: units.into(),
                         runs: runs.into(),
                         viewport,
+                        view,
+                        selection,
+                        caret,
                     },
                     arrived: Instant::now(),
                     focused: true,
@@ -361,6 +584,20 @@ fn update(connection: Uuid, message: Message) {
                     state.focused = false;
                 }
             }
+        }
+        Message::Replaced { id, tab, ok, error } => {
+            let result = if ok {
+                // The probe publishes fresh state before acknowledging the paste.
+                // Give the next fix this exact view, even if the user scrolls.
+                tabs()
+                    .get(&(connection, tab))
+                    .filter(|state| state.focused)
+                    .and_then(|state| state.document.view.clone())
+                    .ok_or(ReplaceError::Gone)
+            } else {
+                Err(ReplaceError::from_code(error.as_deref()))
+            };
+            pending.answer(id, tab, result);
         }
     }
 }
@@ -398,11 +635,15 @@ pub(crate) fn snapshot(doc: &DocsDocument, web: &Rect, pid: i32) -> FieldSnapsho
             end: run.start + run.xs.len() - 1,
         });
     }
-    let mut window = DefaultHasher::new();
-    doc.key.doc.hash(&mut window);
+    let selected_text = doc.selection.and_then(|range| {
+        (range.end - range.start <= SELECTION_LIMIT)
+            .then(|| String::from_utf16(&doc.units[range.start..range.end]).ok())
+            .flatten()
+    });
     FieldSnapshot {
         pid,
-        window: window.finish(),
+        window: doc.key.window(),
+        docs_view: doc.view.clone(),
         role: ROLE.into(),
         secure: false,
         own_process: false,
@@ -410,9 +651,9 @@ pub(crate) fn snapshot(doc: &DocsDocument, web: &Rect, pid: i32) -> FieldSnapsho
         text: Some(doc.text.to_string()),
         bounds: bounds.unwrap_or_default(),
         caret_bounds: None,
-        caret: None,
-        selection: None,
-        selected_text: None,
+        caret: doc.caret,
+        selection: doc.selection,
+        selected_text,
         paragraph: None,
         visible,
         visible_text: None,
@@ -533,6 +774,9 @@ mod tests {
             units: units.into(),
             runs: runs.into(),
             viewport: VIEWPORT,
+            view: None,
+            selection: None,
+            caret: None,
         }
     }
 
@@ -654,6 +898,105 @@ mod tests {
         assert_eq!(
             read_frame(&mut reader, &mut frame).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn apply_reply_must_match_both_request_and_tab() {
+        let pending = Pending::default();
+        let receiver = pending.register(10, 4);
+        for reply in [
+            r#"{"type":"replaced","id":9,"tab":4,"ok":true}"#,
+            r#"{"type":"replaced","id":10,"tab":5,"ok":true}"#,
+        ] {
+            update(Uuid::nil(), &pending, serde_json::from_str(reply).unwrap());
+            assert_eq!(receiver.try_recv(), Err(mpsc::TryRecvError::Empty));
+        }
+        let reply = r#"{"type":"replaced","id":10,"tab":4,"ok":false,"error":"selection"}"#;
+        update(Uuid::nil(), &pending, serde_json::from_str(reply).unwrap());
+        assert_eq!(
+            pending.wait(10, 4, receiver, Duration::ZERO),
+            Err(ReplaceError::Selection)
+        );
+    }
+
+    #[test]
+    fn successful_reply_hands_off_the_published_view_to_the_next_fix() {
+        let connection = Uuid::new_v4();
+        let pending = Pending::default();
+        let receiver = pending.register(10, 4);
+        for frame in [
+            r#"{"type":"state","tab":4,"doc":"doc","text":"edited","runs":[],"viewport":{"width":100,"height":100},"view":"after-paste"}"#,
+            r#"{"type":"replaced","id":10,"tab":4,"ok":true}"#,
+        ] {
+            update(connection, &pending, serde_json::from_str(frame).unwrap());
+        }
+        tabs().remove(&(connection, 4));
+        assert_eq!(
+            pending.wait(10, 4, receiver, Duration::ZERO),
+            Ok("after-paste".into())
+        );
+    }
+
+    #[test]
+    fn unanswered_request_times_out_and_late_reply_is_ignored() {
+        let pending = Pending::default();
+        let receiver = pending.register(10, 4);
+        assert_eq!(
+            pending.wait(10, 4, receiver, Duration::from_millis(5)),
+            Err(ReplaceError::Timeout)
+        );
+        assert!(pending.take(10, 4).is_none());
+        pending.answer(10, 4, Ok("stale".into()));
+        let receiver = pending.register(11, 4);
+        pending.answer(11, 4, Ok("fresh".into()));
+        assert_eq!(
+            pending.wait(11, 4, receiver, Duration::ZERO),
+            Ok("fresh".into())
+        );
+    }
+
+    #[test]
+    fn apply_error_codes_use_localized_messages() {
+        for (code, key) in [
+            ("changed", "fix.changed_before"),
+            ("offscreen", "fix.google_docs_offscreen"),
+            ("selection", "fix.google_docs_selection"),
+            ("busy", "fix.google_docs_busy"),
+            ("timeout", "fix.timed_out"),
+            ("unexpected", "fix.rejected"),
+        ] {
+            assert_eq!(ReplaceError::from_code(Some(code)).message_key(), key);
+        }
+        assert_eq!(ReplaceError::Gone.message_key(), "fix.field_gone");
+    }
+
+    #[test]
+    fn maps_utf16_ranges_and_checks_the_entire_segment() {
+        let units: Vec<_> = "😀 first 😀 word".encode_utf16().collect();
+        assert_eq!(
+            document_range(&units, 9, "😀 word", 0, 2),
+            Ok((TextRange { start: 9, end: 11 }, "😀".into())),
+        );
+        assert_eq!(
+            document_range(&units, 9, "😀 word", 2, 2),
+            Ok((TextRange { start: 11, end: 11 }, String::new())),
+        );
+        assert_eq!(
+            document_range(&units, 9, "😀 work", 0, 2),
+            Err(ReplaceError::Changed)
+        );
+        assert_eq!(
+            document_range(&units, 9, "😀 word", 0, 1),
+            Err(ReplaceError::InvalidRange)
+        );
+        assert_eq!(
+            document_range(&units, 10, "", 0, 0),
+            Err(ReplaceError::InvalidRange)
+        );
+        assert_eq!(
+            document_range(&units, usize::MAX, "a", 0, 1),
+            Err(ReplaceError::InvalidRange)
         );
     }
 }

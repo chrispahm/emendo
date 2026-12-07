@@ -301,7 +301,10 @@
 
   "fix.invalid_range": "Der vorgeschlagene Textbereich ist ungültig",
   "fix.no_accessibility": "Kein Zugriff auf Bedienungshilfen",
-  "fix.google_docs_read_only": "Vorschläge können in Google Docs noch nicht übernommen werden",
+  "fix.google_docs_rendered_only": "Emendo kann nur den gerenderten Teil eines Google-Docs-Dokuments lesen",
+  "fix.google_docs_offscreen": "Scrollen Sie in Google Docs, bis die gesamte vorgeschlagene Änderung sichtbar ist, und versuchen Sie es erneut",
+  "fix.google_docs_selection": "Emendo konnte die Auswahl oder die Position der Schreibmarke in Google Docs nicht überprüfen",
+  "fix.google_docs_busy": "Google Docs übernimmt gerade eine andere Änderung",
   "fix.no_field": "Kein aktives Textfeld gefunden",
   "fix.field_gone": "Das Textfeld ist nicht mehr verfügbar",
   "fix.timed_out": "Die App hat zu lange zum Übernehmen gebraucht",

@@ -3558,9 +3558,9 @@ fn parse_analysis(content: &str) -> Result<Analysis, String> {
     })
 }
 
-/// Applies one suggestion (or a rewrite). Windows: off the main thread, so
-/// Emendo's windows stay responsive while a slow app (Outlook) takes it.
-#[cfg(windows)]
+/// Applies one suggestion (or a rewrite) off the main thread when the
+/// adapter may have to wait for Google Docs or Outlook.
+#[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
 async fn apply_fix(
     segment_start: usize,
@@ -3569,13 +3569,14 @@ async fn apply_fix(
     end: usize,
     replacement: String,
     whole: Option<bool>,
+    docs_view: Option<String>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || apply_fix_now(segment_start, segment_text, start, end, replacement, whole))
+    tauri::async_runtime::spawn_blocking(move || apply_fix_now(segment_start, segment_text, start, end, replacement, whole, docs_view.as_deref()))
         .await
         .map_err(|e| e.to_string())?
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[tauri::command]
 fn apply_fix(
     segment_start: usize,
@@ -3585,7 +3586,7 @@ fn apply_fix(
     replacement: String,
     whole: Option<bool>,
 ) -> Result<(), String> {
-    apply_fix_now(segment_start, segment_text, start, end, replacement, whole)
+    apply_fix_now(segment_start, segment_text, start, end, replacement, whole, None)
 }
 
 fn apply_fix_now(
@@ -3595,10 +3596,21 @@ fn apply_fix_now(
     end: usize,
     replacement: String,
     whole: Option<bool>,
+    docs_view: Option<&str>,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
     // `whole`: a rewrite, which replaces the selection in one step.
-    let result = platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false));
+    #[cfg(target_os = "macos")]
+    let result = if docs_view.is_some() {
+        platform::replace_range_for_view(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false), docs_view)
+    } else {
+        platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let result = {
+        let _ = docs_view;
+        platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false))
+    };
     log!(
         "[emendo] apply-fix ok={} after {:?}{}",
         result.is_ok(),
@@ -3614,21 +3626,31 @@ fn apply_fix_now(
 /// The suggestions of a selection (`steps` of `fixPlan` in rewrite.js), in
 /// one call: Word and Outlook on Windows write them at once, as one undo
 /// step; elsewhere they are applied one by one, as `apply_fix` does.
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
-async fn apply_fixes(steps: Vec<platform::Fix>) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || apply_fixes_now(steps)).await.map_err(|e| e.to_string())?
+async fn apply_fixes(steps: Vec<platform::Fix>, docs_view: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || apply_fixes_now(steps, docs_view.as_deref())).await.map_err(|e| e.to_string())?
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[tauri::command]
 fn apply_fixes(steps: Vec<platform::Fix>) -> Result<(), String> {
-    apply_fixes_now(steps)
+    apply_fixes_now(steps, None)
 }
 
-fn apply_fixes_now(steps: Vec<platform::Fix>) -> Result<(), String> {
+fn apply_fixes_now(steps: Vec<platform::Fix>, docs_view: Option<&str>) -> Result<(), String> {
     let started = std::time::Instant::now();
-    let result = platform::replace_fixes(&steps);
+    #[cfg(target_os = "macos")]
+    let result = if docs_view.is_some() {
+        platform::replace_fixes_for_view(&steps, docs_view)
+    } else {
+        platform::replace_fixes(&steps)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let result = {
+        let _ = docs_view;
+        platform::replace_fixes(&steps)
+    };
     log!(
         "[emendo] apply-fixes count={} ok={} after {:?}{}",
         steps.len(),

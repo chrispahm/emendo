@@ -423,7 +423,7 @@ export function renderOverlayState() {
   }
   const listed = anchored ? [anchored] : [];
   const explanations = listed.map((issue) => overlay.explanations.get(explanationKey(issue)));
-  const signature = JSON.stringify({ listed, categories: data.categories, explanations, language: getLanguage() });
+  const signature = JSON.stringify({ listed, categories: data.categories, explanations, docsView: data.docsView, language: getLanguage() });
   if (signature === overlay.renderedSignature) return;
   overlay.renderedSignature = signature;
   card.innerHTML = `
@@ -469,6 +469,11 @@ export function renderOverlayState() {
  * further suggestions can be applied right away.
  */
 async function applyIssue(issue, button) {
+  const docsView = state.overlay.docsView;
+  if (docsView) button.disabled = true;
+  // Most apps take the fix in well under 100 ms; Google Docs needs a few
+  // hundred. Show that the click arrived once it takes noticeably long.
+  const pending = setTimeout(() => button.classList.add("applying"), 120);
   const { newText, remaining, carried } = applyPlan(issue, state.overlay.issues);
   const { identity } = outcomeOf(issue, "applied");
   // Before the fix: apply_fix changes the field while it runs, and the main
@@ -483,15 +488,26 @@ async function applyIssue(issue, button) {
       start: issue.start,
       end: issue.end,
       replacement: issue.replacement,
+      docsView,
     });
   } catch (error) {
+    clearTimeout(pending);
+    button.classList.remove("applying");
     console.warn("[emendo] apply_fix failed", error);
     void emitTo("main", "issue-apply-failed", { identity, carried });
     button.classList.add("failed");
     button.disabled = true;
     button.title = String(error);
+    if (docsView && button.isConnected) {
+      const message = document.createElement("p");
+      message.setAttribute("role", "alert");
+      message.textContent = String(error);
+      button.closest(".change").after(message);
+      void fitExpandedCard({ force: true });
+    }
     return;
   }
+  clearTimeout(pending);
   overlay.holdOpen = true;
   // Show the result immediately; the main window publishes the full state next.
   state.overlay = { ...state.overlay, issues: state.overlay.issues.filter((other) => other !== issue) };

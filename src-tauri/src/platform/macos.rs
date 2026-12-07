@@ -718,8 +718,46 @@ fn docs_target() -> MutexGuard<'static, Option<DocsTarget>> {
     DOCS_TARGET.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub(super) fn docs_apply_error() -> Option<String> {
-    docs_target().as_ref().map(|_| t("fix.google_docs_read_only"))
+fn replace_docs_range(
+    key: &DocsKey,
+    view: Option<&str>,
+    segment_start: usize,
+    segment_text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+) -> Result<String, String> {
+    let document = docs_bridge::focused_document().filter(|doc| &doc.key == key)
+        .ok_or_else(|| t("fix.field_gone"))?;
+    if view.is_some() && document.view.as_deref() != view {
+        return Err(t("fix.changed_before"));
+    }
+    docs_bridge::replace_range(&document, segment_start, segment_text, start, end, replacement)
+        .map_err(|error| t(error.message_key()))
+}
+
+pub(crate) fn replace_fixes_for_view(fixes: &[super::Fix], view: Option<&str>) -> Result<(), String> {
+    let key = docs_target().as_ref().map(|target| target.key.clone());
+    check_docs_view(key.is_some(), view)?;
+    let mut next_view = view.map(str::to_owned);
+    // Keep using the same tab and read its fresh state for each step. The
+    // card already supplies the fixes back to front and the new segment text.
+    fixes.iter().try_for_each(|fix| {
+        if let Some(key) = &key {
+            next_view = Some(replace_docs_range(key, next_view.as_deref(), fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement)?);
+            Ok(())
+        } else {
+            replace_range_for_view(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false, Some(""))
+        }
+    })
+}
+
+fn check_docs_view(is_docs: bool, view: Option<&str>) -> Result<(), String> {
+    // An empty view identifies a card that was opened for a native field.
+    if view.is_some_and(|view| view.is_empty() == is_docs) {
+        return Err(t("fix.field_gone"));
+    }
+    Ok(())
 }
 
 fn docs_snapshot(element: &AxElement, front_pid: Option<i32>) -> Option<(FieldSnapshot, DocsTarget, (u64, [i64; 4]))> {
@@ -763,7 +801,10 @@ fn docs_snapshot(element: &AxElement, front_pid: Option<i32>) -> Option<(FieldSn
         return None;
     }
     let web = web_area.rect()?;
-    let field = docs_bridge::snapshot(&doc, &web, pid);
+    let mut field = docs_bridge::snapshot(&doc, &web, pid);
+    if let Some(offset) = field.selection.map(|range| range.start).or(field.caret) {
+        field.paragraph = field.text.as_deref().map(|text| paragraph_around(text, 0, offset));
+    }
     Some((field, DocsTarget { key: doc.key, web_area }, (doc.layout_version, rounded(&web))))
 }
 
@@ -1499,6 +1540,7 @@ fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
         .child("AXWindow")
         .map_or(0, |window| unsafe { CFHash(window.0) } as u64);
     Some(FieldSnapshot {
+        docs_view: None,
         pid: element.pid().unwrap_or_default(),
         window,
         own_process: element.pid() == Some(std::process::id() as i32),
@@ -1568,7 +1610,7 @@ pub fn start_monitor(
         // same paragraph are not reported.
         // The visible range counts too: what scrolls into view gets checked.
         // So does the selection, for the rewrite card (the checker ignores it).
-        type TextKey = (i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>, Option<TextRange>);
+        type TextKey = (i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>, Option<TextRange>, Option<String>);
         let mut last_text: Option<TextKey> = None;
         let mut last_geometry = None;
         let mut last_docs = None;
@@ -1639,9 +1681,13 @@ pub fn start_monitor(
                         snapshot.paragraph.clone(),
                         snapshot.visible,
                         snapshot.selection,
+                        snapshot.docs_view.clone(),
                     );
                     if docs_changed || last_text.as_ref() != Some(&text_key) {
                         last_text = Some(text_key);
+                        if !docs_changed && snapshot.docs_view.is_some() && last_geometry != Some(geometry) {
+                            on_geometry(&snapshot);
+                        }
                         last_geometry = Some(geometry);
                         log!(
                             "[emendo] field-update role={} length={} full={} paragraph={:?} visible={:?} visible-text={:?} bounds=({},{} {}x{}) caret={}",
@@ -1740,11 +1786,25 @@ pub fn replace_range(
     start: usize,
     end: usize,
     replacement: &str,
+    whole: bool,
+) -> Result<(), String> {
+    replace_range_for_view(segment_start, segment_text, start, end, replacement, whole, None)
+}
+
+pub(crate) fn replace_range_for_view(
+    segment_start: usize,
+    segment_text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
     _whole: bool,
+    view: Option<&str>,
 ) -> Result<(), String> {
     let docs = docs_target();
-    if docs.is_some() {
-        return Err(t("fix.google_docs_read_only"));
+    check_docs_view(docs.is_some(), view)?;
+    if let Some(key) = docs.as_ref().map(|target| target.key.clone()) {
+        drop(docs);
+        return replace_docs_range(&key, view, segment_start, segment_text, start, end, replacement).map(|_| ());
     }
     let segment: Vec<u16> = segment_text.encode_utf16().collect();
     if start > end || end > segment.len() {
@@ -2277,7 +2337,7 @@ pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
 pub fn read_target_text() -> Result<String, String> {
     let docs = docs_target();
     if docs.is_some() {
-        return Err(t("fix.google_docs_read_only"));
+        return Err(t("fix.google_docs_rendered_only"));
     }
     let target = target();
     drop(docs);

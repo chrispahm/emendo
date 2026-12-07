@@ -27,6 +27,7 @@ chrome.action.onClicked.addListener((tab) => {
 
 const tabs = new Map();
 let native = null;
+let nextRequest = 0;
 let retryTimer;
 let retryDelay = 1000;
 
@@ -50,7 +51,24 @@ function connectNative() {
   }
   native = port;
   port.onMessage.addListener((message) => {
-    if (native !== port || message?.type !== "resend") return;
+    if (native !== port) return;
+    if (message?.type === "replace") {
+      const entry = tabs.get(message.tab);
+      if (entry?.doc === message.doc) {
+        const request = ++nextRequest;
+        const timer = setTimeout(() => entry.pending.delete(request), 4500);
+        entry.pending.set(request, { id: message.id, native: port, timer });
+        try {
+          entry.port.postMessage({ ...message, request });
+          return;
+        } catch {
+          takeRequest(entry, request);
+        }
+      }
+      sendNative({ type: "replaced", id: message.id, tab: message.tab, ok: false, error: "changed" });
+      return;
+    }
+    if (message?.type !== "resend") return;
     retryDelay = 1000;
     for (const { port: tab } of tabs.values()) {
       try {
@@ -65,6 +83,16 @@ function connectNative() {
     void chrome.runtime.lastError;
     if (native !== port) return;
     native = null;
+    for (const entry of tabs.values()) {
+      for (const request of entry.pending.keys()) {
+        takeRequest(entry, request);
+        try {
+          entry.port.postMessage({ type: "cancel-replace", request });
+        } catch {
+          // A closing tab cannot continue the edit.
+        }
+      }
+    }
     retryNative();
   });
 }
@@ -77,19 +105,46 @@ function sendNative(message) {
   }
 }
 
+function takeRequest(entry, request) {
+  const pending = entry.pending.get(request);
+  if (pending) {
+    clearTimeout(pending.timer);
+    entry.pending.delete(request);
+  }
+  return pending;
+}
+
+function closeTab(entry, tab) {
+  if (entry.doc) sendNative({ type: "blur", tab, doc: entry.doc });
+  for (const request of entry.pending.keys()) {
+    const pending = takeRequest(entry, request);
+    if (pending.native === native) {
+      sendNative({ type: "replaced", id: pending.id, tab, ok: false, error: "changed" });
+    }
+  }
+}
+
 chrome.runtime.onConnect.addListener((port) => {
   const tab = port.sender?.tab?.id;
   if (port.name !== "emendo-docs" || tab === undefined || port.sender.frameId !== 0) return;
   const previous = tabs.get(tab);
-  if (previous?.doc) sendNative({ type: "blur", tab, doc: previous.doc });
-  previous?.port.disconnect();
-  const entry = { port, doc: null };
+  if (previous) {
+    closeTab(previous, tab);
+    previous.port.disconnect();
+  }
+  const entry = { port, doc: null, pending: new Map() };
   tabs.set(tab, entry);
   connectNative();
   port.onMessage.addListener((message) => {
     if (tabs.get(tab) !== entry) return;
     if (message?.type === "state") entry.doc = message.doc;
     else if (message?.type === "blur" && entry.doc === message.doc) entry.doc = null;
+    else if (message?.type === "replaced") {
+      const { id, ok, error, request } = message;
+      const pending = takeRequest(entry, request);
+      if (pending?.native === native && pending.id === id) sendNative({ type: "replaced", id, tab, ok, error });
+      return;
+    }
     else return;
     sendNative({ ...message, tab });
   });
@@ -97,7 +152,7 @@ chrome.runtime.onConnect.addListener((port) => {
     void chrome.runtime.lastError;
     if (tabs.get(tab) !== entry) return;
     tabs.delete(tab);
-    if (entry.doc) sendNative({ type: "blur", tab, doc: entry.doc });
+    closeTab(entry, tab);
     if (tabs.size) return;
     clearTimeout(retryTimer);
     retryTimer = undefined;

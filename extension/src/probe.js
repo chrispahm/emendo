@@ -10,9 +10,13 @@
   const HOOK = "emendo-docs-hook";
   const EDITOR = ".kix-appview-editor";
   const PARAGRAPH = 'svg g[role="paragraph"][data-section-type="body"]';
+  const SELECTION = ".kix-canvas-tile-selection svg rect";
+  const CARET = ".kix-cursor-caret";
   const INTERVAL = 150;
+  const CLICK_PAUSE = 600;
   const geometry = globalThis.emendoDocsGeometry;
   const { buildDocument, charPositions, paragraphsFromLines } = globalThis.emendoDocsDocument;
+  const { canLocateRange, offsetPosition, pointOffset, matchesCaret, selectionBoxes, matchesSelection, selectionRange, shiftCaret } = globalThis.emendoDocsApply;
   const measure = document.createElement("canvas").getContext("2d");
   /** data-emendo-canvas id → { pixelWidth, pixelHeight, runs } */
   const canvasRuns = new Map();
@@ -24,6 +28,14 @@
   let lastSent = -Infinity;
   let signature;
   let sentDoc;
+  let sentView;
+  let applying;
+  // The last click Docs saw (ours or the user's): two clicks within a few px
+  // and CLICK_PAUSE ms count as a double click and select the whole word.
+  let lastClick = null;
+  // The caret to put back after an apply, done after the reply so that the
+  // card does not wait for it; a following apply takes it over instead.
+  let pendingRestore = null;
   let seq = 0;
   let hidden = false;
   const observer = new MutationObserver(schedule);
@@ -108,11 +120,44 @@
   function blur() {
     if (sentDoc) post({ type: "blur", doc: sentDoc });
     sentDoc = undefined;
+    sentView = undefined;
     signature = undefined;
   }
 
-  function check() {
-    timer = undefined;
+  function focusedDoc() {
+    if (hidden || document.hidden || !document.hasFocus()) return null;
+    return location.pathname.match(/^\/document\/d\/([^/]+)/)?.[1];
+  }
+
+  function readDocument(annotated, canvas = []) {
+    const paragraphs = annotated.length ? annotated : paragraphsFromLines(canvas);
+    return buildDocument(paragraphs.map((paragraph) => paragraph.map(measuredRun)));
+  }
+
+  function selectionRects() {
+    return [...document.querySelectorAll(`${EDITOR} ${SELECTION}`)]
+      .map((node) => node.getBoundingClientRect())
+      .filter(({ height }) => height > 0)
+      .map(({ left, right, top, height }) => ({ left, right, top, height }));
+  }
+
+  function caretPoint() {
+    const rects = [...document.querySelectorAll(`${EDITOR} ${CARET}`)]
+      .map((node) => node.getBoundingClientRect())
+      .filter(({ height }) => height > 0);
+    if (rects.length !== 1) return null;
+    const { left, top, height } = rects[0];
+    return { x: left, y: top + height / 2 };
+  }
+
+  function viewSignature({ text, runs }) {
+    // The runs carry their positions, so a scroll that moves the text shows
+    // here. A bare scroll event does not count: one during the collapse is the
+    // likely reason the first live apply failed as "changed".
+    return JSON.stringify([text, runs, innerWidth, innerHeight]);
+  }
+
+  function publish(force = false) {
     const currentEditor = document.querySelector(EDITOR);
     if (editor !== currentEditor) {
       observer.disconnect();
@@ -123,22 +168,254 @@
     const found = annotated.flat();
     const canvas = found.length ? [] : fromCanvas();
     showMode(found.length ? found : canvas);
-    const doc = location.pathname.match(/^\/document\/d\/([^/]+)/)?.[1];
-    if (!doc || hidden || document.hidden || !document.hasFocus()) {
+    const doc = focusedDoc();
+    if (!doc) {
       blur();
       return;
     }
     if (!port) return;
     if (sentDoc && sentDoc !== doc) blur();
-    const paragraphs = found.length || (annotated.length && !canvas.length) ? annotated : paragraphsFromLines(canvas);
-    const { text, runs } = buildDocument(paragraphs.map((paragraph) => paragraph.map(measuredRun)));
+    const snapshot = readDocument(found.length || !canvas.length ? annotated : [], canvas);
+    const { text, runs } = snapshot;
     const viewport = { width: innerWidth, height: innerHeight };
-    const next = JSON.stringify([doc, text, runs, viewport]);
-    if (signature === next) return;
-    if (!post({ type: "state", doc, title: document.title, text, runs, viewport, seq: ++seq })) return;
+    const boxes = found.length ? selectionRects() : [];
+    const range = selectionRange(runs, boxes);
+    const selection = range && canLocateRange(text, range.start, range.end) ? range : null;
+    const point = found.length && !boxes.length ? caretPoint() : null;
+    const offset = point ? pointOffset(runs, point) : null;
+    const caret = offset !== null && canLocateRange(text, offset, offset) ? offset : null;
+    const layout = viewSignature(snapshot);
+    const next = JSON.stringify([selection, caret]);
+    if (!force && sentView?.layout === layout && signature === next) return;
+    // A view ID binds offsets to this rendering, even after a tab reload.
+    const view = sentView?.layout === layout ? sentView.id : crypto.randomUUID();
+    if (!post({ type: "state", doc, title: document.title, text, runs, viewport, seq: ++seq, view, selection, caret })) return;
     lastSent = performance.now();
     sentDoc = doc;
     signature = next;
+    sentView = { id: view, layout };
+  }
+
+  function check() {
+    timer = undefined;
+    if (!applying) publish();
+  }
+
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  /** How long a click at `point` must wait so that Docs does not take it for a double click. */
+  function doubleClickWait(point) {
+    if (!lastClick || Math.hypot(point.x - lastClick.x, point.y - lastClick.y) > 8) return 0;
+    return Math.max(0, CLICK_PAUSE - (performance.now() - lastClick.at));
+  }
+
+  function cancelRestore() {
+    clearTimeout(pendingRestore?.timer);
+    pendingRestore = null;
+  }
+
+  // The user's own clicks count for double clicks too, and any input of
+  // theirs means the caret is theirs again.
+  for (const type of ["pointerdown", "keydown"]) {
+    window.addEventListener(type, (event) => {
+      if (!event.isTrusted) return;
+      if (type === "pointerdown") lastClick = { x: event.clientX, y: event.clientY, at: performance.now() };
+      cancelRestore();
+    }, true);
+  }
+
+  function editableTarget() {
+    return document.querySelector(".docs-texteventtarget-iframe")
+      ?.contentDocument?.querySelector("[contenteditable=true]");
+  }
+
+  function clickTarget(point) {
+    if (!point) return null;
+    const target = document.elementFromPoint(point.x, point.y);
+    return target?.closest(EDITOR) ? target : null;
+  }
+
+  // Keep the synthetic events together in case Docs needs them from the page world.
+  function dispatchEdit(action, target, point, value) {
+    const options = { bubbles: true, cancelable: true };
+    if (action === "collapse") {
+      for (const type of ["keydown", "keyup"]) {
+        target.dispatchEvent(new KeyboardEvent(type, { ...options, key: "ArrowLeft", code: "ArrowLeft", keyCode: 37, which: 37 }));
+      }
+    } else if (action === "click") {
+      for (const type of ["mousedown", "mouseup", "click"]) {
+        target.dispatchEvent(new MouseEvent(type, {
+          ...options, view: window, clientX: point.x, clientY: point.y,
+          button: 0, buttons: type === "mousedown" ? 1 : 0, detail: 1, shiftKey: value,
+        }));
+      }
+      lastClick = { x: point.x, y: point.y, at: performance.now() };
+    } else if (action === "paste") {
+      const data = new DataTransfer();
+      data.setData("text/plain", value);
+      target.dispatchEvent(new ClipboardEvent("paste", { ...options, clipboardData: data }));
+    }
+  }
+
+  async function replace(message, connection, operation) {
+    // Which check refused, for the console (no text): the numbers follow the
+    // order of the checks below.
+    const fail = (check, code) => {
+      console.info(`[emendo] apply refused: ${code} (check ${check})`);
+      return code;
+    };
+    const { doc, start, end, expected, replacement, view, deadline } = message;
+    const snapshot = readDocument(fromAnnotated());
+    if (doc !== sentDoc || doc !== focusedDoc() || sentView?.id !== view) return fail(1, "changed");
+    if (!snapshot.runs.length) return fail(2, "offscreen");
+    const { text, runs } = snapshot;
+    const layout = viewSignature(snapshot);
+    if (sentView?.layout !== layout || !Number.isInteger(start) || !Number.isInteger(end)
+      || start < 0 || start > end || end > text.length || text.slice(start, end) !== expected) return fail(3, "changed");
+    if (!canLocateRange(text, start, end)) return fail(4, "selection");
+
+    const first = offsetPosition(runs, start);
+    const last = offsetPosition(runs, end, "end");
+    const insertion = start === end;
+    const boxes = insertion ? [] : selectionBoxes(runs, start, end);
+    if (!clickTarget(first) || (!insertion && !clickTarget(last)) || !boxes
+      || boxes.some((box) => !clickTarget({ x: box.left, y: box.top + box.height / 2 })
+        || !clickTarget({ x: box.right, y: box.top + box.height / 2 }))) return fail(5, "offscreen");
+    if (!Number.isFinite(deadline) || Date.now() >= deadline) return fail(6, "timeout");
+    if (expected === replacement) return null;
+    const editable = editableTarget();
+    if (!editable) return fail(7, "selection");
+
+    // While a restore is pending the caret still sits after the previous
+    // replacement; the caret to keep is the one that restore would set.
+    const oldPoint = pendingRestore ? null : caretPoint();
+    const oldCaret = pendingRestore && pendingRestore.doc === doc ? pendingRestore.offset
+      : oldPoint ? pointOffset(runs, oldPoint) : null;
+    cancelRestore();
+    const input = new AbortController();
+    let interrupted = false;
+    for (const target of [window, editable.ownerDocument]) {
+      for (const type of ["pointerdown", "keydown", "beforeinput"]) {
+        target.addEventListener(type, (event) => {
+          if (event.isTrusted) interrupted = true;
+        }, { capture: true, signal: input.signal });
+      }
+    }
+    const sameTarget = () => port === connection && sentDoc === doc && focusedDoc() === doc
+      && editableTarget() === editable;
+    const active = () => !interrupted && !operation.cancelled && sameTarget();
+    const unchanged = () => active() && layout === viewSignature(readDocument(fromAnnotated()));
+    try {
+      // Clicking an existing selection can start a drag, so collapse it
+      // first; a frame is enough for Docs to take the key.
+      dispatchEdit("collapse", editable);
+      await pause(Math.max(32, doubleClickWait(first)));
+      if (!unchanged()) return fail(8, "changed");
+      const firstTarget = clickTarget(first);
+      if (!firstTarget) return fail(9, "offscreen");
+      if (Date.now() >= deadline) return fail(10, "timeout");
+      dispatchEdit("click", firstTarget, first, false);
+      if (!insertion) {
+        // Only short ranges (a character or two) need this wait.
+        const wait = doubleClickWait(last);
+        if (wait) await pause(wait);
+        if (!unchanged()) return fail(11, "changed");
+        const lastTarget = clickTarget(last);
+        if (!lastTarget) return fail(12, "offscreen");
+        if (Date.now() >= deadline) return fail(13, "timeout");
+        dispatchEdit("click", lastTarget, last, true);
+      }
+      // Docs can paint the selection on the frame after the synthetic click.
+      await pause(32);
+      if (!unchanged()) return fail(14, "changed");
+      const actual = selectionRects();
+      const point = insertion ? caretPoint() : null;
+      const range = insertion ? null : selectionRange(runs, actual);
+      const verified = insertion
+        ? !actual.length && matchesCaret(runs, point, start)
+        : matchesSelection(actual, boxes) && range?.start === start && range.end === end;
+      if (!verified) {
+        dispatchEdit("collapse", editable);
+        return fail(15, "selection");
+      }
+      if (Date.now() >= deadline) return fail(16, "timeout");
+      dispatchEdit("paste", editable, null, replacement);
+
+      // Matching only the inserted slice would confirm any deletion before
+      // Docs had removed a single character.
+      const nextText = text.slice(0, start) + replacement + text.slice(end);
+      const until = Math.min(deadline, Date.now() + 1500);
+      let updated;
+      do {
+        if (!sameTarget() || operation.cancelled) return fail(17, "timeout");
+        updated = readDocument(fromAnnotated());
+        if (updated.text === nextText) break;
+        await pause(50);
+      } while (Date.now() < until);
+      if (updated.text !== nextText) return fail(18, "timeout");
+
+      const restore = shiftCaret(oldCaret, start, end, replacement.length);
+      if (restore !== null && restore !== start + replacement.length) {
+        pendingRestore = { doc, offset: restore, text: nextText };
+      }
+      return null;
+    } finally {
+      input.abort();
+    }
+  }
+
+  async function handleReplace(message, connection) {
+    const reply = (error) => {
+      if (port === connection) {
+        post({ type: "replaced", id: message.id, request: message.request, ok: !error, ...(error && { error }) });
+      }
+    };
+    if (applying) {
+      reply("busy");
+      return;
+    }
+    const operation = { request: message.request, cancelled: false };
+    applying = operation;
+    let error = "rejected";
+    try {
+      error = await replace(message, connection, operation);
+    } catch {
+      // Send a fixed code even if a DOM event constructor stops working.
+    } finally {
+      applying = undefined;
+    }
+    if (!error) {
+      // Improve's next fix must read the new text as soon as the reply arrives.
+      publish(true);
+    } else {
+      schedule();
+    }
+    reply(error);
+    if (!error) scheduleRestore(connection);
+  }
+
+  /** Puts the caret back where the user had it, once Docs takes a click there as a single click. */
+  function scheduleRestore(connection) {
+    const restore = pendingRestore;
+    if (!restore) return;
+    const run = () => {
+      if (pendingRestore !== restore) return;
+      pendingRestore = null;
+      if (applying || port !== connection || focusedDoc() !== restore.doc) return;
+      const current = readDocument(fromAnnotated());
+      const point = current.text === restore.text && canLocateRange(current.text, restore.offset, restore.offset)
+        ? offsetPosition(current.runs, restore.offset) : null;
+      const target = point && pointOffset(current.runs, point) === restore.offset && clickTarget(point);
+      if (!target) return;
+      const wait = doubleClickWait(point);
+      if (wait) {
+        pendingRestore = restore;
+        restore.timer = setTimeout(run, wait);
+        return;
+      }
+      dispatchEdit("click", target, point, false);
+    };
+    restore.timer = setTimeout(run, 0);
   }
 
   function schedule() {
@@ -150,9 +427,9 @@
     const current = chrome.runtime.connect({ name: "emendo-docs" });
     port = current;
     current.onMessage.addListener((message) => {
-      if (message?.type !== "resend") return;
-      signature = undefined;
-      schedule();
+      if (message?.type === "replace") void handleReplace(message, current);
+      if (message?.type === "cancel-replace" && applying?.request === message.request) applying.cancelled = true;
+      if (message?.type === "resend" && !applying) publish(true);
     });
     current.onDisconnect.addListener(() => {
       void chrome.runtime.lastError;

@@ -74,6 +74,7 @@ export async function openSelectionCard(hover) {
   overlay.anchor = hover;
   overlay.rw = {
     selection: { start: selection.start, end: selection.end, text: selection.text },
+    docsView: state.overlay.docsView,
     tab: rewriteModes().some((mode) => mode.id === defaultTab) ? defaultTab : IMPROVE,
     // Answers of the model: results key -> { status, text, error, requestId }.
     results: new Map(),
@@ -286,7 +287,8 @@ export function renderRewriteCard(card) {
   // The selection changed (or is gone): the card no longer fits it. While
   // fixes are applied it changes on purpose; the card closes after that, or
   // stays to show why applying failed.
-  if (!rw.applying && !rw.error && !sameSelection(state.overlay?.selection, rw.selection)) {
+  if (!rw.applying && !rw.error
+    && (state.overlay?.docsView !== rw.docsView || !sameSelection(state.overlay?.selection, rw.selection))) {
     if (overlay.expanded) closeSelectionCard();
     return;
   }
@@ -529,7 +531,7 @@ async function acceptRewrite() {
       if (steps.length) {
         // In one call: Word and Outlook on Windows write them at once, undone in one step.
         try {
-          await invoke("apply_fixes", { steps });
+          await invoke("apply_fixes", { steps, docsView: rw.docsView });
         } catch (error) {
           for (const identity of outcomes.applied) void emitTo("main", "issue-apply-failed", { identity, carried: outcomes.carried });
           throw error;
@@ -546,7 +548,7 @@ async function acceptRewrite() {
     } else {
       const { start, text } = rw.selection;
       // As a whole, undone in one step: on Windows not word by word.
-      await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text, whole: true });
+      await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text, whole: true, docsView: rw.docsView });
       void emitTo("main", "rewrite-accepted", { start, oldText: text, newText: view.text });
     }
   } catch (error) {
@@ -555,7 +557,7 @@ async function acceptRewrite() {
     rw.applying = false;
     rw.error = t("rewrite.apply_failed", { error: diagnosticError(error) });
     // What the card shows no longer matches the text: nothing to accept again.
-    rw.stale = !sameSelection(state.overlay?.selection, rw.selection);
+    rw.stale = state.overlay?.docsView !== rw.docsView || !sameSelection(state.overlay?.selection, rw.selection);
     // The error line makes the card taller: fit it even with the cursor inside.
     renderOverlayState();
     void fitExpandedCard({ force: true });
