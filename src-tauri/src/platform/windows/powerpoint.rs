@@ -202,6 +202,7 @@ pub fn snapshot(window: HWND, document: IDispatch, pid: i32) -> Option<(Slide, F
     let snapshot = FieldSnapshot {
         pid,
         window: root.0 as u64,
+        docs_view: None,
         role: "PowerPoint".into(),
         secure: false,
         own_process: false,

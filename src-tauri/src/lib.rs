@@ -20,6 +20,7 @@ macro_rules! log {
     }};
 }
 
+pub mod docs_bridge;
 mod i18n;
 mod platform;
 mod telemetry;
@@ -172,6 +173,10 @@ pub struct AppConfig {
     /// The tab the rewrite card opens with: "improve" or a mode id.
     #[serde(default = "default_action")]
     pub default_action: String,
+    /// Most characters of the field's text *Compose* sends along; `None`
+    /// follows the model's context window (see `compose_budget`), 0 sends none.
+    #[serde(default)]
+    pub compose_context: Option<u32>,
     /// Target language last chosen for modes with `{language}` (e.g.
     /// "en-US"); empty picks one from the selected text.
     #[serde(default)]
@@ -370,11 +375,15 @@ pub struct Shortcuts {
     /// like the rewrite card's *Improve*, without opening it.
     #[serde(default = "default_improve_shortcut")]
     pub improve: ShortcutSetting,
+    /// Opens the rewrite card at the selection on *Compose*: the selection
+    /// is a note of what to write, the rest of the field its context.
+    #[serde(default = "default_compose_shortcut")]
+    pub compose: ShortcutSetting,
 }
 
 impl Default for Shortcuts {
     fn default() -> Self {
-        Self { improve: default_improve_shortcut() }
+        Self { improve: default_improve_shortcut(), compose: default_compose_shortcut() }
     }
 }
 
@@ -385,13 +394,20 @@ fn default_improve_shortcut() -> ShortcutSetting {
     ShortcutSetting { keys: keys.into(), key: "E".into() }
 }
 
+/// ⌃⌥W on macOS ("write"), Ctrl+Alt+Shift+W on Windows (see above).
+fn default_compose_shortcut() -> ShortcutSetting {
+    let keys = if cfg!(target_os = "macos") { "Control+Alt+KeyW" } else { "Control+Alt+Shift+KeyW" };
+    ShortcutSetting { keys: keys.into(), key: "W".into() }
+}
+
 /// The shortcut actions, as `set_shortcut` and the `shortcut` event name them.
-const SHORTCUT_ACTIONS: [&str; 1] = ["improve"];
+const SHORTCUT_ACTIONS: [&str; 2] = ["improve", "compose"];
 
 impl Shortcuts {
     fn get(&self, action: &str) -> Option<&ShortcutSetting> {
         match action {
             "improve" => Some(&self.improve),
+            "compose" => Some(&self.compose),
             _ => None,
         }
     }
@@ -399,6 +415,7 @@ impl Shortcuts {
     fn get_mut(&mut self, action: &str) -> Option<&mut ShortcutSetting> {
         match action {
             "improve" => Some(&mut self.improve),
+            "compose" => Some(&mut self.compose),
             _ => None,
         }
     }
@@ -597,6 +614,7 @@ impl Default for AppConfig {
             wrong_suggestions: Vec::new(),
             disabled_rules: Vec::new(),
             learn_from_wrong: None,
+            compose_context: None,
         }
     }
 }
@@ -612,6 +630,9 @@ struct AppState {
     unsupported_params: Mutex<std::collections::HashSet<(String, String, &'static str)>>,
     /// Model found on the server when none is configured: (base URL, model).
     detected_model: Mutex<Option<(String, String)>>,
+    /// Context windows the servers reported, by (base URL, model), with when
+    /// they were asked (a local server may be restarted with another one).
+    context_windows: Mutex<std::collections::HashMap<(String, String), (std::time::Instant, Option<u32>)>>,
     /// What the language model's and LanguageTool's servers last answered.
     health: Mutex<Health>,
     /// Why a shortcut could not be registered, by action (another app has it).
@@ -904,6 +925,9 @@ fn contains(rect: &Rect, x: f64, y: f64, inset: f64) -> bool {
 struct UnderlineHover {
     key: String,
     rect: Rect,
+    /// The rewrite card's tab to open on (the compose shortcut), if not the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tab: Option<String>,
 }
 
 /// How long the cursor rests on an underline before its card opens.
@@ -950,6 +974,7 @@ fn start_hover_tracker(app: AppHandle) {
                     handle.map(|(_, selection)| UnderlineHover {
                         key: SELECTION_KEY.into(),
                         rect: selection,
+                        tab: None,
                     })
                 }
                 // Overlapping suggestions (a word inside a rewritten sentence):
@@ -968,6 +993,7 @@ fn start_hover_tracker(app: AppHandle) {
                             .map(|(_, rect)| *rect)
                             .reduce(|a, b| a.union(&b))
                             .unwrap_or_default(),
+                        tab: None,
                     }),
                 _ => None,
             };
@@ -1372,12 +1398,15 @@ fn set_overlay_keyable(app: &AppHandle, keyable: bool) {
     let Some(window) = app.get_webview_window("overlay") else {
         return;
     };
-    let Ok(ns_window) = native_window(&window) else {
-        return;
-    };
-    // Raw pointers are not Send; the window outlives the app's main loop.
-    let ns_window = ns_window as usize;
-    let _ = app.run_on_main_thread(move || platform::set_overlay_keyable(ns_window as *mut std::ffi::c_void, keyable));
+    // Look the native handle up on the main thread, not here: off the main
+    // thread `native_window` waits for the main thread to answer, and callers
+    // such as `follow_field` hold the overlay mutex that a command on the main
+    // thread (`show_overlay`) may be waiting for: a deadlock.
+    let _ = app.run_on_main_thread(move || {
+        if let Ok(native) = native_window(&window) {
+            platform::set_overlay_keyable(native, keyable);
+        }
+    });
 }
 
 #[tauri::command]
@@ -2150,6 +2179,196 @@ async fn resolve_model(state: &AppState, config: &AppConfig) -> Result<String, S
     Ok(model)
 }
 
+// ---------- Context window (for Compose) ----------
+
+/// Fields of a `/models` entry that give the context window in tokens, by
+/// server: vLLM and SGLang (`max_model_len`), OpenRouter and Together
+/// (`context_length`), Groq (`context_window`), Mistral and LM Studio
+/// (`max_context_length`), Anthropic (`max_input_tokens`), Gemini
+/// (`input_token_limit`). OpenAI and Ollama list none.
+const CONTEXT_FIELDS: [&str; 7] =
+    ["max_model_len", "context_length", "context_window", "max_context_length", "max_input_tokens", "input_token_limit", "inputTokenLimit"];
+
+/// A positive token count in `value`, as a number or a numeric string.
+fn token_count(value: Option<&serde_json::Value>) -> Option<u32> {
+    let value = value?;
+    let count = value.as_u64().or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))?;
+    u32::try_from(count).ok().filter(|count| *count > 0)
+}
+
+/// The context window a `/models` answer gives for `model` (or, with no
+/// model, for the first entry).
+fn listed_context_window(list: &serde_json::Value, model: &str) -> Option<u32> {
+    let entries = list.get("data").and_then(|data| data.as_array())?;
+    let entry = if model.is_empty() {
+        entries.first()?
+    } else {
+        // Gemini lists "models/gemini-…", the request names "gemini-…".
+        entries.iter().find(|entry| {
+            let id = entry.get("id").and_then(|id| id.as_str()).unwrap_or_default();
+            id == model || id.strip_prefix("models/") == Some(model)
+        })?
+    };
+    CONTEXT_FIELDS
+        .iter()
+        .find_map(|field| token_count(entry.get(field)))
+        .or_else(|| token_count(entry.pointer("/top_provider/context_length")))
+}
+
+/// The server's address without the OpenAI path (`/v1`, `/api/v1`), for
+/// the servers' own endpoints next to it.
+fn server_root(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    base.strip_suffix("/v1").unwrap_or(base).to_string()
+}
+
+/// Ollama's own size of a loaded model's context (`/api/ps`), which its
+/// OpenAI endpoint truncates the input to without a word.
+fn ollama_context_window(ps: &serde_json::Value, model: &str) -> Option<u32> {
+    let models = ps.get("models").and_then(|models| models.as_array())?;
+    let named = |entry: &&serde_json::Value| {
+        let name = entry.get("name").or_else(|| entry.get("model")).and_then(|name| name.as_str()).unwrap_or_default();
+        model.is_empty() || name == model || name.strip_suffix(":latest") == Some(model)
+    };
+    token_count(models.iter().find(named)?.get("context_length"))
+}
+
+/// GET `url` as JSON, with a short timeout: the context window is a hint.
+async fn get_json(client: &Client, provider: Provider, url: String, api_key: &str) -> Option<serde_json::Value> {
+    let request = authorize(client.get(url).timeout(std::time::Duration::from_secs(5)), provider, api_key);
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    response.json().await.ok()
+}
+
+/// The context window (tokens) the server reports for `model`: in its
+/// `/models` list, or where the server keeps it — llama.cpp's `/props`
+/// (the size it runs with), Ollama's `/api/ps` (of a loaded model), LM
+/// Studio's `/api/v0/models`. `None` when it reports none.
+async fn detect_context_window(client: &Client, provider: Provider, base_url: &str, api_key: &str, model: &str) -> Option<u32> {
+    let listed = get_json(client, provider, models_endpoint(base_url), api_key).await;
+    if let Some(tokens) = listed.as_ref().and_then(|list| listed_context_window(list, model)) {
+        return Some(tokens);
+    }
+    let root = server_root(base_url);
+    match provider {
+        Provider::Llamacpp | Provider::Custom => {
+            let props = get_json(client, provider, format!("{root}/props"), api_key).await?;
+            token_count(props.pointer("/default_generation_settings/n_ctx")).or_else(|| token_count(props.get("n_ctx")))
+        }
+        Provider::Ollama => {
+            let ps = get_json(client, provider, format!("{root}/api/ps"), api_key).await?;
+            ollama_context_window(&ps, model)
+        }
+        Provider::Lmstudio => {
+            let list = get_json(client, provider, format!("{root}/api/v0/models"), api_key).await?;
+            let entry = list.get("data")?.as_array()?.iter().find(|entry| entry.get("id").and_then(|id| id.as_str()) == Some(model))?;
+            token_count(entry.get("loaded_context_length")).or_else(|| token_count(entry.get("max_context_length")))
+        }
+        _ => None,
+    }
+}
+
+/// How long a reported context window is trusted before it is asked again.
+const CONTEXT_WINDOW_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The configured (or detected) model's context window, asked once per
+/// model and server and remembered for a while.
+async fn context_window(state: &AppState, config: &AppConfig) -> Option<u32> {
+    let model = resolve_model(state, config).await.ok()?;
+    let key = (config.base_url.clone(), model.clone());
+    if let Some((asked, tokens)) = state.context_windows.lock().ok()?.get(&key) {
+        if asked.elapsed() < CONTEXT_WINDOW_TTL {
+            return *tokens;
+        }
+    }
+    let tokens = detect_context_window(&state.client, config.provider, &config.base_url, &config.api_key, &model).await;
+    log!("[emendo] context-window model={model} tokens={tokens:?}");
+    state.context_windows.lock().ok()?.insert(key, (std::time::Instant::now(), tokens));
+    tokens
+}
+
+/// The context window assumed when the server reports none: cloud models
+/// have 128k tokens or more; a local server is often started with 8k.
+fn assumed_context_window(provider: Provider) -> u32 {
+    match provider {
+        Provider::Openai | Provider::Anthropic | Provider::Gemini | Provider::Mistral | Provider::Openrouter => 128_000,
+        _ => 8_192,
+    }
+}
+
+/// Characters per token for the budget: German prose has ~3.5–4, quoted
+/// mail with names, numbers and ">" less. Low, so the context fits.
+const CHARS_PER_TOKEN: u32 = 3;
+/// Most characters sent along even with a huge window (the field's text
+/// is rarely longer; a longer one costs time).
+const COMPOSE_CONTEXT_MAX: u32 = 1_000_000;
+
+/// How much of the field *Compose* may send, and what that rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ComposeBudget {
+    /// Most characters of context.
+    chars: u32,
+    /// Most tokens of the answer.
+    max_tokens: u32,
+    /// The context window the server reported, if it did.
+    reported: Option<u32>,
+    /// The context window the budget rests on (reported or assumed).
+    window: u32,
+    /// The user set the characters in the settings.
+    manual: bool,
+}
+
+/// The budget for a note of `note_chars` with a model of `window` tokens:
+/// the answer gets a quarter of the window (at most 4096 tokens), the
+/// instructions and the note theirs, the context the rest.
+fn compose_budget(window: u32, reported: Option<u32>, manual: Option<u32>, note_chars: u32) -> ComposeBudget {
+    let max_tokens = (window / 4).clamp(256, 4096);
+    let overhead = 600 + note_chars / CHARS_PER_TOKEN;
+    let context = window.saturating_sub(max_tokens + overhead).saturating_mul(CHARS_PER_TOKEN).min(COMPOSE_CONTEXT_MAX);
+    ComposeBudget { chars: manual.unwrap_or(context), max_tokens, reported, window, manual: manual.is_some() }
+}
+
+async fn compose_budget_for(state: &AppState, config: &AppConfig, note_chars: u32) -> ComposeBudget {
+    let reported = context_window(state, config).await;
+    let window = reported.unwrap_or_else(|| assumed_context_window(config.provider));
+    compose_budget(window, reported, config.compose_context, note_chars)
+}
+
+/// The budget of Compose with the saved settings, for a note of `note_chars`.
+#[tauri::command]
+async fn get_compose_budget(state: State<'_, AppState>, note_chars: u32) -> Result<ComposeBudget, String> {
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    Ok(compose_budget_for(&state, &config, note_chars).await)
+}
+
+/// The automatic budget for a server and model in the settings form (not
+/// saved yet): asked anew, so a changed server setting shows.
+#[tauri::command]
+async fn preview_compose_budget(
+    state: State<'_, AppState>,
+    provider: Provider,
+    base_url: String,
+    api_key: String,
+    model: String,
+) -> Result<ComposeBudget, String> {
+    let mut model = model.trim().to_string();
+    if model.is_empty() && !provider.dialect().model_required {
+        model = fetch_models(&state.client, provider, &base_url, &api_key).await.ok().and_then(|models| models.into_iter().next()).unwrap_or_default();
+    }
+    let reported = detect_context_window(&state.client, provider, &base_url, &api_key, &model).await;
+    if !model.is_empty() {
+        if let Ok(mut windows) = state.context_windows.lock() {
+            windows.insert((base_url.clone(), model), (std::time::Instant::now(), reported));
+        }
+    }
+    let window = reported.unwrap_or_else(|| assumed_context_window(provider));
+    Ok(compose_budget(window, reported, None, 0))
+}
+
 /// JSON schema for the issue list. Constraining the output (vLLM / SGLang
 /// "guided decoding") keeps answers compact and always parseable; explanations
 /// are not part of it — they are fetched on demand (`explain_issues`), which
@@ -2875,35 +3094,115 @@ async fn rewrite_text(
     if text.trim().is_empty() {
         return Ok(text);
     }
+    log!("[emendo] rewrite chars={} request={request_id}", text.chars().count());
+    let message = rewrite_message(&text, &instruction);
+    // A translation can be longer than the text; tokens are fewer than chars.
+    let max_tokens = (256 + 2 * text.chars().count() as u32).min(8192);
+    stream_rewrite(&app, &state, request_id, fresh, REWRITE_SYSTEM, message, &text, max_tokens, "rewrite").await
+}
+
+/// System prompt of *Compose*: the selection is a note of what to write, the
+/// field's text around it the context.
+const COMPOSE_SYSTEM: &str = "You are a writing assistant inside the user's text field: an email, a chat message or a document. \
+The user wrote a note into the text and selected it: an instruction or a rough draft of what should stand there \
+(for example \"reply briefly: Tuesday works, ask for the agenda\" or a few bullet points). \
+Write the text that replaces the note, ready to send or keep. \
+Use the rest of the field as context: in an email the message being replied to (often quoted below), who wrote it, \
+names, dates and what was asked. Take facts only from the note and the context; do not invent commitments, numbers or dates. \
+Fit the text into its place: no greeting or sign-off that the text around the note already has, no subject line, \
+do not repeat the quoted message. Match the register of the conversation (formal or informal address). \
+Write in the language of the conversation around the note; with no context, in the note's language; \
+if the note names a language, in that one. \
+Answer with the new text only: no preamble, no explanation, no quotation marks around it, no markdown.";
+
+/// Where the note stands in the context given to the model.
+const COMPOSE_MARKER: &str = "[[NOTE]]";
+
+/// The message of a compose request: the note, then the field's text with
+/// the note's place marked (the overlay puts `COMPOSE_MARKER` there).
+fn compose_message(note: &str, context: Option<&str>) -> String {
+    let lines = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n");
+    let note = lines(note.trim());
+    match context.map(str::trim).filter(|context| !context.is_empty() && context.trim() != COMPOSE_MARKER) {
+        Some(context) => format!(
+            "Note (what to write):\n{note}\n\nText of the field, the note's place marked as {COMPOSE_MARKER}:\n{}",
+            lines(context)
+        ),
+        None => format!("Note (what to write):\n{note}\n\nThe field holds no other text."),
+    }
+}
+
+/// *Compose*: writes the text a `note` (the selection) asks for, with
+/// `context` (the field's text, the note's place marked) to go by. Streamed
+/// and cancelled like `rewrite_text`.
+#[tauri::command]
+async fn compose_text(
+    note: String,
+    context: Option<String>,
+    request_id: u64,
+    fresh: Option<bool>,
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    if note.trim().is_empty() {
+        return Ok(note);
+    }
+    let message = compose_message(&note, context.as_deref());
+    let config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
+    let budget = compose_budget_for(&state, &config, note.chars().count() as u32).await;
+    log!(
+        "[emendo] compose chars={} context={} budget={} window={} reported={} manual={} request={request_id}",
+        note.chars().count(),
+        context.as_deref().map_or(0, |context| context.chars().count()),
+        budget.chars,
+        budget.window,
+        budget.reported.is_some(),
+        budget.manual
+    );
+    stream_rewrite(&app, &state, request_id, fresh, COMPOSE_SYSTEM, message, &note, budget.max_tokens, "compose").await
+}
+
+/// Asks the model for a rewrite or a composed text and streams it to the
+/// overlay (`rewrite-partial`). `input` is what quotation marks the model
+/// adds are judged against (see `clean_rewrite`).
+#[allow(clippy::too_many_arguments)]
+async fn stream_rewrite(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+    request_id: u64,
+    fresh: Option<bool>,
+    system: &str,
+    message: String,
+    input: &str,
+    max_tokens: u32,
+    label: &str,
+) -> Result<String, String> {
     let mut config = state.config.lock().map_err(|_| "config mutex poisoned")?.clone();
     if fresh.unwrap_or(false) {
         config.temperature = config.temperature.max(0.7);
     }
-    log!("[emendo] rewrite chars={} request={request_id}", text.chars().count());
     let (abort, registration) = futures_util::future::AbortHandle::new_pair();
     state.requests.lock().map_err(|_| "request mutex poisoned")?.insert(request_id, abort);
     let on_partial = |content: &str| {
-        let partial = PartialRewrite { request_id, text: clean_rewrite(content, &text) };
+        let partial = PartialRewrite { request_id, text: clean_rewrite(content, input) };
         let _ = app.emit_to("overlay", "rewrite-partial", partial);
     };
-    let message = dated(rewrite_message(&text, &instruction), now_for_model().as_deref());
-    // A translation can be longer than the text; tokens are fewer than chars.
-    let max_tokens = (256 + 2 * text.chars().count() as u32).min(8192);
+    let message = dated(message, now_for_model().as_deref());
     let started = std::time::Instant::now();
-    let request = chat_json(&state, &config, REWRITE_SYSTEM, &message, serde_json::Value::Null, max_tokens, Some(&on_partial));
+    let request = chat_json(state, &config, system, &message, serde_json::Value::Null, max_tokens, Some(&on_partial));
     let result = futures_util::future::Abortable::new(request, registration).await;
     if let Ok(mut requests) = state.requests.lock() {
         requests.remove(&request_id);
     }
     let ms = started.elapsed().as_millis() as u64;
     match result {
-        Ok(Ok(content)) => Ok(clean_rewrite(&content, &text)),
+        Ok(Ok(content)) => Ok(clean_rewrite(&content, input)),
         Ok(Err(error)) => {
-            report_failure("rewrite-request", None, &error, ms);
+            report_failure(&format!("{label}-request"), None, &error, ms);
             Err(error)
         }
         Err(_) => {
-            log!("[emendo] rewrite-cancelled request={request_id}");
+            log!("[emendo] {label}-cancelled request={request_id}");
             Err("cancelled".into())
         }
     }
@@ -3557,9 +3856,9 @@ fn parse_analysis(content: &str) -> Result<Analysis, String> {
     })
 }
 
-/// Applies one suggestion (or a rewrite). Windows: off the main thread, so
-/// Emendo's windows stay responsive while a slow app (Outlook) takes it.
-#[cfg(windows)]
+/// Applies one suggestion (or a rewrite) off the main thread when the
+/// adapter may have to wait for Google Docs or Outlook.
+#[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
 async fn apply_fix(
     segment_start: usize,
@@ -3568,13 +3867,14 @@ async fn apply_fix(
     end: usize,
     replacement: String,
     whole: Option<bool>,
+    docs_view: Option<String>,
 ) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || apply_fix_now(segment_start, segment_text, start, end, replacement, whole))
+    tauri::async_runtime::spawn_blocking(move || apply_fix_now(segment_start, segment_text, start, end, replacement, whole, docs_view.as_deref()))
         .await
         .map_err(|e| e.to_string())?
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[tauri::command]
 fn apply_fix(
     segment_start: usize,
@@ -3584,7 +3884,7 @@ fn apply_fix(
     replacement: String,
     whole: Option<bool>,
 ) -> Result<(), String> {
-    apply_fix_now(segment_start, segment_text, start, end, replacement, whole)
+    apply_fix_now(segment_start, segment_text, start, end, replacement, whole, None)
 }
 
 fn apply_fix_now(
@@ -3594,10 +3894,21 @@ fn apply_fix_now(
     end: usize,
     replacement: String,
     whole: Option<bool>,
+    docs_view: Option<&str>,
 ) -> Result<(), String> {
     let started = std::time::Instant::now();
     // `whole`: a rewrite, which replaces the selection in one step.
-    let result = platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false));
+    #[cfg(any(target_os = "macos", windows))]
+    let result = if docs_view.is_some() {
+        platform::replace_range_for_view(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false), docs_view)
+    } else {
+        platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false))
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let result = {
+        let _ = docs_view;
+        platform::replace_range(segment_start, &segment_text, start, end, &replacement, whole.unwrap_or(false))
+    };
     log!(
         "[emendo] apply-fix ok={} after {:?}{}",
         result.is_ok(),
@@ -3613,21 +3924,31 @@ fn apply_fix_now(
 /// The suggestions of a selection (`steps` of `fixPlan` in rewrite.js), in
 /// one call: Word and Outlook on Windows write them at once, as one undo
 /// step; elsewhere they are applied one by one, as `apply_fix` does.
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", windows))]
 #[tauri::command]
-async fn apply_fixes(steps: Vec<platform::Fix>) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || apply_fixes_now(steps)).await.map_err(|e| e.to_string())?
+async fn apply_fixes(steps: Vec<platform::Fix>, docs_view: Option<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || apply_fixes_now(steps, docs_view.as_deref())).await.map_err(|e| e.to_string())?
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(target_os = "macos", windows)))]
 #[tauri::command]
 fn apply_fixes(steps: Vec<platform::Fix>) -> Result<(), String> {
-    apply_fixes_now(steps)
+    apply_fixes_now(steps, None)
 }
 
-fn apply_fixes_now(steps: Vec<platform::Fix>) -> Result<(), String> {
+fn apply_fixes_now(steps: Vec<platform::Fix>, docs_view: Option<&str>) -> Result<(), String> {
     let started = std::time::Instant::now();
-    let result = platform::replace_fixes(&steps);
+    #[cfg(any(target_os = "macos", windows))]
+    let result = if docs_view.is_some() {
+        platform::replace_fixes_for_view(&steps, docs_view)
+    } else {
+        platform::replace_fixes(&steps)
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let result = {
+        let _ = docs_view;
+        platform::replace_fixes(&steps)
+    };
     log!(
         "[emendo] apply-fixes count={} ok={} after {:?}{}",
         steps.len(),
@@ -3935,6 +4256,16 @@ fn on_shortcut(app: &AppHandle, pressed: &tauri_plugin_global_shortcut::Shortcut
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         while platform::modifiers_held() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Compose opens the card at the selection: anchored to it as when
+        // the handle is hovered. Without a selection the main window says so.
+        if action == "compose" {
+            let selection = app.state::<AppState>().underlines.lock().ok().and_then(|underlines| underlines.handle.map(|(_, rect)| rect));
+            if let Some(rect) = selection {
+                let hover = UnderlineHover { key: SELECTION_KEY.into(), rect, tab: Some("compose".into()) };
+                let _ = app.emit_to("overlay", "underline-hover", &hover);
+                return;
+            }
         }
         let _ = app.emit_to("main", "shortcut", action);
     });
@@ -4500,6 +4831,7 @@ pub fn run() {
             overlay: Mutex::new(OverlayLayout::default()),
             underlines: Mutex::new(Underlines::default()),
             detected_model: Mutex::new(None),
+            context_windows: Mutex::new(std::collections::HashMap::new()),
             requests: Mutex::new(std::collections::HashMap::new()),
             unsupported_params: Mutex::new(std::collections::HashSet::new()),
             health: Mutex::new(Health::default()),
@@ -4548,6 +4880,9 @@ pub fn run() {
             set_overlay_focus,
             copy_text,
             rewrite_text,
+            compose_text,
+            get_compose_budget,
+            preview_compose_budget,
             update_rewrite_settings,
             set_document_state,
             notify,
@@ -4718,6 +5053,7 @@ pub fn run() {
             }
             let handle = app.handle().clone();
             let app_handle = app.handle().clone();
+            docs_bridge::start();
             platform::start_monitor(
                 app.handle().clone(),
                 move |field| {
@@ -5609,6 +5945,67 @@ mod tests {
         assert_eq!(dated("Text:\nx".into(), None), "Text:\nx");
         let now = now_for_model().expect("local time");
         assert!(now.contains(" 20") && now.contains(", ") && now.contains(':'), "{now}");
+    }
+
+    #[test]
+    fn context_window_is_read_from_the_model_lists_of_several_servers() {
+        let list = |entry: serde_json::Value| serde_json::json!({ "object": "list", "data": [{ "id": "other", "max_model_len": 1 }, entry] });
+        let vllm = list(serde_json::json!({ "id": "gemma", "max_model_len": 32768 }));
+        assert_eq!(listed_context_window(&vllm, "gemma"), Some(32768));
+        let openrouter = list(serde_json::json!({ "id": "x/y", "context_length": "131072" }));
+        assert_eq!(listed_context_window(&openrouter, "x/y"), Some(131072));
+        let nested = list(serde_json::json!({ "id": "x/z", "top_provider": { "context_length": 64000 } }));
+        assert_eq!(listed_context_window(&nested, "x/z"), Some(64000));
+        let gemini = list(serde_json::json!({ "id": "models/gemini-2.5-pro", "inputTokenLimit": 1048576 }));
+        assert_eq!(listed_context_window(&gemini, "gemini-2.5-pro"), Some(1048576));
+        // OpenAI lists none; an unknown model has none.
+        assert_eq!(listed_context_window(&list(serde_json::json!({ "id": "gpt-5", "owned_by": "openai" })), "gpt-5"), None);
+        assert_eq!(listed_context_window(&vllm, "missing"), None);
+        // Without a model: the first entry (a server with one model).
+        assert_eq!(listed_context_window(&vllm, ""), Some(1));
+    }
+
+    #[test]
+    fn ollama_context_window_comes_from_the_loaded_model() {
+        let ps = serde_json::json!({ "models": [{ "name": "gemma3:12b", "context_length": 8192 }, { "name": "llama3.1:latest", "context_length": 4096 }] });
+        assert_eq!(ollama_context_window(&ps, "gemma3:12b"), Some(8192));
+        assert_eq!(ollama_context_window(&ps, "llama3.1"), Some(4096));
+        assert_eq!(ollama_context_window(&ps, "qwen3"), None);
+        assert_eq!(server_root("http://localhost:11434/v1/"), "http://localhost:11434");
+    }
+
+    #[test]
+    fn compose_budget_leaves_room_for_the_answer_and_the_note() {
+        let small = compose_budget(8192, None, None, 300);
+        assert_eq!(small.max_tokens, 2048);
+        assert_eq!(small.chars, (8192 - 2048 - 700) * 3);
+        let large = compose_budget(128_000, Some(128_000), None, 0);
+        assert_eq!(large.max_tokens, 4096);
+        assert_eq!(large.chars, (128_000 - 4096 - 600) * 3);
+        assert_eq!(compose_budget(10_000_000, None, None, 0).chars, COMPOSE_CONTEXT_MAX);
+        // A tiny window leaves nothing for context rather than overflowing.
+        assert_eq!(compose_budget(512, None, None, 3000).chars, 0);
+        let manual = compose_budget(8192, None, Some(50_000), 0);
+        assert!(manual.manual);
+        assert_eq!(manual.chars, 50_000);
+    }
+
+    #[test]
+    fn compose_message_gives_the_note_and_the_context_with_its_place() {
+        let message = compose_message("  kurz zusagen\r", Some("Hallo Vera,\r\r[[NOTE]]\r\r> Passt Dienstag?"));
+        assert!(message.starts_with("Note (what to write):\nkurz zusagen\n\n"));
+        assert!(message.ends_with("Hallo Vera,\n\n[[NOTE]]\n\n> Passt Dienstag?"));
+        for empty in [None, Some(""), Some(" [[NOTE]]\n")] {
+            assert!(compose_message("schreib was", empty).ends_with("The field holds no other text."));
+        }
+    }
+
+    #[test]
+    fn old_settings_files_get_the_compose_shortcut() {
+        let shortcuts: Shortcuts = serde_json::from_str(r#"{"improve":{"keys":"Control+Alt+KeyI","key":"I"}}"#).unwrap();
+        assert_eq!(shortcuts.improve.key, "I");
+        assert_eq!(shortcuts.compose, default_compose_shortcut());
+        assert!(shortcuts.compose.keys.parse::<tauri_plugin_global_shortcut::Shortcut>().is_ok());
     }
 
     #[test]

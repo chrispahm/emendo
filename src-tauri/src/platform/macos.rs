@@ -17,6 +17,7 @@ use core_foundation::{
     dictionary::{CFDictionary, CFDictionaryRef},
     number::CFNumber,
     string::{CFString, CFStringGetCharacters, CFStringGetLength, CFStringRef},
+    url::CFURL,
 };
 use objc2::{
     msg_send,
@@ -25,6 +26,7 @@ use objc2::{
 };
 use tauri::{AppHandle, Emitter};
 
+use crate::docs_bridge::{self, DocsDocument, DocsKey};
 use crate::i18n::{t, tf};
 
 use super::apps::{app_status, is_blocked};
@@ -125,6 +127,7 @@ extern "C" {
         settable: *mut u8,
     ) -> AXError;
     fn AXTextMarkerRangeCopyStartMarker(range: CFTypeRef) -> CFTypeRef;
+    fn AXUIElementPerformAction(element: AXUIElementRef, action: CFStringRef) -> AXError;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -150,6 +153,7 @@ extern "C" {
     fn CGEventCreateKeyboardEvent(source: CFTypeRef, keycode: u16, key_down: bool) -> CFTypeRef;
     fn CGEventKeyboardSetUnicodeString(event: CFTypeRef, length: usize, string: *const u16);
     fn CGEventPostToPid(pid: i32, event: CFTypeRef);
+    fn CGEventSetFlags(event: CFTypeRef, flags: u64);
     fn CGEventTapCreate(
         tap: u32,
         place: u32,
@@ -696,6 +700,91 @@ fn target() -> MutexGuard<'static, Option<AxElement>> {
     TARGET.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+// Docs ranges belong to the annotated page, so AX text editing must never
+// fall back to the hidden input or to a previously focused AX text field.
+struct DocsTarget {
+    key: DocsKey,
+    web_area: AxElement,
+}
+
+impl DocsTarget {
+    fn current(&self) -> Option<(DocsDocument, Rect)> {
+        let doc = docs_bridge::focused_document().filter(|doc| doc.key == self.key)?;
+        Some((doc, self.web_area.rect()?))
+    }
+}
+
+static DOCS_TARGET: Mutex<Option<DocsTarget>> = Mutex::new(None);
+
+fn docs_target() -> MutexGuard<'static, Option<DocsTarget>> {
+    DOCS_TARGET.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(crate) fn replace_fixes_for_view(fixes: &[super::Fix], view: Option<&str>) -> Result<(), String> {
+    let key = docs_target().as_ref().map(|target| target.key.clone());
+    docs_bridge::check_view(key.is_some(), view)?;
+    if let Some(key) = &key {
+        return docs_bridge::replace_fixes_for_view(key, fixes, view);
+    }
+    fixes.iter().try_for_each(|fix| {
+        replace_range_for_view(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false, Some(""))
+    })
+}
+
+fn is_firefox(bundle: &str) -> bool {
+    matches!(bundle, "org.mozilla.firefox" | "org.mozilla.firefoxdeveloperedition" | "org.mozilla.nightly")
+}
+
+fn docs_snapshot(
+    element: &AxElement,
+    front_pid: Option<i32>,
+    doc: DocsDocument,
+    bundle: &str,
+) -> Option<(FieldSnapshot, DocsTarget, (u64, [i64; 4]))> {
+    let pid = element.pid()?;
+    if front_pid != Some(pid) {
+        return None;
+    }
+    let firefox = is_firefox(bundle);
+    if !firefox && !matches!(
+        bundle,
+        "com.google.Chrome" | "com.google.Chrome.beta" | "com.google.Chrome.canary"
+            | "org.chromium.Chromium" | "com.microsoft.edgemac" | "com.brave.Browser"
+    ) {
+        return None;
+    }
+
+    // Both browsers expose the iframe and the page as web areas. Firefox
+    // can also report the web area itself while the iframe takes focus.
+    let mut web_area = (firefox && element.string("AXRole").as_deref() == Some("AXWebArea"))
+        .then(|| AxElement(unsafe { CFRetain(element.0) }));
+    let mut ancestor = element.child("AXParent");
+    while let Some(current) = ancestor {
+        let role = current.string("AXRole");
+        if role.as_deref() == Some("AXWindow") {
+            break;
+        }
+        ancestor = current.child("AXParent").filter(|parent| !parent.is_same(&current));
+        if role.as_deref() == Some("AXWebArea") {
+            web_area = Some(current);
+        }
+    }
+    let web_area = web_area?;
+    let url = web_area.string("AXURL").or_else(|| {
+        web_area.value("AXURL")?.downcast::<CFURL>().map(|url| url.get_string().to_string())
+    });
+    // Blur and the AX focus change come through different channels.
+    if !docs_bridge::matches_url(url.as_deref(), &doc.key.doc) {
+        return None;
+    }
+    let web = web_area.rect()?;
+    let mut field = docs_bridge::snapshot(&doc, &web, pid);
+    if let Some(offset) = field.selection.map(|range| range.start).or(field.caret) {
+        field.paragraph = field.text.as_deref().map(|text| paragraph_around(text, 0, offset));
+    }
+    Some((field, DocsTarget { key: doc.key, web_area }, (doc.layout_version, rounded(&web))))
+}
+
 /// Process of the remembered element, readable without waiting for the
 /// `TARGET` lock (held during slow AX calls into a busy app).
 static TARGET_PID: AtomicI32 = AtomicI32::new(0);
@@ -1200,6 +1289,178 @@ fn type_text(pid: i32, text: &str) {
     post(0, &chunk);
 }
 
+/// Replacements at least this long are pasted rather than typed: Mail
+/// applied some of the ~90 events of a typed 1,400-character reply out of
+/// order, scrambling it. A paste is one step, also for undo.
+const PASTE_MIN_CHARS: usize = 120;
+
+/// An NSString for `string` (CFString is toll-free bridged).
+fn cf_as_ns(string: &CFString) -> &AnyObject {
+    unsafe { &*(string.as_concrete_TypeRef() as *const AnyObject) }
+}
+
+fn general_pasteboard() -> Option<objc2::rc::Retained<AnyObject>> {
+    let class = AnyClass::get(c"NSPasteboard")?;
+    unsafe { msg_send![class, generalPasteboard] }
+}
+
+/// What the general pasteboard held: each item's data for each of its types.
+struct SavedPasteboard {
+    items: Vec<Vec<(objc2::rc::Retained<AnyObject>, objc2::rc::Retained<AnyObject>)>>,
+    /// The pasteboard's change count once our text was on it.
+    change_count: isize,
+}
+
+fn save_pasteboard(pasteboard: &AnyObject) -> SavedPasteboard {
+    use objc2::rc::Retained;
+    let mut saved = Vec::new();
+    unsafe {
+        let items: Option<Retained<AnyObject>> = msg_send![pasteboard, pasteboardItems];
+        if let Some(items) = items {
+            let count: usize = msg_send![&*items, count];
+            for index in 0..count {
+                let item: Retained<AnyObject> = msg_send![&*items, objectAtIndex: index];
+                let types: Option<Retained<AnyObject>> = msg_send![&*item, types];
+                let Some(types) = types else { continue };
+                let type_count: usize = msg_send![&*types, count];
+                let mut entries = Vec::new();
+                for type_index in 0..type_count {
+                    let kind: Retained<AnyObject> = msg_send![&*types, objectAtIndex: type_index];
+                    let data: Option<Retained<AnyObject>> = msg_send![&*item, dataForType: &*kind];
+                    if let Some(data) = data {
+                        entries.push((kind, data));
+                    }
+                }
+                saved.push(entries);
+            }
+        }
+    }
+    SavedPasteboard { items: saved, change_count: 0 }
+}
+
+/// Puts `saved` back, unless something else was copied meanwhile (the
+/// change count moved on): that is the user's now.
+fn restore_pasteboard(pasteboard: &AnyObject, saved: SavedPasteboard) {
+    use objc2::rc::Retained;
+    let (Some(item_class), Some(array_class)) = (AnyClass::get(c"NSPasteboardItem"), AnyClass::get(c"NSMutableArray")) else {
+        return;
+    };
+    unsafe {
+        let now: isize = msg_send![pasteboard, changeCount];
+        if now != saved.change_count {
+            log!("[emendo] paste: the pasteboard changed meanwhile, not restored");
+            return;
+        }
+        let _: isize = msg_send![pasteboard, clearContents];
+        if saved.items.is_empty() {
+            return;
+        }
+        let objects: Retained<AnyObject> = msg_send![array_class, array];
+        for entries in &saved.items {
+            let item: Retained<AnyObject> = msg_send![item_class, new];
+            for (kind, data) in entries {
+                let _: Bool = msg_send![&*item, setData: &**data, forType: &**kind];
+            }
+            let _: () = msg_send![&*objects, addObject: &*item];
+        }
+        let _: Bool = msg_send![pasteboard, writeObjects: &*objects];
+    }
+}
+
+/// The items of a menu-bar menu or menu (their `AXChildren`).
+fn ax_children(element: &AxElement) -> Vec<AxElement> {
+    element
+        .value("AXChildren")
+        .and_then(|children| children.downcast::<CFArray>())
+        .map(|children| children.iter().map(|child| AxElement(unsafe { CFRetain(*child) })).collect())
+        .unwrap_or_default()
+}
+
+/// Presses the app's own Paste menu item (⌘V with no other modifier, found
+/// by its shortcut, so in any language and keyboard layout). Mail ignored a
+/// ⌘V sent as a key event; the menu item is what ⌘V would choose anyway.
+/// Whether the item was found and pressed.
+fn press_paste_menu(pid: i32) -> bool {
+    let app = AxElement(unsafe { AXUIElementCreateApplication(pid) });
+    let Some(menu_bar) = app.child("AXMenuBar") else { return false };
+    let is_paste = |item: &AxElement| {
+        let key = item.string("AXMenuItemCmdChar").unwrap_or_default();
+        let modifiers = item
+            .value("AXMenuItemCmdModifiers")
+            .and_then(|value| value.downcast::<CFNumber>())
+            .and_then(|number| number.to_i64());
+        // Modifiers 0: ⌘ alone (⌥⇧⌘V is "Paste and Match Style"). Not
+        // asked: AXEnabled, which stays at its last validation (TextEdit
+        // reported Paste disabled while text was selected); the app
+        // validates the item when it is pressed.
+        key.eq_ignore_ascii_case("v") && modifiers == Some(0)
+    };
+    for title in ax_children(&menu_bar) {
+        for menu in ax_children(&title) {
+            if let Some(item) = ax_children(&menu).into_iter().find(is_paste) {
+                let action = CFString::from_static_string("AXPress");
+                let error = unsafe { AXUIElementPerformAction(item.0, action.as_concrete_TypeRef()) };
+                log!("[emendo] paste: menu item pressed error={error}");
+                return error == K_AX_ERROR_SUCCESS;
+            }
+        }
+    }
+    log!("[emendo] paste: no Paste menu item");
+    false
+}
+
+/// Puts `text` on the general pasteboard, marked transient and concealed
+/// (nspasteboard.org: clipboard managers do not record it), and pastes it
+/// into the app with `pid` (⌘V). Returns what the pasteboard held before,
+/// to restore once the text arrived; `None` (nothing changed) when the
+/// pasteboard is not available.
+fn paste_text(pid: i32, text: &str) -> Option<SavedPasteboard> {
+    use objc2::rc::Retained;
+    const V_KEY: u16 = 9;
+    const COMMAND_FLAG: u64 = 0x0010_0000;
+    let pasteboard = general_pasteboard()?;
+    let item_class = AnyClass::get(c"NSPasteboardItem")?;
+    let array_class = AnyClass::get(c"NSMutableArray")?;
+    let data_class = AnyClass::get(c"NSData")?;
+    let mut saved = save_pasteboard(&pasteboard);
+    unsafe {
+        let item: Retained<AnyObject> = msg_send![item_class, new];
+        let string = CFString::new(text);
+        let plain = CFString::from_static_string("public.utf8-plain-text");
+        let _: Bool = msg_send![&*item, setString: cf_as_ns(&string), forType: cf_as_ns(&plain)];
+        let empty: Retained<AnyObject> = msg_send![data_class, data];
+        for marker in ["org.nspasteboard.TransientType", "org.nspasteboard.ConcealedType", "org.nspasteboard.AutoGeneratedType"] {
+            let marker = CFString::new(marker);
+            let _: Bool = msg_send![&*item, setData: &*empty, forType: cf_as_ns(&marker)];
+        }
+        let objects: Retained<AnyObject> = msg_send![array_class, array];
+        let _: () = msg_send![&*objects, addObject: &*item];
+        let _: isize = msg_send![&*pasteboard, clearContents];
+        let written: Bool = msg_send![&*pasteboard, writeObjects: &*objects];
+        if !written.as_bool() {
+            restore_pasteboard(&pasteboard, saved);
+            return None;
+        }
+        saved.change_count = msg_send![&*pasteboard, changeCount];
+        if press_paste_menu(pid) {
+            return Some(saved);
+        }
+        // No menu to press (some apps have none): ⌘V as a key event.
+        for key_down in [true, false] {
+            let event = CGEventCreateKeyboardEvent(ptr::null(), V_KEY, key_down);
+            if event.is_null() {
+                continue;
+            }
+            let v = [u16::from(b'v')];
+            CGEventKeyboardSetUnicodeString(event, 1, v.as_ptr());
+            CGEventSetFlags(event, COMMAND_FLAG);
+            CGEventPostToPid(pid, event);
+            CFRelease(event);
+        }
+    }
+    Some(saved)
+}
+
 fn is_text_role(role: &str) -> bool {
     matches!(
         role,
@@ -1428,6 +1689,7 @@ fn snapshot(element: &AxElement) -> Option<FieldSnapshot> {
         .child("AXWindow")
         .map_or(0, |window| unsafe { CFHash(window.0) } as u64);
     Some(FieldSnapshot {
+        docs_view: None,
         pid: element.pid().unwrap_or_default(),
         window,
         own_process: element.pid() == Some(std::process::id() as i32),
@@ -1497,9 +1759,10 @@ pub fn start_monitor(
         // same paragraph are not reported.
         // The visible range counts too: what scrolls into view gets checked.
         // So does the selection, for the rewrite card (the checker ignores it).
-        type TextKey = (i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>, Option<TextRange>);
+        type TextKey = (i32, String, usize, Option<String>, Option<Segment>, Option<TextRange>, Option<TextRange>, Option<String>);
         let mut last_text: Option<TextKey> = None;
-        let mut last_geometry: Option<[i64; 4]> = None;
+        let mut last_geometry = None;
+        let mut last_docs = None;
         let mut last_trusted: Option<bool> = None;
         let mut had_field = false;
         // Apps under load (e.g. Mail while it processes typed text) sometimes
@@ -1523,16 +1786,39 @@ pub fn start_monitor(
                 last_text = None;
             }
             // In apps the user turned Emendo off in, not even the text is read.
-            if let Some(pid) = frontmost_pid().filter(|pid| !app_blocked(*pid)) {
+            let front_pid = frontmost_pid().filter(|pid| !app_blocked(*pid));
+            if let Some(pid) = front_pid {
                 expose_web_content(pid);
             }
             let focused = focused_element().filter(|element| !element.pid().is_some_and(app_blocked));
-            let current = focused.as_ref().and_then(snapshot);
-            if current.is_none() {
-                if let Some(element) = &focused {
+            let mut docs = None;
+            let mut docs_geometry = None;
+            let current = focused.as_ref().and_then(|element| {
+                let browser_doc = docs_bridge::focused_document().and_then(|doc| {
+                    let (bundle, _) = app_info(front_pid?)?;
+                    Some((bundle, doc))
+                });
+                // Firefox can expose the hidden Docs input as an editable AX
+                // field. The bridge's ranges belong to the rendered page.
+                let firefox = browser_doc.as_ref().is_some_and(|(bundle, _)| is_firefox(bundle));
+                if !firefox {
+                    if let Some(field) = snapshot(element) {
+                        return Some(field);
+                    }
+                }
+                let candidate = browser_doc
+                    .and_then(|(bundle, doc)| docs_snapshot(element, front_pid, doc, &bundle));
+                if let Some((field, target, geometry)) = candidate {
+                    docs = Some(target);
+                    docs_geometry = Some(geometry);
+                    return Some(field);
+                }
+                let field = firefox.then(|| snapshot(element)).flatten();
+                if field.is_none() {
                     wake_lazy_documents(element);
                 }
-            }
+                field
+            });
             match (focused, current) {
                 // Focus moved into one of our own windows (usually a click on
                 // the overlay). Keep the overlay and the remembered target.
@@ -1541,7 +1827,15 @@ pub fn start_monitor(
                     had_field = true;
                     misses = 0;
                     TARGET_PID.store(snapshot.pid, Ordering::Relaxed);
-                    *target() = Some(element);
+                    let docs_key = docs.as_ref().map(|target| target.key.clone());
+                    {
+                        let mut docs_target = docs_target();
+                        *target() = docs.is_none().then_some(element);
+                        *docs_target = docs;
+                    }
+                    let geometry = (rounded(&snapshot.bounds), docs_geometry);
+                    let docs_changed = last_docs != docs_key;
+                    last_docs = docs_key;
                     let text_key = (
                         snapshot.pid,
                         snapshot.role.clone(),
@@ -1550,10 +1844,13 @@ pub fn start_monitor(
                         snapshot.paragraph.clone(),
                         snapshot.visible,
                         snapshot.selection,
+                        snapshot.docs_view.clone(),
                     );
-                    let geometry = rounded(&snapshot.bounds);
-                    if last_text.as_ref() != Some(&text_key) {
+                    if docs_changed || last_text.as_ref() != Some(&text_key) {
                         last_text = Some(text_key);
+                        if !docs_changed && snapshot.docs_view.is_some() && last_geometry != Some(geometry) {
+                            on_geometry(&snapshot);
+                        }
                         last_geometry = Some(geometry);
                         log!(
                             "[emendo] field-update role={} length={} full={} paragraph={:?} visible={:?} visible-text={:?} bounds=({},{} {}x{}) caret={}",
@@ -1578,8 +1875,12 @@ pub fn start_monitor(
                         on_geometry(&snapshot);
                     }
                 }
-                _ if had_field && misses < 2 => misses += 1,
+                _ if last_docs.is_none() && had_field && misses < 2 => misses += 1,
                 _ => {
+                    if last_docs.take().is_some() {
+                        *docs_target() = None;
+                        TARGET_PID.store(0, Ordering::Relaxed);
+                    }
                     last_text = None;
                     last_geometry = None;
                     if had_field {
@@ -1648,8 +1949,26 @@ pub fn replace_range(
     start: usize,
     end: usize,
     replacement: &str,
-    _whole: bool,
+    whole: bool,
 ) -> Result<(), String> {
+    replace_range_for_view(segment_start, segment_text, start, end, replacement, whole, None)
+}
+
+pub(crate) fn replace_range_for_view(
+    segment_start: usize,
+    segment_text: &str,
+    start: usize,
+    end: usize,
+    replacement: &str,
+    _whole: bool,
+    view: Option<&str>,
+) -> Result<(), String> {
+    let docs = docs_target();
+    docs_bridge::check_view(docs.is_some(), view)?;
+    if let Some(key) = docs.as_ref().map(|target| target.key.clone()) {
+        drop(docs);
+        return docs_bridge::replace_range_for_view(&key, view, segment_start, segment_text, start, end, replacement).map(|_| ());
+    }
     let segment: Vec<u16> = segment_text.encode_utf16().collect();
     if start > end || end > segment.len() {
         return Err(t("fix.invalid_range"));
@@ -1658,6 +1977,7 @@ pub fn replace_range(
         return Err(t("fix.no_accessibility"));
     }
     let target = target();
+    drop(docs);
     let element = target.as_ref().ok_or_else(|| t("fix.no_field"))?;
     let model = text_model(element).ok_or_else(|| t("fix.field_gone"))?;
     // Right after an edit (the previous suggestion of a rewrite card's
@@ -1810,27 +2130,53 @@ fn replace_via_typing(element: &AxElement, model: TextModel, pid: i32, edit: &Ed
     if !selected {
         return Err(t("fix.no_selection"));
     }
-    type_text(pid, edit.replacement);
-    // The app handles the typed events asynchronously.
-    for attempt in 0..40 {
-        thread::sleep(Duration::from_millis(25));
-        if edit.segment_reads(element, model, &edit.new_segment) {
-            if let Some(caret) = caret {
-                let caret = shift_selection(caret, edit.span, edit.inserted);
-                match model {
-                    TextModel::Markers => set_marker_selection(element, caret),
-                    _ => set_selection(element, caret),
-                };
-            }
-            log!(
-                "[emendo] replace-typed verified after {:?} ({} polls)",
-                started.elapsed(),
-                attempt + 1
-            );
-            return Ok(());
-        }
+    // Long text is pasted (one step); short text typed, which leaves the
+    // pasteboard alone.
+    // Pasteboard objects are autoreleased: drained here, not at thread exit.
+    let pasted = if edit.replacement.chars().count() >= PASTE_MIN_CHARS {
+        objc2::rc::autoreleasepool(|_| paste_text(pid, edit.replacement))
+    } else {
+        None
+    };
+    let how = if pasted.is_some() { "pasted" } else { "typed" };
+    if pasted.is_none() {
+        type_text(pid, edit.replacement);
     }
-    Err(t("fix.rejected"))
+    // The app handles the events asynchronously, the more the longer:
+    // Mail took over two seconds for a typed reply of 1,400 characters
+    // (16 per event), so the wait grows with the text (at most 15 s).
+    let polls = if pasted.is_some() { typing_polls("") * 2 } else { typing_polls(edit.replacement) };
+    let verified = (0..polls).position(|_| {
+        thread::sleep(Duration::from_millis(25));
+        edit.segment_reads(element, model, &edit.new_segment)
+    });
+    // The app has read the pasteboard once the text arrived (or never will).
+    if let Some(saved) = pasted {
+        objc2::rc::autoreleasepool(|_| {
+            if let Some(pasteboard) = general_pasteboard() {
+                restore_pasteboard(&pasteboard, saved);
+            }
+        });
+    }
+    let Some(attempt) = verified else {
+        log!("[emendo] replace-{how} not verified after {:?}", started.elapsed());
+        return Err(t("fix.rejected"));
+    };
+    if let Some(caret) = caret {
+        let caret = shift_selection(caret, edit.span, edit.inserted);
+        match model {
+            TextModel::Markers => set_marker_selection(element, caret),
+            _ => set_selection(element, caret),
+        };
+    }
+    log!("[emendo] replace-{how} verified after {:?} ({} polls)", started.elapsed(), attempt + 1);
+    Ok(())
+}
+
+/// How many 25 ms polls to wait for typed text to arrive: one second, plus
+/// one poll per 8 characters typed, at most 15 seconds.
+fn typing_polls(text: &str) -> usize {
+    (40 + text.chars().count() / 8).min(600)
 }
 
 fn cg_rect_value(value: CFType) -> Option<Rect> {
@@ -2020,7 +2366,15 @@ fn locate(element: &AxElement, model: TextModel, start: usize, text: &str) -> Op
 /// Rectangles (one per line) for each `(start, end, expected text)` span of
 /// the remembered field, limited to what is visible inside `clip`.
 pub fn span_rects(spans: &[(usize, usize, &str)], clip: &Rect) -> Vec<Vec<Rect>> {
+    let docs = docs_target();
+    if let Some(target) = docs.as_ref() {
+        let Some((doc, web)) = target.current() else {
+            return vec![Vec::new(); spans.len()];
+        };
+        return docs_bridge::span_rects(&doc, &web, spans, clip);
+    }
     let target = target();
+    drop(docs);
     let Some(element) = target.as_ref() else {
         return Vec::new();
     };
@@ -2156,7 +2510,13 @@ pub fn millis_since_scroll_in(area: &Rect, except: Option<&Rect>) -> Option<u64>
 /// Cheap motion probe: the screen rectangle of the first character of a span
 /// (one AX call), used to notice scrolling and window moves quickly.
 pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
+    let docs = docs_target();
+    if let Some(target) = docs.as_ref() {
+        let (doc, web) = target.current()?;
+        return docs_bridge::probe_rect(&doc, &web, start, end);
+    }
     let target = target();
+    drop(docs);
     let element = target.as_ref()?;
     let model = text_model(element)?;
     range_bounds(element, model, start, (start + 1).min(end))
@@ -2164,7 +2524,12 @@ pub fn probe_rect(start: usize, end: usize) -> Option<Rect> {
 
 /// Reads the whole text of the remembered field (for "check whole document").
 pub fn read_target_text() -> Result<String, String> {
+    let docs = docs_target();
+    if docs.is_some() {
+        return Err(t("fix.google_docs_rendered_only"));
+    }
     let target = target();
+    drop(docs);
     let element = target.as_ref().ok_or_else(|| t("fix.no_field"))?;
     let model = text_model(element).ok_or_else(|| t("fix.field_gone"))?;
     read_all(element, model).ok_or_else(|| t("fix.unreadable"))
@@ -2172,11 +2537,45 @@ pub fn read_target_text() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lossy_string, piece_ranges, shift_selection, CFRange};
+
+    /// Pastes into a running app (its frontmost text field's selection) and
+    /// restores the pasteboard, as a replacement does:
+    /// `EMENDO_PASTE_PID=<pid> cargo test paste_into_app -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "pastes into a running app"]
+    fn paste_into_app() {
+        let pid: i32 = std::env::var("EMENDO_PASTE_PID").expect("EMENDO_PASTE_PID").parse().unwrap();
+        println!("trusted={}", unsafe { super::AXIsProcessTrusted() });
+        // As replace_range_for_view does: the app in front.
+        let app = super::AxElement(unsafe { super::AXUIElementCreateApplication(pid) });
+        app.set("AXFrontmost", core_foundation::boolean::CFBoolean::true_value().as_CFTypeRef());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let saved = objc2::rc::autoreleasepool(|_| super::paste_text(pid, "Eingefügt von Emendo.\n\nZweiter Absatz."));
+        let saved = saved.expect("pasteboard");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        objc2::rc::autoreleasepool(|_| super::restore_pasteboard(&super::general_pasteboard().unwrap(), saved));
+    }
+
+    #[test]
+    fn typing_waits_longer_for_longer_text() {
+        assert_eq!(typing_polls("kurz"), 40);
+        assert_eq!(typing_polls(&"x".repeat(1400)), 215);
+        assert_eq!(typing_polls(&"x".repeat(100_000)), 600);
+    }
+    use super::{is_firefox, lossy_string, piece_ranges, shift_selection, typing_polls, CFRange};
     use core_foundation::{
         base::{kCFAllocatorDefault, TCFType},
         string::{CFString, CFStringCreateWithCharacters},
     };
+
+    #[test]
+    fn recognizes_firefox_channels_by_bundle() {
+        for bundle in ["org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly"] {
+            assert!(is_firefox(bundle));
+        }
+        assert!(!is_firefox("org.mozilla.firefox.helper"));
+        assert!(!is_firefox("com.google.Chrome"));
+    }
 
     #[test]
     fn maps_text_leaves_to_editor_offsets_in_order() {

@@ -1,7 +1,7 @@
 {
   "name": "emendo",
   "private": true,
-  "version": "0.2.4",
+  "version": "0.2.5",
   "license": "EUPL-1.2",
   "type": "module",
   "engines": {
@@ -10,12 +10,13 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
-    "test": "node --test src/*.test.js scripts/telemetry/*.test.mjs",
+    "test": "node --test src/*.test.js scripts/telemetry/*.test.mjs extension/test/*.test.js",
     "tauri": "tauri",
     "dev:app": "scripts/dev-app.sh",
     "dev:app:stop": "scripts/dev-app.sh --stop",
     "tauri:debug-app": "tauri build --debug --bundles app",
-    "release": "scripts/release.sh"
+    "release": "scripts/release.sh",
+    "extension:pack": "scripts/pack-extension.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "2.3.0"

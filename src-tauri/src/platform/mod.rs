@@ -43,6 +43,7 @@ impl Rect {
 
 /// A range of a field's text in UTF-16 offsets, `end` exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[cfg_attr(any(target_os = "macos", windows), derive(serde::Deserialize))]
 pub struct TextRange {
     pub start: usize,
     pub end: usize,
@@ -62,6 +63,10 @@ pub struct FieldSnapshot {
     /// Identifies the field's window (hash of its AX element), so two
     /// documents of the same app keep separate checker state.
     pub window: u64,
+    /// The rendered Docs view owns the offsets, even when two pages have the same text.
+    #[cfg(any(target_os = "macos", windows))]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub docs_view: Option<String>,
     pub role: String,
     pub secure: bool,
     pub own_process: bool,
@@ -144,6 +149,9 @@ pub struct Fix {
 /// writes them at once into Word and Outlook).
 #[cfg(not(windows))]
 pub fn replace_fixes(fixes: &[Fix]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return macos::replace_fixes_for_view(fixes, None);
+    #[cfg(not(target_os = "macos"))]
     fixes
         .iter()
         .try_for_each(|fix| replace_range(fix.segment_start, &fix.segment_text, fix.start, fix.end, &fix.replacement, false))

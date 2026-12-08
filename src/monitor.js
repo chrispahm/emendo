@@ -95,6 +95,7 @@ async function publishOverlay() {
     ...overlayView,
     categories,
     fieldBounds: field.bounds,
+    docsView: field.docsView ?? "",
     selection: selection && { ...selection, coverage: checker.coverage(selection.start, selection.end) },
     rewrite,
     // Reported by the rewrite card only while extended telemetry is on.
@@ -259,7 +260,7 @@ async function improveByShortcut() {
     markApplying(outcomes);
     // In one call: Word and Outlook on Windows write them at once, undone in one step.
     try {
-      await invoke("apply_fixes", { steps });
+      await invoke("apply_fixes", { steps, docsView: field.docsView ?? "" });
     } catch (error) {
       for (const identity of outcomes.applied) state.outcomeTracker?.applyFailed(identity, outcomes.carried);
       throw error;
@@ -378,6 +379,11 @@ export async function initMain() {
     listen("pause-changed", ({ payload }) => void setPaused(Boolean(payload))),
     listen("shortcut", ({ payload }) => {
       if (payload === "improve") void improveByShortcut();
+      // Compose opens the card at the selection (lib.rs); here only without one.
+      if (payload === "compose") {
+        const key = state.paused ? "shortcut.paused" : "shortcut.compose.no_selection";
+        void invoke("notify", { title: "Emendo", body: t(key) }).catch(() => {});
+      }
     }),
     listen("accessibility-status", ({ payload }) => {
       state.accessibility = Boolean(payload);

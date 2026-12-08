@@ -1,6 +1,6 @@
 import { emitTo, invoke } from "./bridge.js";
 import { getLanguage, t } from "./i18n.js";
-import { IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, matchLineBreaks, needsLanguage, rewriteOutcome, wordDiff } from "./rewrite.js";
+import { COMPOSE, IMPROVE, REWRITE_LIMIT, TARGET_LANGUAGES, applyEdits, composeContext, composeText, defaultTarget, fillLanguage, fixPlan, improveSelection, matchLineBreaks, needsLanguage, rewriteOutcome, wordDiff } from "./rewrite.js";
 import { identityOf, outcomeIssue } from "./outcomes.js";
 import { fitExpandedCard, overlay, renderOverlayState, setOverlayExpanded } from "./overlay.js";
 import { app, state } from "./state.js";
@@ -10,13 +10,16 @@ import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 /* ---------- Rewrite card at the selection ----------
    Hovering the handle left of a selection opens it. "Improve" shows the
    suggestions already found inside the selection and applies them without
-   a request; a click on one leaves it out, and Accept ignores those left out; the other tabs are the configured modes, answered by the model
+   a request; a click on one leaves it out, and Accept ignores those left out. "Compose" takes the selection as a note of what to write and
+   sends the field's text along as context; the other tabs are the configured modes, answered by the model
    (streamed, cached per selection and mode). */
 
 /** Hover key of the selection handle (SELECTION_KEY in lib.rs). */
 export const SELECTION_KEY = "selection";
 /** Results key of a "Revise with AI" answer. */
 const REVISION = "\u0000revision";
+/** Results key of Compose's answer. */
+const COMPOSED = "\u0000compose";
 // Request ids of rewrites, apart from the checker's (both share cancel_check).
 let nextRewriteId = 1_000_000_000;
 
@@ -67,18 +70,22 @@ export async function openSelectionCard(hover) {
   const selection = state.overlay?.selection;
   if (overlay.busy || !selection) return;
   const rewrite = state.overlay.rewrite || {};
-  const defaultTab = rewrite.defaultAction || IMPROVE;
+  // The compose shortcut opens the card on Compose.
+  const defaultTab = hover?.tab === COMPOSE ? COMPOSE : rewrite.defaultAction || IMPROVE;
   overlay.kind = "selection";
   app.dataset.kind = "selection";
   overlay.renderedSignature = "";
   overlay.anchor = hover;
   overlay.rw = {
     selection: { start: selection.start, end: selection.end, text: selection.text },
-    tab: rewriteModes().some((mode) => mode.id === defaultTab) ? defaultTab : IMPROVE,
+    docsView: state.overlay.docsView,
+    tab: defaultTab === COMPOSE || rewriteModes().some((mode) => mode.id === defaultTab) ? defaultTab : IMPROVE,
     // Answers of the model: results key -> { status, text, error, requestId }.
     results: new Map(),
     running: null,
     language: rewrite.translateLanguage || defaultTarget(selection.text),
+    // Compose: the field's text, read once per card ({ text } or { text: null } when unreadable).
+    field: null,
     revising: false,
     revision: null,
     applying: false,
@@ -127,6 +134,10 @@ function cancelRewrite() {
 /** Asks the model for the current tab's rewrite, unless it has it. */
 function requestModeResult({ fresh = false } = {}) {
   const rw = overlay.rw;
+  if (rw?.tab === COMPOSE && !rw.revision) {
+    requestCompose(fresh);
+    return;
+  }
   const mode = rw && rw.tab !== IMPROVE && !rw.revision && currentMode(rw);
   if (!mode) return;
   const key = resultKey(rw, mode);
@@ -141,7 +152,61 @@ function requestModeResult({ fresh = false } = {}) {
   requestRewrite(key, rw.selection.text, instruction, fresh);
 }
 
-function requestRewrite(key, text, instruction, fresh) {
+/** Asks the model to write what the selection (a note) says, with the field's text as context. */
+function requestCompose(fresh) {
+  const rw = overlay.rw;
+  const known = rw.results.get(COMPOSED);
+  if (known && known.status !== "error" && !fresh) return;
+  if (rw.selection.text.length > REWRITE_LIMIT) {
+    rw.results.set(COMPOSED, { status: "error", error: t("rewrite.too_long", { max: REWRITE_LIMIT.toLocaleString(getLanguage()) }), final: true });
+    refreshRewriteCard();
+    return;
+  }
+  requestRewrite(COMPOSED, rw.selection.text, "", fresh, (requestId) => Promise.all([fieldText(rw), composeBudget(rw)]).then(([text, budget]) => {
+    if (rw.running !== requestId) throw "cancelled";
+    rw.fieldText = text || "";
+    const { context, total, kept } = composeContext(text, rw.selection, budget?.chars ?? 0);
+    const entry = rw.results.get(COMPOSED);
+    // What the card says it went by: the field's text (maybe cut), none
+    // wanted, nothing besides the note, or nothing readable.
+    if (entry?.requestId === requestId) {
+      entry.context = context ? (kept < total ? "cut" : "used") : text == null ? "unreadable" : total ? "off" : "none";
+      entry.contextSize = { kept, total, manual: Boolean(budget?.manual) };
+    }
+    return invoke("compose_text", { note: rw.selection.text, context, requestId, fresh });
+  }));
+}
+
+/**
+ * How many characters of context the model takes (see get_compose_budget in
+ * lib.rs): read once per card. Without an answer, a cautious amount.
+ */
+async function composeBudget(rw) {
+  if (!rw.budget) {
+    rw.budget = invoke("get_compose_budget", { noteChars: rw.selection.text.length }).catch((error) => {
+      console.warn("[emendo] the compose budget is unknown", error);
+      return { chars: 16_000, manual: false };
+    });
+  }
+  return rw.budget;
+}
+
+/** The field's whole text (read once per card); null when it cannot be read. */
+async function fieldText(rw) {
+  if (!rw.field) {
+    rw.field = invoke("read_field_text").catch((error) => {
+      console.warn("[emendo] reading the field for compose failed", error);
+      return null;
+    });
+  }
+  return rw.field;
+}
+
+/**
+ * Starts a model request for results key `key`; `call` makes it (given the
+ * request id), by default a rewrite of `text` as `instruction` says.
+ */
+function requestRewrite(key, text, instruction, fresh, call = (requestId) => invoke("rewrite_text", { text, instruction, requestId, fresh })) {
   const rw = overlay.rw;
   cancelRewrite();
   const requestId = nextRewriteId++;
@@ -150,7 +215,7 @@ function requestRewrite(key, text, instruction, fresh) {
   rw.running = requestId;
   rw.error = null;
   refreshRewriteCard();
-  invoke("rewrite_text", { text, instruction, requestId, fresh })
+  call(requestId)
     .then((answer) => Object.assign(entry, { status: "done", text: answer }))
     .catch((error) => {
       // Cancelled (another tab, the card closed): asked again when needed.
@@ -187,13 +252,27 @@ function refreshRewriteCard() {
  */
 function rewriteView(rw) {
   const original = rw.selection.text;
-  const entry = rw.revision ? rw.results.get(REVISION) : rw.tab !== IMPROVE && currentMode(rw) ? rw.results.get(resultKey(rw, currentMode(rw))) : null;
+  const composing = rw.tab === COMPOSE && !rw.revision;
+  const entry = rw.revision
+    ? rw.results.get(REVISION)
+    : composing
+      ? rw.results.get(COMPOSED)
+      : rw.tab !== IMPROVE && currentMode(rw) ? rw.results.get(resultKey(rw, currentMode(rw))) : null;
   if (rw.revision || rw.tab !== IMPROVE) {
     const mode = currentMode(rw);
-    const plain = !rw.revision && mode && needsLanguage(mode.prompt);
+    // A translation or a composed text is new text: shown as it is, not as a diff.
+    const plain = composing || (!rw.revision && mode && needsLanguage(mode.prompt));
     const base = { title: rw.revision ? t("rewrite.revised", { instruction: rw.revision.instruction }) : "", plain, before: entry?.base ?? original };
-    if (!entry || (entry.status === "loading" && !entry.text)) return { ...base, kind: "loading" };
+    if (!entry || (entry.status === "loading" && !entry.text)) return { ...base, kind: "loading", note: composing ? t("rewrite.compose.loading") : undefined };
     if (entry.status === "error") return { ...base, kind: "error", error: entry.error, final: entry.final };
+    if (composing) {
+      const size = entry.contextSize || {};
+      const number = (value) => value.toLocaleString(getLanguage());
+      const note = entry.status === "done" && entry.context
+        ? t(`rewrite.compose.context.${entry.context === "cut" && size.manual ? "cut_manual" : entry.context}`, { kept: number(size.kept || 0), total: number(size.total || 0) })
+        : undefined;
+      return { ...base, kind: "model", text: composeText(original, entry.text, rw.fieldText), streaming: entry.status === "loading", note };
+    }
     // With the selection's paragraph breaks: the card's diff shows only
     // what changed, and Accept writes breaks the field reads back as written.
     const text = matchLineBreaks(original, entry.text);
@@ -270,7 +349,7 @@ function rewriteBodyHtml(rw, view) {
       return `<div class="rw-title">${escapeHtml(view.title)}</div><div class="rw-text">${improveHtml(rw.selection.text, view.edits)}</div>${view.note ? `<p class="rw-note">${escapeHtml(view.note)}</p>` : ""}`;
     default: {
       const text = view.plain ? escapeHtml(view.text) : rewriteHtml(view.before, view.text);
-      return `${view.title ? `<div class="rw-title">${escapeHtml(view.title)}</div>` : ""}<div class="rw-text${view.streaming ? " streaming" : ""}">${text}</div>`;
+      return `${view.title ? `<div class="rw-title">${escapeHtml(view.title)}</div>` : ""}<div class="rw-text${view.streaming ? " streaming" : ""}">${text}</div>${view.note ? `<p class="rw-note">${escapeHtml(view.note)}</p>` : ""}`;
     }
   }
 }
@@ -286,7 +365,8 @@ export function renderRewriteCard(card) {
   // The selection changed (or is gone): the card no longer fits it. While
   // fixes are applied it changes on purpose; the card closes after that, or
   // stays to show why applying failed.
-  if (!rw.applying && !rw.error && !sameSelection(state.overlay?.selection, rw.selection)) {
+  if (!rw.applying && !rw.error
+    && (state.overlay?.docsView !== rw.docsView || !sameSelection(state.overlay?.selection, rw.selection))) {
     if (overlay.expanded) closeSelectionCard();
     return;
   }
@@ -316,9 +396,10 @@ export function renderRewriteCard(card) {
   if (signature === overlay.renderedSignature) return;
   overlay.renderedSignature = signature;
   const insert = !rw.revision && mode && needsLanguage(mode.prompt);
+  const composing = !rw.revision && rw.tab === COMPOSE;
   // Every suggestion left out: Accept ignores them all.
-  const acceptLabel = insert ? "rewrite.insert" : view.kind === "improve" && view.edits.every((edit) => edit.off) ? "overlay.ignore" : "rewrite.accept";
-  const tabs = [{ id: IMPROVE, name: t("rewrite.improve") }, ...modes];
+  const acceptLabel = insert || composing ? "rewrite.insert" : view.kind === "improve" && view.edits.every((edit) => edit.off) ? "overlay.ignore" : "rewrite.accept";
+  const tabs = [{ id: IMPROVE, name: t("rewrite.improve") }, { id: COMPOSE, name: t("rewrite.compose") }, ...modes];
   card.querySelector(".rw-main").innerHTML = `
     <nav class="rw-tabs" role="tablist">
       ${tabs.map((tab) => `<button class="rw-tab" role="tab" type="button" data-action="tab" data-tab="${escapeHtml(tab.id)}" aria-selected="${tab.id === rw.tab}">${escapeHtml(tab.name)}</button>`).join("")}
@@ -335,7 +416,7 @@ export function renderRewriteCard(card) {
         ${ready ? `<button class="rw-icon" data-action="copy" type="button" title="${escapeHtml(t(rw.copied ? "rewrite.copied" : "rewrite.copy"))}">${rw.copied ? ICONS.check : ICONS.copy}</button>` : ""}
         ${rw.revision || rw.tab !== IMPROVE ? `<button class="rw-icon" data-action="again" type="button" title="${escapeHtml(t("rewrite.again"))}" ${rw.running ? "disabled" : ""}>${ICONS.again}</button>` : `<button class="rw-icon" data-action="recheck" type="button" title="${escapeHtml(t("rewrite.recheck"))}" ${view.kind === "loading" ? "disabled" : ""}>${ICONS.again}</button>`}
         <label class="rw-icon rw-gear" title="${escapeHtml(t("rewrite.default_action"))}">${ICONS.options}<select data-action="default" aria-label="${escapeHtml(t("rewrite.default_action"))}"><optgroup label="${escapeHtml(t("rewrite.default_action"))}">
-          ${tabs.map((tab) => `<option value="${escapeHtml(tab.id)}"${tab.id === defaultAction ? " selected" : ""}>${escapeHtml(tab.name)}</option>`).join("")}
+          ${tabs.filter((tab) => tab.id !== COMPOSE).map((tab) => `<option value="${escapeHtml(tab.id)}"${tab.id === defaultAction ? " selected" : ""}>${escapeHtml(tab.name)}</option>`).join("")}
         </optgroup></select></label>
       </div>
     </div>`;
@@ -361,7 +442,7 @@ function fitTabs(card, rw) {
   more.querySelector("select").innerHTML = `<option value="" selected disabled>${escapeHtml(t("rewrite.more"))}</option>` + hidden.map((tab) => `<option value="${escapeHtml(tab.dataset.tab)}">${escapeHtml(tab.textContent)}</option>`).join("");
 }
 
-function switchTab(tab) {
+export function switchTab(tab) {
   const rw = overlay.rw;
   if (!rw || (rw.tab === tab && !rw.revision)) return;
   reportOutcomeWith(rw, "retried");
@@ -529,7 +610,7 @@ async function acceptRewrite() {
       if (steps.length) {
         // In one call: Word and Outlook on Windows write them at once, undone in one step.
         try {
-          await invoke("apply_fixes", { steps });
+          await invoke("apply_fixes", { steps, docsView: rw.docsView });
         } catch (error) {
           for (const identity of outcomes.applied) void emitTo("main", "issue-apply-failed", { identity, carried: outcomes.carried });
           throw error;
@@ -546,7 +627,7 @@ async function acceptRewrite() {
     } else {
       const { start, text } = rw.selection;
       // As a whole, undone in one step: on Windows not word by word.
-      await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text, whole: true });
+      await invoke("apply_fix", { segmentStart: start, segmentText: text, start: 0, end: text.length, replacement: view.text, whole: true, docsView: rw.docsView });
       void emitTo("main", "rewrite-accepted", { start, oldText: text, newText: view.text });
     }
   } catch (error) {
@@ -555,7 +636,7 @@ async function acceptRewrite() {
     rw.applying = false;
     rw.error = t("rewrite.apply_failed", { error: diagnosticError(error) });
     // What the card shows no longer matches the text: nothing to accept again.
-    rw.stale = !sameSelection(state.overlay?.selection, rw.selection);
+    rw.stale = state.overlay?.docsView !== rw.docsView || !sameSelection(state.overlay?.selection, rw.selection);
     // The error line makes the card taller: fit it even with the cursor inside.
     renderOverlayState();
     void fitExpandedCard({ force: true });
