@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { identityOf, outcomeIssue } from "./outcomes.js";
-import { applyEdits, defaultTarget, fillLanguage, fixPlan, improveSelection, improveTarget, isRewritable, matchLineBreaks, rewriteOutcome, wordDiff } from "./rewrite.js";
+import { COMPOSE_MARKER, applyEdits, composeContext, composeText, defaultTarget, fillLanguage, fixPlan, improveSelection, improveTarget, isRewritable, matchLineBreaks, rewriteOutcome, wordDiff } from "./rewrite.js";
 
 const TEXT = "Ich habe das gestern gemacht weil ich zeit hatte. Das Ergebniss war gut.";
 const issue = (start, end, replacement, extra = {}) => ({ segmentStart: 100, segmentText: TEXT, start, end, replacement, ...extra });
@@ -171,4 +171,40 @@ test("a rewrite of a single line is written as the model gave it", () => {
   assert.equal(matchLineBreaks("Nur ein Satz.", "Ein Satz.\nUnd noch einer."), "Ein Satz.\nUnd noch einer.");
   assert.equal(matchLineBreaks("Nur ein Satz.", "Ein Satz."), "Ein Satz.");
   assert.equal(matchLineBreaks("A.\rB.", ""), "");
+});
+
+test("composeContext marks the note's place in the field's text", () => {
+  const text = "Hallo Vera,\n\nkurz zusagen, Agenda erfragen\n\nViele Grüße\n\n> Am Montag schrieb Vera: Passt Dienstag?";
+  const note = "kurz zusagen, Agenda erfragen";
+  const start = text.indexOf(note);
+  const result = composeContext(text, { start, end: start + note.length, text: note }, 10_000);
+  assert.equal(result.context, `Hallo Vera,\n\n${COMPOSE_MARKER}\n\nViele Grüße\n\n> Am Montag schrieb Vera: Passt Dienstag?`);
+  assert.equal(result.total, text.length - note.length);
+  assert.equal(result.kept, result.total);
+});
+
+test("composeContext finds a note whose offsets do not match, but only a unique one", () => {
+  assert.equal(composeContext("Intro\r\nantworte bitte", { start: 5, end: 19, text: "antworte bitte" }, 100).context, `Intro\r\n${COMPOSE_MARKER}`);
+  assert.equal(composeContext("ja ja", { start: 9, end: 11, text: "ja" }, 100).context, null);
+});
+
+test("composeContext gives nothing when the note is all there is, or no context is wanted", () => {
+  assert.deepEqual(composeContext("  schreib was\n", { start: 2, end: 12, text: "schreib was" }, 100), { context: null, total: 0, kept: 0 });
+  assert.deepEqual(composeContext("", { start: 0, end: 3, text: "abc" }, 100), { context: null, total: 0, kept: 0 });
+  assert.deepEqual(composeContext("Hallo\nabc", { start: 6, end: 9, text: "abc" }, 0), { context: null, total: 6, kept: 0 });
+});
+
+test("composeContext cuts long text around the note, giving one side's spare room to the other", () => {
+  const after = "x".repeat(100);
+  const text = "ab" + "NOTE" + after;
+  // Two characters before: the other eight of the limit go after.
+  assert.deepEqual(composeContext(text, { start: 2, end: 6, text: "NOTE" }, 10), { context: `ab${COMPOSE_MARKER}${"x".repeat(8)}…`, total: 102, kept: 10 });
+  const long = "y".repeat(50) + "NOTE" + after;
+  assert.equal(composeContext(long, { start: 50, end: 54, text: "NOTE" }, 10).context, `…${"y".repeat(5)}${COMPOSE_MARKER}${"x".repeat(5)}…`);
+});
+
+test("composeText keeps the note's surrounding breaks and the field's kind of break", () => {
+  assert.equal(composeText("notiz\r", "Erster Absatz.\n\nZweiter.", ""), "Erster Absatz.\r\rZweiter.\r");
+  assert.equal(composeText(" notiz", "\nText\nmehr\n", "a\r\nb"), " Text\r\nmehr");
+  assert.equal(composeText("notiz", "Text\nmehr"), "Text\nmehr");
 });

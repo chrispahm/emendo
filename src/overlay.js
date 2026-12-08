@@ -1,6 +1,7 @@
 import { emit, emitTo, invoke, listen, whenReady } from "./bridge.js";
 import { getLanguage, setLanguage, t } from "./i18n.js";
-import { SELECTION_KEY, closeRevision, endRewrite, onRewriteChange, onRewriteClick, onRewritePartial, openSelectionCard, renderRewriteCard, submitRevision } from "./rewrite-card.js";
+import { SELECTION_KEY, closeRevision, endRewrite, onRewriteChange, onRewriteClick, onRewritePartial, openSelectionCard, renderRewriteCard, submitRevision, switchTab } from "./rewrite-card.js";
+import { COMPOSE } from "./rewrite.js";
 import { applyPlan, identityOf, outcomeIssue } from "./outcomes.js";
 import { app, loadLanguage, state } from "./state.js";
 import { report, reportFailure } from "./telemetry.js";
@@ -116,7 +117,9 @@ function setOverlayPointer(inside, source) {
     // cursor more time, and keep it while an instruction is being typed.
     const delay = overlay.holdOpen || overlay.feedback ? 4000 : overlay.kind === "selection" ? 1200 : 350;
     overlay.collapseTimer = setTimeout(() => {
-      if (!overlay.rw?.revising) void setOverlayExpanded(false);
+      // Compose takes a while and is asked for on purpose: it stays until
+      // the selection changes (a click into the text) or it is accepted.
+      if (!overlay.rw?.revising && overlay.rw?.tab !== COMPOSE) void setOverlayExpanded(false);
     }, delay);
   }
 }
@@ -195,6 +198,11 @@ export async function setOverlayExpanded(expanded) {
  * does): open the card for that suggestion.
  */
 function onUnderlineHover(hover) {
+  // The compose shortcut while the selection's card is open: switch to Compose.
+  if (hover?.tab && overlay.rw && overlay.anchor?.key === hover.key) {
+    switchTab(hover.tab);
+    return;
+  }
   if (!hover || overlay.anchor?.key === hover.key) return;
   const open = hover.key === SELECTION_KEY ? openSelectionCard : openAnchoredCard;
   open(hover).catch((error) => console.error("[emendo] anchored card failed", String(error)));

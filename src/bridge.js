@@ -66,7 +66,18 @@ function mockOverlayPayload() {
 }
 
 const MOCK_SHORTCUT = params.get("os") === "windows" || /Windows/.test(navigator.userAgent) ? "Control+Alt+Shift+KeyE" : "Control+Alt+KeyE";
-const mockShortcuts = [{ action: "improve", shortcut: { keys: MOCK_SHORTCUT, key: "E" }, default: { keys: MOCK_SHORTCUT, key: "E" }, error: null }];
+function mockBudget() {
+  const reported = Number(params.get("window_tokens")) || null;
+  const window = reported || 8192;
+  const maxTokens = Math.min(4096, Math.max(256, Math.floor(window / 4)));
+  return { chars: params.has("compose_chars") ? Number(params.get("compose_chars")) : (window - maxTokens - 600) * 3, maxTokens, reported, window, manual: params.has("compose_chars") };
+}
+
+const MOCK_COMPOSE_SHORTCUT = MOCK_SHORTCUT.replace("KeyE", "KeyW");
+const mockShortcuts = [
+  { action: "improve", shortcut: { keys: MOCK_SHORTCUT, key: "E" }, default: { keys: MOCK_SHORTCUT, key: "E" }, error: null },
+  { action: "compose", shortcut: { keys: MOCK_COMPOSE_SHORTCUT, key: "W" }, default: { keys: MOCK_COMPOSE_SHORTCUT, key: "W" }, error: null },
+];
 
 // ?wrong=1 starts with marked suggestions (the settings list and its rule offer).
 const MOCK_WRONG = params.get("wrong") === "1"
@@ -77,7 +88,7 @@ const MOCK_WRONG = params.get("wrong") === "1"
   : [];
 
 const mockCommands = {
-  get_config: () => ({ provider: params.get("provider") || "custom", base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "", start_at_login: true, telemetry_url: null, telemetry_errors: false, telemetry_extended: false, telemetry_asked: false, wrong_suggestions: MOCK_WRONG, disabled_rules: [], learn_from_wrong: null }),
+  get_config: () => ({ provider: params.get("provider") || "custom", base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "", compose_context: null, start_at_login: true, telemetry_url: null, telemetry_errors: false, telemetry_extended: false, telemetry_asked: false, wrong_suggestions: MOCK_WRONG, disabled_rules: [], learn_from_wrong: null }),
   get_telemetry_info: () => ({ install_id: "3f2b9999-mock", url: params.get("consent") === "1" ? "https://key@host/glitchtip/1" : "" }),
   request_deletion: () => null,
   add_to_dictionary: () => null,
@@ -140,6 +151,23 @@ const mockCommands = {
     const id = Object.keys(MOCK_REWRITES).find((key) => MOCK_MODES.find((mode) => mode.id === key && instruction.startsWith(mode.prompt.split("{")[0])));
     const answer = MOCK_REWRITES[id] || `${SAMPLE_TEXT.replace("Ergebniss", "Ergebnis")} (${instruction})`;
     await new Promise((resolve) => setTimeout(resolve, 500));
+    const words = answer.split(/(?<= )/);
+    for (let i = 1; i <= words.length; i++) {
+      mockListeners.get("rewrite-partial")?.({ payload: { requestId, text: words.slice(0, i).join("") } });
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    return answer;
+  },
+  // ?window_tokens=32768 as if the server reported it; without, as if it reported none.
+  get_compose_budget: () => mockBudget(),
+  preview_compose_budget: async () => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return mockBudget();
+  },
+  // Streams a canned reply, like rewrite_text.
+  compose_text: async ({ note, context, requestId }) => {
+    const answer = `Danke für die Nachricht! Dienstag passt mir gut.\n\nKannst du mir vorab die Agenda schicken?\n\n(Notiz: ${note.trim()}; Kontext: ${context ? context.length : 0} Zeichen)`;
+    await new Promise((resolve) => setTimeout(resolve, 800));
     const words = answer.split(/(?<= )/);
     for (let i = 1; i <= words.length; i++) {
       mockListeners.get("rewrite-partial")?.({ payload: { requestId, text: words.slice(0, i).join("") } });

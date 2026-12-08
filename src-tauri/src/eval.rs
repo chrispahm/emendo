@@ -47,6 +47,7 @@ fn eval_requests() {
         overlay: Mutex::new(OverlayLayout::default()),
         underlines: Mutex::new(Underlines::default()),
         detected_model: Mutex::new(None),
+        context_windows: Mutex::new(std::collections::HashMap::new()),
         requests: Mutex::new(std::collections::HashMap::new()),
         unsupported_params: Mutex::new(std::collections::HashSet::new()),
         health: Mutex::new(Health::default()),
