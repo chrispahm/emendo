@@ -15,6 +15,8 @@
   const INTERVAL = 150;
   const CLICK_PAUSE = 600;
   const OVERLAY_FOCUS_GRACE = 250;
+  const firefox = typeof cloneInto === "function";
+  const runtime = firefox ? browser.runtime : chrome.runtime;
   const geometry = globalThis.emendoDocsGeometry;
   const { buildDocument, charPositions, paragraphsFromLines } = globalThis.emendoDocsDocument;
   const { canLocateRange, offsetPosition, pointOffset, matchesCaret, selectionBoxes, matchesSelection, selectionRange, shiftCaret } = globalThis.emendoDocsApply;
@@ -96,7 +98,7 @@
     if (next === mode) return;
     mode = next;
     console.info(`[emendo] Google Docs: ${mode}, ${found.length} text runs on screen`);
-    chrome.runtime.sendMessage({ type: "mode", mode }).catch(() => {});
+    runtime.sendMessage({ type: "mode", mode }).catch(() => {});
   }
 
   function measuredRun({ text, rect, font }) {
@@ -115,7 +117,7 @@
       port.postMessage(message);
       return true;
     } catch {
-      // The port can close before Chrome delivers the disconnect event.
+      // The port can close before the browser delivers the disconnect event.
       return false;
     }
   }
@@ -209,7 +211,11 @@
     if (!force && sentView?.layout === layout && signature === next) return;
     // A view ID binds offsets to this rendering, even after a tab reload.
     const view = sentView?.layout === layout ? sentView.id : crypto.randomUUID();
-    if (!post({ type: "state", doc, title: document.title, text, runs, viewport, seq: ++seq, view, selection, caret })) return;
+    // The bridge identifies the document by ID. Keep the title in Chrome's
+    // existing payload and omit it from the Firefox payload.
+    const state = { type: "state", doc, ...(!firefox && { title: document.title }),
+      text, runs, viewport, seq: ++seq, view, selection, caret };
+    if (!post(state)) return;
     lastSent = performance.now();
     sentDoc = doc;
     signature = next;
@@ -255,7 +261,6 @@
     return target?.closest(EDITOR) ? target : null;
   }
 
-  // Keep the synthetic events together in case Docs needs them from the page world.
   function dispatchEdit(action, target, point, value) {
     const options = { bubbles: true, cancelable: true };
     if (action === "collapse") {
@@ -271,6 +276,14 @@
       }
       lastClick = { x: point.x, y: point.y, at: performance.now() };
     } else if (action === "paste") {
+      if (firefox) {
+        // A string crosses Xray wrappers. Dispatch synchronously so there is
+        // no gap between verifying the selection and starting the paste.
+        target.ownerDocument.defaultView.frameElement.dispatchEvent(
+          new CustomEvent("emendo-docs-paste", { detail: value }),
+        );
+        return;
+      }
       const data = new DataTransfer();
       data.setData("text/plain", value);
       target.dispatchEvent(new ClipboardEvent("paste", { ...options, clipboardData: data }));
@@ -452,7 +465,7 @@
   }
 
   function connect() {
-    const current = chrome.runtime.connect({ name: "emendo-docs" });
+    const current = runtime.connect({ name: "emendo-docs" });
     port = current;
     current.onMessage.addListener((message) => {
       if (message?.type === "replace") void handleReplace(message, current);
@@ -463,7 +476,7 @@
       }
     });
     current.onDisconnect.addListener(() => {
-      void chrome.runtime.lastError;
+      if (!firefox) void runtime.lastError;
       port = undefined;
       overlayFocusGrace = false;
       blur();
@@ -507,7 +520,7 @@
     requestAnimationFrame(drawOutlines);
   }
 
-  chrome.runtime.onMessage.addListener((message) => {
+  runtime.onMessage.addListener((message) => {
     if (message?.type !== "toggle-outlines") return;
     if (outlines) {
       outlines.remove();
@@ -520,6 +533,8 @@
     drawOutlines();
   });
 
+  // Firefox can finish the first canvas paint before document_idle.
+  if (firefox) window.dispatchEvent(new Event("emendo-docs-probe-ready"));
   connect();
   setInterval(schedule, 1500);
 })();

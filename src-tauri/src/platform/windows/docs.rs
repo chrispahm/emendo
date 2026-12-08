@@ -27,10 +27,10 @@ pub(super) type Geometry = (u64, [i64; 4]);
 
 pub(super) fn is_browser(executable: &str) -> bool {
     // app_info supplies the lower-case executable name. Chrome channels all
-    // use chrome.exe, and Edge and Brave also share names across channels.
+    // use chrome.exe, and the other browsers also share names across channels.
     matches!(
         executable,
-        "chrome.exe" | "chromium.exe" | "msedge.exe" | "brave.exe"
+        "chrome.exe" | "chromium.exe" | "msedge.exe" | "brave.exe" | "firefox.exe"
     )
 }
 
@@ -49,7 +49,7 @@ fn web_area(
     window: HWND,
 ) -> Option<IUIAutomationElement> {
     unsafe {
-        // The raw tree includes the iframe and the page around it. Stop at
+        // Chromium and Firefox expose the iframe and page as documents. Stop at
         // this browser window so another document above it cannot win.
         let walker = automation.RawViewWalker().ok()?;
         let mut current = focused.clone();
@@ -76,6 +76,7 @@ fn url(element: &IUIAutomationElement) -> Option<String> {
         if !value.is_empty() {
             return Some(value);
         }
+        // Firefox's MSAA-backed UIA tree can expose the document URL here.
         let legacy = element
             .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
                 UIA_LegacyIAccessiblePatternId,
@@ -133,12 +134,11 @@ mod tests {
     use windows::Win32::UI::Accessibility::{UIA_EditControlTypeId, UIA_PaneControlTypeId};
 
     #[test]
-    fn recognizes_supported_chromium_executables() {
-        for executable in ["chrome.exe", "chromium.exe", "msedge.exe", "brave.exe"] {
+    fn recognizes_supported_browser_executables() {
+        for executable in ["chrome.exe", "chromium.exe", "msedge.exe", "brave.exe", "firefox.exe"] {
             assert!(is_browser(executable));
         }
         for executable in [
-            "firefox.exe",
             "msedgewebview2.exe",
             "chromedriver.exe",
             "notchrome.exe",

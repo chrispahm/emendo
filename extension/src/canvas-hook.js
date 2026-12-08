@@ -67,6 +67,10 @@
     dirty.clear();
   }
 
+  window.addEventListener("emendo-docs-probe-ready", () => {
+    for (const canvas of runs.keys()) changed(canvas);
+  });
+
   function drew(ctx, text, x, y) {
     const canvas = ctx.canvas;
     if (!onScreen(canvas) || !text.trim()) return;
