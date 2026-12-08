@@ -1,4 +1,4 @@
-//! Chrome launches a relay per native port. The relay passes native-messaging
+//! The browser launches a relay per native port. The relay passes native-messaging
 //! frames through to the running app over an authenticated loopback socket.
 
 use std::{
@@ -38,7 +38,7 @@ struct ConnectionFile {
     token: String,
 }
 
-// Chrome can start a relay while the app is publishing a new endpoint.
+// The browser can start a relay while the app is publishing a new endpoint.
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let temporary = path.with_extension(Uuid::new_v4().to_string());
     let mut options = fs::OpenOptions::new();
@@ -71,7 +71,7 @@ pub fn relay() -> io::Result<()> {
         let _ = input.shutdown(Shutdown::Both);
     });
     let mut stdout = io::stdout().lock();
-    // stdout is line-buffered, but a Chrome frame may contain no newline.
+    // stdout is line-buffered, but a native-messaging frame may contain no newline.
     let mut buffer = [0; 8192];
     loop {
         let count = socket.read(&mut buffer)?;

@@ -15,36 +15,33 @@ use windows::{
     },
 };
 
-use super::{connection_path, host_manifest, write_atomic, HOST};
-
-// Windows browser variants can share a lookup location. Brave integrations
-// also use the Chrome key, so both locations point at the same manifest.
-const BROWSERS: [&str; 4] = [
-    r"Google\Chrome",
-    "Chromium",
-    r"Microsoft\Edge",
-    r"BraveSoftware\Brave-Browser",
-];
-
-fn host_keys() -> [String; 4] {
-    BROWSERS.map(|browser| format!(r"Software\{browser}\NativeMessagingHosts\{HOST}"))
-}
+use super::{connection_path, host_manifest, windows_host_keys, write_atomic, HostBrowser, HOST};
 
 pub(super) fn register_host() -> io::Result<()> {
     let connection = connection_path()?;
     let hosts = connection.with_file_name("NativeMessagingHosts");
-    let path = hosts.join(format!("{HOST}.json"));
-    let manifest = host_manifest(&env::current_exe()?)?;
-    if fs::read(&path).ok().as_deref() != Some(&manifest) {
-        fs::create_dir_all(&hosts)?;
-        write_atomic(&path, &manifest)?;
+    let exe = env::current_exe()?;
+    let mut failed = 0;
+    for (browser, name) in [
+        (HostBrowser::Chromium, format!("{HOST}.json")),
+        (HostBrowser::Firefox, format!("{HOST}.firefox.json")),
+    ] {
+        let path = hosts.join(name);
+        let manifest = host_manifest(&exe, browser)?;
+        if fs::read(&path).ok().as_deref() != Some(&manifest)
+            && fs::create_dir_all(&hosts)
+                .and_then(|_| write_atomic(&path, &manifest))
+                .is_err()
+        {
+            failed += 1;
+            continue;
+        }
+        let value: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        failed += windows_host_keys()
+            .iter()
+            .filter(|(key, kind)| *kind == browser && set_manifest_path(key, &value).is_err())
+            .count();
     }
-
-    let value: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let failed = host_keys()
-        .iter()
-        .filter(|key| set_manifest_path(key, &value).is_err())
-        .count();
     if failed > 0 {
         log!("[emendo] docs-host-registration-failed count={failed}");
     }
@@ -100,23 +97,4 @@ pub(super) fn require_browser_pipes() -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn registers_the_default_value_under_each_browser_host_key() {
-        assert_eq!(
-            host_keys(),
-            [
-                r"Software\Google\Chrome\NativeMessagingHosts\org.emendo.docs",
-                r"Software\Chromium\NativeMessagingHosts\org.emendo.docs",
-                r"Software\Microsoft\Edge\NativeMessagingHosts\org.emendo.docs",
-                r"Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\org.emendo.docs",
-            ]
-            .map(str::to_owned)
-        );
-    }
 }

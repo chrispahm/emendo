@@ -5,11 +5,12 @@ import { runInNewContext } from "node:vm";
 
 const probe = readFileSync(new URL("../src/probe.js", import.meta.url), "utf8");
 
-function tab() {
+function tab(firefox = false) {
   const events = new Map();
   const timers = new Map();
   const messages = [];
   let receive;
+  let disconnect;
   let focused = true;
   let now = 0;
   let timerId = 0;
@@ -23,18 +24,20 @@ function tab() {
     createElement: () => ({ getContext: () => null }),
     addEventListener: listen,
   };
+  const runtime = {
+    sendMessage: async () => {},
+    connect: () => ({
+      onMessage: { addListener: (callback) => { receive = callback; } },
+      onDisconnect: { addListener: (callback) => { disconnect = callback; } },
+      postMessage: (message) => messages.push(message),
+    }),
+    onMessage: { addListener: () => {} },
+  };
   runInNewContext(probe, {
     document,
-    window: { addEventListener: listen },
-    chrome: { runtime: {
-      sendMessage: async () => {},
-      connect: () => ({
-        onMessage: { addListener: (callback) => { receive = callback; } },
-        onDisconnect: { addListener: () => {} },
-        postMessage: (message) => messages.push(message),
-      }),
-      onMessage: { addListener: () => {} },
-    } },
+    window: { addEventListener: listen, dispatchEvent: () => {} },
+    Event,
+    ...(firefox ? { browser: { runtime }, cloneInto: () => {} } : { chrome: { runtime } }),
     MutationObserver: class { disconnect() {} },
     console: { info: () => {} },
     performance: { now: () => now },
@@ -57,6 +60,7 @@ function tab() {
   });
   return {
     messages,
+    disconnect: () => disconnect(),
     resend: (overlayFocusGrace) => receive({ type: "resend", overlayFocusGrace }),
     focus: (value) => {
       focused = value;
@@ -108,4 +112,15 @@ test("hiding a tab and blurring without host support still clear the view immedi
   withGrace.focus(false);
   withGrace.hide();
   assert.equal(withGrace.messages.at(-1).type, "blur");
+});
+
+test("Firefox reconnects and publishes a fresh view when the event page closes its port", () => {
+  const page = tab(true);
+  page.resend(true);
+  const view = page.messages.at(-1).view;
+  page.disconnect();
+  page.advance(1000);
+  page.resend(false);
+  assert.equal(page.messages.at(-1).type, "state");
+  assert.notEqual(page.messages.at(-1).view, view);
 });

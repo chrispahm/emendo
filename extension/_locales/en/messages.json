@@ -4,5 +4,6 @@
   "modeAnnotated": { "message": "Google Docs supplies the text and its position (annotated canvas)." },
   "modeCanvas": { "message": "Text is read from the drawing on the canvas (fallback)." },
   "modeNone": { "message": "No text found in this document yet." },
+  "firefoxSiteAccess": { "message": "Emendo for Google Docs. If site access is off, allow it for docs.google.com in the Extensions menu, then reload the document." },
   "clickForOutlines": { "message": "Click to show or hide the outlines of the text found." }
 }

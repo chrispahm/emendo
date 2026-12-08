@@ -1,28 +1,30 @@
-// Service worker: shows on the icon's badge how the text of the Google Docs
+// The background script shows on the icon's badge how the text of the Google Docs
 // document in a tab is read (src/probe.js), and passes a click on the icon to
 // that tab, where it toggles the outlines of the text found.
+const firefox = typeof globalThis.browser?.runtime.getBrowserInfo === "function";
+const api = firefox ? browser : chrome;
 const BADGE = {
   annotated: { text: "A", color: "#2e7d32", title: "modeAnnotated" },
   canvas: { text: "C", color: "#ef6c00", title: "modeCanvas" },
   none: { text: "–", color: "#9e9e9e", title: "modeNone" },
 };
 
-chrome.runtime.onMessage.addListener((message, sender) => {
+api.runtime.onMessage.addListener((message, sender) => {
   const badge = message?.type === "mode" && BADGE[message.mode];
   const tabId = sender.tab?.id;
   if (!badge || tabId === undefined) return;
-  chrome.action.setBadgeText({ tabId, text: badge.text });
-  chrome.action.setBadgeBackgroundColor({ tabId, color: badge.color });
-  chrome.action.setTitle({
+  api.action.setBadgeText({ tabId, text: badge.text });
+  api.action.setBadgeBackgroundColor({ tabId, color: badge.color });
+  api.action.setTitle({
     tabId,
-    title: `${chrome.i18n.getMessage("name")}\n${chrome.i18n.getMessage(badge.title)}\n${chrome.i18n.getMessage("clickForOutlines")}`,
+    title: `${api.i18n.getMessage("name")}\n${api.i18n.getMessage(badge.title)}\n${api.i18n.getMessage("clickForOutlines")}`,
   });
 });
 
-chrome.action.onClicked.addListener((tab) => {
+api.action.onClicked.addListener((tab) => {
   if (tab.id === undefined) return;
   // Fails in tabs without the probe (not a document): nothing to toggle there.
-  chrome.tabs.sendMessage(tab.id, { type: "toggle-outlines" }).catch(() => {});
+  api.tabs.sendMessage(tab.id, { type: "toggle-outlines" }).catch(() => {});
 });
 
 const tabs = new Map();
@@ -45,7 +47,7 @@ function resend(tab) {
   try {
     tab.postMessage({ type: "resend", overlayFocusGrace });
   } catch {
-    // A tab may have closed while Chrome was delivering the request.
+    // A tab may have closed while the browser was delivering the request.
   }
 }
 
@@ -53,7 +55,7 @@ function connectNative() {
   if (native || retryTimer || !tabs.size) return;
   let port;
   try {
-    port = chrome.runtime.connectNative("org.emendo.docs");
+    port = api.runtime.connectNative("org.emendo.docs");
   } catch {
     retryNative();
     return;
@@ -85,8 +87,8 @@ function connectNative() {
     }
   });
   port.onDisconnect.addListener(() => {
-    // Chrome reports a missing app here too. The badge still works on its own.
-    void chrome.runtime.lastError;
+    // A missing app is reported here too. The badge still works on its own.
+    if (!firefox) void api.runtime.lastError;
     if (native !== port) return;
     native = null;
     overlayFocusGrace = false;
@@ -131,7 +133,9 @@ function closeTab(entry, tab) {
   }
 }
 
-chrome.runtime.onConnect.addListener((port) => {
+// The native port keeps Firefox's event page alive. A content port alone can
+// close on idle, then its reconnect wakes the page and opens a fresh native port.
+api.runtime.onConnect.addListener((port) => {
   const tab = port.sender?.tab?.id;
   if (port.name !== "emendo-docs" || tab === undefined || port.sender.frameId !== 0) return;
   const previous = tabs.get(tab);
@@ -158,7 +162,7 @@ chrome.runtime.onConnect.addListener((port) => {
   // A tab can connect after the host's first resend, which set the option.
   if (overlayFocusGrace) resend(port);
   port.onDisconnect.addListener(() => {
-    void chrome.runtime.lastError;
+    if (!firefox) void api.runtime.lastError;
     if (tabs.get(tab) !== entry) return;
     tabs.delete(tab);
     closeTab(entry, tab);

@@ -729,23 +729,33 @@ pub(crate) fn replace_fixes_for_view(fixes: &[super::Fix], view: Option<&str>) -
     })
 }
 
-fn docs_snapshot(element: &AxElement, front_pid: Option<i32>) -> Option<(FieldSnapshot, DocsTarget, (u64, [i64; 4]))> {
+fn is_firefox(bundle: &str) -> bool {
+    matches!(bundle, "org.mozilla.firefox" | "org.mozilla.firefoxdeveloperedition" | "org.mozilla.nightly")
+}
+
+fn docs_snapshot(
+    element: &AxElement,
+    front_pid: Option<i32>,
+    doc: DocsDocument,
+    bundle: &str,
+) -> Option<(FieldSnapshot, DocsTarget, (u64, [i64; 4]))> {
     let pid = element.pid()?;
     if front_pid != Some(pid) {
         return None;
     }
-    let doc = docs_bridge::focused_document()?;
-    let (bundle, _) = app_info(pid)?;
-    if !matches!(
-        bundle.as_str(),
+    let firefox = is_firefox(bundle);
+    if !firefox && !matches!(
+        bundle,
         "com.google.Chrome" | "com.google.Chrome.beta" | "com.google.Chrome.canary"
             | "org.chromium.Chromium" | "com.microsoft.edgemac" | "com.brave.Browser"
     ) {
         return None;
     }
 
-    // The hidden Docs input can be inside an iframe with its own web area.
-    let mut web_area = None;
+    // Both browsers expose the iframe and the page as web areas. Firefox
+    // can also report the web area itself while the iframe takes focus.
+    let mut web_area = (firefox && element.string("AXRole").as_deref() == Some("AXWebArea"))
+        .then(|| AxElement(unsafe { CFRetain(element.0) }));
     let mut ancestor = element.child("AXParent");
     while let Some(current) = ancestor {
         let role = current.string("AXRole");
@@ -1607,20 +1617,34 @@ pub fn start_monitor(
                 expose_web_content(pid);
             }
             let focused = focused_element().filter(|element| !element.pid().is_some_and(app_blocked));
-            let mut current = focused.as_ref().and_then(snapshot);
             let mut docs = None;
             let mut docs_geometry = None;
-            if current.is_none() {
-                if let Some(element) = &focused {
-                    if let Some((field, target, geometry)) = docs_snapshot(element, front_pid) {
-                        current = Some(field);
-                        docs = Some(target);
-                        docs_geometry = Some(geometry);
-                    } else {
-                        wake_lazy_documents(element);
+            let current = focused.as_ref().and_then(|element| {
+                let browser_doc = docs_bridge::focused_document().and_then(|doc| {
+                    let (bundle, _) = app_info(front_pid?)?;
+                    Some((bundle, doc))
+                });
+                // Firefox can expose the hidden Docs input as an editable AX
+                // field. The bridge's ranges belong to the rendered page.
+                let firefox = browser_doc.as_ref().is_some_and(|(bundle, _)| is_firefox(bundle));
+                if !firefox {
+                    if let Some(field) = snapshot(element) {
+                        return Some(field);
                     }
                 }
-            }
+                let candidate = browser_doc
+                    .and_then(|(bundle, doc)| docs_snapshot(element, front_pid, doc, &bundle));
+                if let Some((field, target, geometry)) = candidate {
+                    docs = Some(target);
+                    docs_geometry = Some(geometry);
+                    return Some(field);
+                }
+                let field = firefox.then(|| snapshot(element)).flatten();
+                if field.is_none() {
+                    wake_lazy_documents(element);
+                }
+                field
+            });
             match (focused, current) {
                 // Focus moved into one of our own windows (usually a click on
                 // the overlay). Keep the overlay and the remembered target.
@@ -2313,11 +2337,20 @@ pub fn read_target_text() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lossy_string, piece_ranges, shift_selection, CFRange};
+    use super::{is_firefox, lossy_string, piece_ranges, shift_selection, CFRange};
     use core_foundation::{
         base::{kCFAllocatorDefault, TCFType},
         string::{CFString, CFStringCreateWithCharacters},
     };
+
+    #[test]
+    fn recognizes_firefox_channels_by_bundle() {
+        for bundle in ["org.mozilla.firefox", "org.mozilla.firefoxdeveloperedition", "org.mozilla.nightly"] {
+            assert!(is_firefox(bundle));
+        }
+        assert!(!is_firefox("org.mozilla.firefox.helper"));
+        assert!(!is_firefox("com.google.Chrome"));
+    }
 
     #[test]
     fn maps_text_leaves_to_editor_offsets_in_order() {
