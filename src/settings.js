@@ -1,5 +1,5 @@
 import { emitTo, invoke } from "./bridge.js";
-import { languageName, languages, setLanguage, t, translate } from "./i18n.js";
+import { getLanguage, languageName, languages, setLanguage, t, translate } from "./i18n.js";
 import { IMPROVE } from "./rewrite.js";
 import { checker, refreshFingerprint, syncOutcomeTracker } from "./monitor.js";
 import { app, state } from "./state.js";
@@ -136,6 +136,15 @@ export function renderSettings() {
               <button class="shortcut-reset" type="button" data-i18n="shortcuts.reset" hidden></button>
               <button class="button shortcut-field" type="button" aria-labelledby="shortcut-label-improve shortcut-keys-improve" aria-describedby="shortcut-message-improve"><span id="shortcut-keys-improve"></span></button>
             </div>
+            <div class="row shortcut-row" data-action="compose">
+              <span class="row-text">
+                <span class="row-label" id="shortcut-label-compose" data-i18n="shortcuts.compose"></span>
+                <span class="row-desc" data-i18n="shortcuts.compose.hint"></span>
+                <span class="shortcut-message" id="shortcut-message-compose" role="status"></span>
+              </span>
+              <button class="shortcut-reset" type="button" data-i18n="shortcuts.reset" hidden></button>
+              <button class="button shortcut-field" type="button" aria-labelledby="shortcut-label-compose shortcut-keys-compose" aria-describedby="shortcut-message-compose"><span id="shortcut-keys-compose"></span></button>
+            </div>
           </div>
         </section>
 
@@ -154,6 +163,9 @@ export function renderSettings() {
           <div class="group">
             <label class="row"><span class="row-text"><span class="row-label" data-i18n="backend.debounce"></span>${fieldError("debounce_ms")}</span><input class="number" name="debounce_ms" type="number" min="200" max="2000" step="50" /></label>
             <label class="row"><span class="row-text"><span class="row-label" data-i18n="backend.temperature"></span>${fieldError("temperature")}</span><input class="number" name="temperature" type="number" min="0" max="1" step="0.1" /></label>
+          </div>
+          <div class="group">
+            <label class="row stacked"><span class="row-label" data-i18n="backend.compose_context"></span><span class="row-desc" id="compose-context-hint"></span><input name="compose_context" type="number" min="0" step="1000" data-i18n-placeholder="backend.compose_context.placeholder" />${fieldError("compose_context")}</label>
           </div>
         </section>
 
@@ -250,6 +262,7 @@ export function renderSettings() {
   form.elements.api_key.value = state.config.api_key || "";
   form.elements.debounce_ms.value = state.config.debounce_ms;
   form.elements.temperature.value = state.config.temperature;
+  form.elements.compose_context.value = state.config.compose_context ?? "";
   form.elements.languagetool_enabled.checked = Boolean(state.config.languagetool_enabled);
   form.elements.start_at_login.checked = state.config.start_at_login !== false;
   form.elements.languagetool_url.value = state.config.languagetool_url || "";
@@ -305,6 +318,8 @@ export function renderSettings() {
     void refreshModels();
   });
   for (const name of ["base_url", "api_key"]) form.elements[name].addEventListener("change", () => void refreshModels());
+  form.elements.model.addEventListener("change", () => void refreshComposeBudget());
+  form.elements.compose_context.addEventListener("input", renderComposeHint);
   renderProviderHints();
   void refreshModels();
   // Auto-save: switches, menus and colours on change; text fields when they
@@ -484,6 +499,7 @@ function translateSettings() {
   renderLanguageSelect();
   renderProviderSelect();
   renderProviderHints();
+  renderComposeHint();
   renderDefaultAction();
   renderExcludedApps();
   renderShortcuts();
@@ -548,6 +564,40 @@ async function refreshModels() {
   modelList = result;
   document.querySelector("#model-options").innerHTML = (result?.models || []).map((id) => `<option value="${escapeHtml(id)}"></option>`).join("");
   renderProviderHints();
+  void refreshComposeBudget();
+}
+
+/** What "Compose" would send automatically with the server and model in the form (see preview_compose_budget). */
+let composeBudget = null;
+let budgetRequest = 0;
+async function refreshComposeBudget() {
+  const form = document.querySelector("#config-form");
+  if (!form) return;
+  const request = ++budgetRequest;
+  const baseUrl = form.elements.base_url.value.trim();
+  let result = null;
+  if (!validateField("base_url", baseUrl)) {
+    try {
+      result = await invoke("preview_compose_budget", { provider: form.elements.provider.value, baseUrl, apiKey: form.elements.api_key.value, model: form.elements.model.value });
+    } catch (error) {
+      console.warn("[emendo] the compose budget is unknown", error);
+    }
+  }
+  if (request !== budgetRequest) return;
+  composeBudget = result;
+  renderComposeHint();
+}
+
+/** The hint under "Context for Compose": what Automatic means for this model, or that a number is set. */
+function renderComposeHint() {
+  const form = document.querySelector("#config-form");
+  const hint = document.querySelector("#compose-context-hint");
+  if (!form || !hint) return;
+  const number = (value) => value.toLocaleString(getLanguage());
+  const auto = composeBudget
+    ? t(composeBudget.reported ? "backend.compose_context.reported" : "backend.compose_context.assumed", { chars: number(composeBudget.chars), tokens: number(composeBudget.window) })
+    : t("backend.compose_context.unknown");
+  hint.textContent = form.elements.compose_context.value.trim() === "" ? auto : t("backend.compose_context.manual", { auto: composeBudget ? number(composeBudget.chars) : t("backend.compose_context.placeholder") });
 }
 
 /** Options of the default-action menu: Improve and the modes switched on in the form. */
@@ -992,6 +1042,11 @@ function readConfig(form) {
     api_key: form.elements.api_key.value,
     debounce_ms: Number(field("debounce_ms")),
     temperature: Number(field("temperature")),
+    // Empty follows the model's context window.
+    compose_context: (() => {
+      const value = field("compose_context");
+      return value === "" || value == null ? null : Number(value);
+    })(),
     languagetool_enabled: languagetoolEnabled,
     languagetool_url: languagetoolUrl,
     start_at_login: form.elements.start_at_login.checked,

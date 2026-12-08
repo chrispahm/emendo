@@ -295,3 +295,56 @@ export function defaultTarget(text) {
   const german = (text.match(GERMAN) || []).length;
   return words && german / words > 0.08 ? "en-US" : "de";
 }
+
+/** The built-in tab that writes what the selection (a note) asks for. */
+export const COMPOSE = "compose";
+
+/** Where the note stands in the context (COMPOSE_MARKER in lib.rs). */
+export const COMPOSE_MARKER = "[[NOTE]]";
+
+/**
+ * The field's text as the context of a note: the note itself replaced by
+ * COMPOSE_MARKER, cut to `limit` characters around it (half before, half
+ * after; what one side does not need the other gets; see get_compose_budget
+ * in lib.rs). Returns { context, total, kept }: the characters of the field
+ * besides the note, and how many of them were kept. `context` is `null`
+ * when the field holds nothing besides the note, or the text read does not
+ * have the note where the selection says (the field changed meanwhile, or
+ * the text could not be read at its offsets): then the note is sent without
+ * context, as a context with the wrong place marked would mislead.
+ */
+export function composeContext(fieldText, selection, limit) {
+  const none = { context: null, total: 0, kept: 0 };
+  if (!fieldText || !selection) return none;
+  let start = selection.start;
+  if (fieldText.slice(start, start + selection.text.length) !== selection.text) {
+    // Offsets of the field and of the text read differ (line breaks, a
+    // Docs page): take the note where it occurs, if only once.
+    start = fieldText.indexOf(selection.text);
+    if (start < 0 || fieldText.indexOf(selection.text, start + 1) >= 0) return none;
+  }
+  let before = fieldText.slice(0, start);
+  let after = fieldText.slice(start + selection.text.length);
+  const total = before.length + after.length;
+  if (!before.trim() && !after.trim()) return none;
+  if (limit <= 0) return { context: null, total, kept: 0 };
+  const half = Math.floor(limit / 2);
+  const keepBefore = Math.min(before.length, Math.max(half, limit - after.length));
+  const keepAfter = Math.min(after.length, limit - keepBefore);
+  before = (keepBefore < before.length ? "…" : "") + before.slice(before.length - keepBefore);
+  after = after.slice(0, keepAfter) + (keepAfter < after.length ? "…" : "");
+  return { context: before + COMPOSE_MARKER + after, total, kept: keepBefore + keepAfter };
+}
+
+/**
+ * A composed text as it replaces the note: with the note's spaces and line
+ * breaks before and after it, and with the field's kind of line break (the
+ * model answers with \n; Word and Outlook hold \r). `fieldText` is the
+ * field's text, for its kind of break when the note has none.
+ */
+export function composeText(note, output, fieldText = "") {
+  const kind = note.match(/\r\n|\r|\n/)?.[0] || fieldText.match(/\r\n|\r|\n/)?.[0] || "\n";
+  const lead = note.match(/^\s*/)[0];
+  const trail = note.slice(lead.length).match(/\s*$/)[0];
+  return lead + output.trim().replace(/\r\n|\r|\n/g, kind) + trail;
+}

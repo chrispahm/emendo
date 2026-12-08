@@ -57,6 +57,7 @@ export function baseUrlFor(id, current) {
 const RANGES = {
   debounce_ms: { min: 200, max: 2000, integer: true },
   temperature: { min: 0, max: 1, integer: false },
+  compose_context: { min: 0, max: 5_000_000, integer: true, optional: true },
 };
 
 /**
@@ -75,6 +76,7 @@ export function validateField(name, value) {
   }
   const range = RANGES[name];
   if (!range) return null;
+  if (range.optional && value.trim() === "") return null;
   const number = value.trim() === "" ? NaN : Number(value);
   const valid = Number.isFinite(number) && number >= range.min && number <= range.max && (!range.integer || Number.isInteger(number));
   return valid ? null : { key: "validation.range", params: { min: range.min, max: range.max } };

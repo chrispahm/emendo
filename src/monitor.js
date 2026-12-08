@@ -379,6 +379,11 @@ export async function initMain() {
     listen("pause-changed", ({ payload }) => void setPaused(Boolean(payload))),
     listen("shortcut", ({ payload }) => {
       if (payload === "improve") void improveByShortcut();
+      // Compose opens the card at the selection (lib.rs); here only without one.
+      if (payload === "compose") {
+        const key = state.paused ? "shortcut.paused" : "shortcut.compose.no_selection";
+        void invoke("notify", { title: "Emendo", body: t(key) }).catch(() => {});
+      }
     }),
     listen("accessibility-status", ({ payload }) => {
       state.accessibility = Boolean(payload);
