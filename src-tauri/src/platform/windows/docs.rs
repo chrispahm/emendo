@@ -3,7 +3,7 @@ use windows::Win32::{
     UI::Accessibility::{
         IUIAutomation, IUIAutomationElement, IUIAutomationLegacyIAccessiblePattern,
         IUIAutomationValuePattern, UIA_DocumentControlTypeId, UIA_LegacyIAccessiblePatternId,
-        UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
+        UIA_PaneControlTypeId, UIA_ValuePatternId, UIA_CONTROLTYPE_ID,
     },
 };
 
@@ -34,34 +34,78 @@ pub(super) fn is_browser(executable: &str) -> bool {
     )
 }
 
-fn outermost_document<T>(
-    ancestors: impl IntoIterator<Item = (UIA_CONTROLTYPE_ID, T)>,
-) -> Option<T> {
-    ancestors
-        .into_iter()
-        .filter_map(|(kind, ancestor)| (kind == UIA_DocumentControlTypeId).then_some(ancestor))
-        .last()
+/// Smallest width and height, in physical pixels, of an element that can be
+/// the page. Docs' hidden input iframe is one pixel high.
+const MIN_PAGE_SIZE: f64 = 8.0;
+
+/// An ancestor of the focused element that can be the page.
+struct Candidate<T> {
+    kind: UIA_CONTROLTYPE_ID,
+    /// Whether it carries this document's URL.
+    has_url: bool,
+    bounds: Rect,
+    element: T,
+}
+
+/// The page's own document among the focused element's ancestors (innermost
+/// first): the outermost one with this document's URL, else the outermost
+/// Document. Chromium exposes the hidden input iframe and the page as
+/// Documents, both with the URL. Firefox exposes the page as a Pane with the
+/// URL, so there the only Document is the input iframe. That iframe sits
+/// about 10 000 px above the page and is one pixel high, so neither rule takes
+/// an element that is that thin or lies outside the browser window: without a
+/// usable element there is no Docs field rather than a wrong one.
+fn page_document<T>(ancestors: impl IntoIterator<Item = Candidate<T>>, window: &Rect) -> Option<T> {
+    let mut with_url = None;
+    let mut document = None;
+    for candidate in ancestors {
+        let bounds = &candidate.bounds;
+        if bounds.width < MIN_PAGE_SIZE
+            || bounds.height < MIN_PAGE_SIZE
+            || bounds.intersect(window).is_none()
+        {
+            continue;
+        }
+        if candidate.has_url {
+            with_url = Some(candidate.element);
+        } else if candidate.kind == UIA_DocumentControlTypeId {
+            document = Some(candidate.element);
+        }
+    }
+    with_url.or(document)
 }
 
 fn web_area(
     automation: &IUIAutomation,
     focused: &IUIAutomationElement,
     window: HWND,
+    doc: &str,
 ) -> Option<IUIAutomationElement> {
     unsafe {
-        // Chromium and Firefox expose the iframe and page as documents. Stop at
-        // this browser window so another document above it cannot win.
+        // Stop at this browser window so another document above it cannot win.
         let walker = automation.RawViewWalker().ok()?;
         let mut current = focused.clone();
-        let mut ancestors = Vec::new();
+        let mut candidates = Vec::new();
         for _ in 0..64 {
             let kind = current.CurrentControlType().ok()?;
-            let at_window = current.CurrentNativeWindowHandle().ok() == Some(window);
-            ancestors.push((kind, current));
-            if at_window {
-                return outermost_document(ancestors);
+            if current.CurrentNativeWindowHandle().ok() == Some(window) {
+                let window = rect_from(current.CurrentBoundingRectangle().ok()?);
+                return page_document(candidates, &window);
             }
-            current = walker.GetParentElement(&ancestors.last()?.1).ok()?;
+            let parent = walker.GetParentElement(&current).ok()?;
+            if kind == UIA_DocumentControlTypeId || kind == UIA_PaneControlTypeId {
+                if let Ok(bounds) = current.CurrentBoundingRectangle() {
+                    let has_url =
+                        url(&current).is_some_and(|url| docs_bridge::matches_url(Some(&url), doc));
+                    candidates.push(Candidate {
+                        kind,
+                        has_url,
+                        bounds: rect_from(bounds),
+                        element: current,
+                    });
+                }
+            }
+            current = parent;
         }
     }
     None
@@ -103,7 +147,7 @@ pub(super) fn snapshot(
     doc: DocsDocument,
     pid: i32,
 ) -> Option<(Target, FieldSnapshot, Geometry)> {
-    let web_area = web_area(automation, focused, window)?;
+    let web_area = web_area(automation, focused, window, &doc.key.doc)?;
     // The URL guards against a tab switch racing the extension's blur.
     // Providers without either value pattern leave focus up to the bridge.
     if !docs_bridge::matches_url(url(&web_area).as_deref(), &doc.key.doc) {
@@ -131,7 +175,6 @@ pub(super) fn snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::Accessibility::{UIA_EditControlTypeId, UIA_PaneControlTypeId};
 
     #[test]
     fn recognizes_supported_browser_executables() {
@@ -147,20 +190,118 @@ mod tests {
         }
     }
 
+    const WINDOW: Rect = rect(0.0, 0.0, 1512.0, 896.0);
+    /// Docs' hidden input iframe, as Chrome and Firefox report it.
+    const INPUT_IFRAME: Rect = rect(0.0, -9915.0, 625.0, 1.0);
+    const PAGE: Rect = rect(0.0, 85.0, 1512.0, 561.0);
+    const TAB: Rect = rect(0.0, 84.0, 1512.0, 812.0);
+
+    const fn rect(x: f64, y: f64, width: f64, height: f64) -> Rect {
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    fn candidate(
+        kind: UIA_CONTROLTYPE_ID,
+        has_url: bool,
+        bounds: Rect,
+        element: &'static str,
+    ) -> Candidate<&'static str> {
+        Candidate {
+            kind,
+            has_url,
+            bounds,
+            element,
+        }
+    }
+
     #[test]
-    fn uses_the_page_document_outside_the_hidden_input_iframe() {
+    fn uses_the_chromium_page_document_outside_the_hidden_input_iframe() {
+        // Chromium: the iframe and the page are Documents with the URL. The
+        // outermost one is the page, wherever the iframe is.
+        for iframe in [INPUT_IFRAME, rect(0.0, 85.0, 625.0, 18.0)] {
+            assert_eq!(
+                page_document(
+                    [
+                        candidate(UIA_DocumentControlTypeId, true, iframe, "iframe"),
+                        candidate(UIA_DocumentControlTypeId, true, PAGE, "page"),
+                        candidate(UIA_PaneControlTypeId, false, TAB, "browser pane"),
+                    ],
+                    &WINDOW,
+                ),
+                Some("page"),
+            );
+        }
+        // A provider without URLs still gets the outermost Document.
         assert_eq!(
-            outermost_document([
-                (UIA_EditControlTypeId, "hidden input"),
-                (UIA_DocumentControlTypeId, "iframe"),
-                (UIA_DocumentControlTypeId, "page"),
-                (UIA_PaneControlTypeId, "browser pane"),
-            ]),
+            page_document(
+                [
+                    candidate(UIA_DocumentControlTypeId, false, INPUT_IFRAME, "iframe"),
+                    candidate(UIA_DocumentControlTypeId, false, PAGE, "page"),
+                ],
+                &WINDOW,
+            ),
             Some("page"),
         );
         assert_eq!(
-            outermost_document([(UIA_EditControlTypeId, "address bar")]),
+            page_document(
+                [candidate(UIA_PaneControlTypeId, false, TAB, "toolbar")],
+                &WINDOW
+            ),
             None
         );
+    }
+
+    #[test]
+    fn uses_the_firefox_page_pane_not_the_offscreen_input_iframe() {
+        // Firefox: only the input iframe is a Document. The page is a Pane
+        // with the URL, above the iframe element's own Pane.
+        assert_eq!(
+            page_document(
+                [
+                    candidate(UIA_DocumentControlTypeId, true, INPUT_IFRAME, "iframe"),
+                    candidate(UIA_PaneControlTypeId, false, INPUT_IFRAME, "iframe element"),
+                    candidate(UIA_PaneControlTypeId, true, PAGE, "page"),
+                    candidate(UIA_PaneControlTypeId, false, TAB, "tab"),
+                ],
+                &WINDOW,
+            ),
+            Some("page"),
+        );
+    }
+
+    #[test]
+    fn finds_no_page_when_only_a_thin_or_offscreen_document_is_left() {
+        // Firefox without URLs: the only Document is the input iframe.
+        assert_eq!(
+            page_document(
+                [
+                    candidate(UIA_DocumentControlTypeId, false, INPUT_IFRAME, "iframe"),
+                    candidate(UIA_PaneControlTypeId, false, PAGE, "page"),
+                ],
+                &WINDOW,
+            ),
+            None,
+        );
+        // Not even a URL makes a thin or off-screen element the page.
+        for bounds in [
+            INPUT_IFRAME,
+            rect(0.0, 85.0, 1512.0, 1.0),
+            rect(0.0, 85.0, 2.0, 561.0),
+            rect(0.0, -900.0, 1512.0, 561.0),
+            rect(1600.0, 85.0, 1512.0, 561.0),
+        ] {
+            assert_eq!(
+                page_document(
+                    [candidate(UIA_DocumentControlTypeId, true, bounds, "iframe")],
+                    &WINDOW,
+                ),
+                None,
+            );
+        }
     }
 }
