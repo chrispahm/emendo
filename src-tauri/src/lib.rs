@@ -1373,12 +1373,15 @@ fn set_overlay_keyable(app: &AppHandle, keyable: bool) {
     let Some(window) = app.get_webview_window("overlay") else {
         return;
     };
-    let Ok(ns_window) = native_window(&window) else {
-        return;
-    };
-    // Raw pointers are not Send; the window outlives the app's main loop.
-    let ns_window = ns_window as usize;
-    let _ = app.run_on_main_thread(move || platform::set_overlay_keyable(ns_window as *mut std::ffi::c_void, keyable));
+    // Look the native handle up on the main thread, not here: off the main
+    // thread `native_window` waits for the main thread to answer, and callers
+    // such as `follow_field` hold the overlay mutex that a command on the main
+    // thread (`show_overlay`) may be waiting for: a deadlock.
+    let _ = app.run_on_main_thread(move || {
+        if let Ok(native) = native_window(&window) {
+            platform::set_overlay_keyable(native, keyable);
+        }
+    });
 }
 
 #[tauri::command]
