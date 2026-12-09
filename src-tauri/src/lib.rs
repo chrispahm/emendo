@@ -779,6 +779,11 @@ struct Underlines {
     handle: Option<(Rect, Rect)>,
     window: Option<Rect>,
     sent: Vec<UnderlineMark>,
+    /// Layouts in a row that found no rectangle for any span while marks
+    /// were drawn (`keep_marks_without_rects`).
+    empty_layouts: u32,
+    /// The `generation` the marks in `sent` were laid out for.
+    sent_generation: u64,
     /// Counts changes of `spans`, `selection` and clearing: a layout made for
     /// an older state is dropped (laying out can take seconds in a slow app,
     /// and a late one drew the marks without the selection handle).
@@ -1217,12 +1222,21 @@ fn refresh_underlines(app: &AppHandle) {
         if underlines.generation != generation {
             return;
         }
+        // Only marks of these very spans are kept, never those of older ones.
+        let drawn = !underlines.sent.is_empty() && underlines.sent_generation == generation;
+        if keep_marks_without_rects(spans.len(), !marks.is_empty(), drawn, underlines.empty_layouts) {
+            underlines.empty_layouts += 1;
+            log!("[emendo] underline-marks kept: no rectangles for {} spans", spans.len());
+            return;
+        }
+        underlines.empty_layouts = 0;
         underlines.hits = hits;
         underlines.handle = handle;
         platform::set_click_target(handle.map(|(rect, _)| rect));
         underlines.probe = probe;
         let send = (underlines.sent != marks).then(|| marks.clone());
         underlines.sent = marks;
+        underlines.sent_generation = generation;
         drop(underlines);
         if let Some(marks) = &send {
             let _ = window.emit("underline-marks", marks);
@@ -1249,6 +1263,28 @@ fn refresh_underlines(app: &AppHandle) {
             window.is_visible().unwrap_or(false),
             rects.join("; ")
         );
+    }
+}
+
+/// Whether a layout that found no rectangle for any of its spans keeps the
+/// marks already drawn. Word answers now and then with no rectangles at all
+/// while it is busy (and a question that timed out gives none either): the
+/// marks blinked out for half a second every few seconds (2026-12-09). Text
+/// that really left the screen is confirmed by the next layout, a fraction of
+/// a second later.
+fn keep_marks_without_rects(spans: usize, measured: bool, drawn: bool, empty_layouts: u32) -> bool {
+    spans > 0 && !measured && drawn && empty_layouts == 0
+}
+
+/// Whether the probe rectangle shows the text moving. A probe that got no
+/// rectangle (the app did not answer in time, or had none for a moment) says
+/// nothing about motion: counted as motion, it hid the marks every few
+/// seconds in a busy Word document, which took three still rounds to show
+/// them again (2026-12-09). The rectangle seen last stays the reference.
+fn probe_moved(last: Option<[i64; 4]>, now: Option<[i64; 4]>) -> (bool, Option<[i64; 4]>) {
+    match now {
+        None => (false, last),
+        Some(_) => (last.is_some() && now != last, now),
     }
 }
 
@@ -1309,15 +1345,19 @@ fn start_underline_tracker(app: AppHandle) {
             // taking the new probe for motion, which made them blink out
             // right after appearing.
             let fresh = has_marks && (!had_marks || probe != last_span);
-            let moved = !fresh && (rounded != last_probe || front != last_front || scrolling);
+            // A new span is a new reference, not motion.
+            let reference = if probe == last_span { last_probe } else { None };
+            let (probe_moved, seen) = probe_moved(reference, rounded);
+            let moved = !fresh && (probe_moved || front != last_front || scrolling);
             if moved && has_marks && !hidden {
                 log!(
-                    "[emendo] underlines-moving probe={} front={} scrolling={scrolling}",
-                    rounded != last_probe,
-                    front != last_front
+                    "[emendo] underlines-moving probe={probe_moved} front={} scrolling={scrolling} rect={:?}->{:?}",
+                    front != last_front,
+                    reference,
+                    rounded
                 );
             }
-            last_probe = rounded;
+            last_probe = seen;
             last_front = front;
             (last_span, had_marks) = (probe, has_marks);
             if hidden && !has_marks {
@@ -3038,15 +3078,54 @@ async fn check_text(
 const REWRITE_SYSTEM: &str = "You are a careful editor. Rewrite the user's text as the instruction says. \
 Answer with the rewritten text only: no quotation marks around it, no preamble, no explanation, no markdown. \
 Keep the paragraph breaks, names, numbers, links and the meaning. \
-Keep the language of the text unless the instruction asks for another one.";
+Answer in the language of the text, not in the language of the instruction: the instruction is often written \
+in the user's interface language, and that alone is no request to translate. Only an instruction that names \
+a target language asks for a translation.";
 
 /// The message of a rewrite. Its paragraph breaks are \n: Word and Outlook
 /// end paragraphs with a lone \r, which models do not read as a break, so
 /// they answered with one paragraph. The card writes the field's own breaks
 /// back (`matchLineBreaks` in rewrite.js).
+///
+/// When the text is clearly English or German, the message says so: Gemma
+/// answered an English text in German when the instruction was German (the
+/// built-in modes are, in a German interface), in 8 of 9 rephrasings on
+/// 2026-12-09 and in every replay; the system prompt's rule alone did not
+/// hold for short texts, the named language did in 60 of 60 (translations
+/// included).
 fn rewrite_message(text: &str, instruction: &str) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    format!("Instruction: {}\n\nText:\n{}", instruction.trim(), text)
+    let hint = text_language(&text)
+        .map(|language| format!("\nThe text is in {language}. Unless the instruction asks for a translation, write the result in {language}."))
+        .unwrap_or_default();
+    format!("Instruction: {}{hint}\n\nText:\n{}", instruction.trim(), text)
+}
+
+/// English or German, when the text's short function words say so clearly
+/// (at least two, three times as many as of the other language); else
+/// `None`. Only words that are not also words of the other language count.
+fn text_language(text: &str) -> Option<&'static str> {
+    const ENGLISH: [&str; 22] = [
+        "the", "and", "of", "to", "is", "are", "were", "for", "with", "by", "on", "that", "this", "be", "as", "at", "from",
+        "it", "which", "has", "have", "a",
+    ];
+    const GERMAN: [&str; 24] = [
+        "der", "die", "das", "und", "ist", "sind", "für", "mit", "von", "zu", "den", "dem", "des", "ein", "eine", "nicht",
+        "auf", "im", "auch", "sich", "wird", "wurde", "dass", "es",
+    ];
+    let (mut english, mut german) = (0usize, 0usize);
+    for word in text.split(|c: char| !c.is_alphabetic()).filter(|word| !word.is_empty()) {
+        let word = word.to_lowercase();
+        english += ENGLISH.contains(&word.as_str()) as usize;
+        german += GERMAN.contains(&word.as_str()) as usize;
+    }
+    if english >= 2 && english >= 3 * german {
+        Some("English")
+    } else if german >= 2 && german >= 3 * english {
+        Some("German")
+    } else {
+        None
+    }
 }
 
 /// The rewrite without what models add despite being told not to: a code
@@ -5095,6 +5174,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_probe_without_a_rectangle_is_no_motion() {
+        let at = Some([10, 20, 8, 18]);
+        assert_eq!(probe_moved(at, None), (false, at), "no answer: keep the last rectangle");
+        assert_eq!(probe_moved(at, at), (false, at));
+        assert_eq!(probe_moved(at, Some([10, 60, 8, 18])), (true, Some([10, 60, 8, 18])), "scrolled");
+        assert_eq!(probe_moved(None, at), (false, at), "a first rectangle is a reference");
+        // Word's pattern: rectangle, none, rectangle — no motion at all.
+        let (moved, seen) = probe_moved(at, None);
+        assert!(!moved);
+        assert!(!probe_moved(seen, at).0);
+    }
+
+    #[test]
+    fn marks_survive_one_layout_without_rectangles() {
+        assert!(keep_marks_without_rects(6, false, true, 0), "Word busy for a moment");
+        assert!(!keep_marks_without_rects(6, false, true, 1), "again: the text left the screen");
+        assert!(!keep_marks_without_rects(6, true, true, 0), "measured");
+        assert!(!keep_marks_without_rects(6, false, false, 0), "nothing drawn to keep");
+        assert!(!keep_marks_without_rects(0, false, true, 0), "no spans: clear");
+    }
+
+    #[test]
     fn provider_reads_old_and_unknown_settings_as_custom() {
         let old: AppConfig = serde_json::from_str(r#"{"base_url":"http://x/v1/","model":""}"#).unwrap();
         assert_eq!(old.provider, Provider::Custom);
@@ -6006,6 +6107,25 @@ mod tests {
         assert_eq!(shortcuts.improve.key, "I");
         assert_eq!(shortcuts.compose, default_compose_shortcut());
         assert!(shortcuts.compose.keys.parse::<tauri_plugin_global_shortcut::Shortcut>().is_ok());
+    }
+
+    #[test]
+    fn rewrite_message_names_the_language_of_the_text() {
+        // An English text with a German instruction came back German (2026-12-09).
+        let message = rewrite_message(
+            "Contribution to Task 3.2 by updating the method and data to create a new version of the database.",
+            "Formuliere den Text um.",
+        );
+        assert_eq!(
+            message,
+            "Instruction: Formuliere den Text um.\nThe text is in English. Unless the instruction asks for a translation, \
+             write the result in English.\n\nText:\nContribution to Task 3.2 by updating the method and data to create a new \
+             version of the database."
+        );
+        assert_eq!(text_language("Die Zahlen für 2020 basieren auf dem Datensatz und sind vergleichbar."), Some("German"));
+        assert_eq!(text_language("Please do so until December."), None, "one word is not enough");
+        assert_eq!(text_language("The Thünen-Institut und die Daten of the EU"), None, "mixed");
+        assert_eq!(text_language("Hallo"), None);
     }
 
     #[test]

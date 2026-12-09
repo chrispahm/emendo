@@ -2,7 +2,7 @@
 // server.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { QUOTE_RULE, RULE_SOURCE, quoteIssues } from "./quotes.js";
+import { QUOTE_RULE, RULE_SOURCE, quoteIssues, withoutLocalQuotes } from "./quotes.js";
 
 const spans = (text) => quoteIssues(text).map((issue) => [text.slice(issue.start, issue.end), issue.replacement]);
 
@@ -34,4 +34,18 @@ test("correct German quotes, English quotes and plain text are left alone", () =
   assert.deepEqual(spans("Er sagte „Hallo und ging."), []);
   // Two openings in a row: which one is wrong is not clear.
   assert.deepEqual(spans("„Eins „Zwei“"), []);
+});
+
+test("LanguageTool's fix of the same closing quote gives way to the local rule", () => {
+  const text = 'Die Meldung „Service steht nicht zur Verfügung" ist eine Sackgasse.';
+  const local = quoteIssues(text);
+  const at = text.indexOf('"');
+  const ltQuote = { start: at, end: at + 1, original: '"', replacement: "”", rule: "FALSCHES_ANFUEHRUNGSZEICHEN" };
+  const ltSpelling = { start: 4, end: 11, original: "Meldung", replacement: "Meldungen", rule: "X" };
+  assert.deepEqual(withoutLocalQuotes([ltQuote, ltSpelling], local), [ltSpelling]);
+  // Without a local finding there, LanguageTool's quote fix stays.
+  assert.deepEqual(withoutLocalQuotes([ltQuote], []), [ltQuote]);
+  // A wider finding that only touches the quote is not a quote fix.
+  const ltWide = { start: at - 10, end: at + 1, original: text.slice(at - 10, at + 1), replacement: "x" };
+  assert.deepEqual(withoutLocalQuotes([ltWide], local), [ltWide]);
 });

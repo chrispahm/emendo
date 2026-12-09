@@ -14,7 +14,7 @@
 import { invoke } from "./bridge.js";
 import { doublesWord, settleFindings as settle } from "./findings.js";
 import { anchor, createVerdicts } from "./sentence-verdicts.js";
-import { quoteIssues, QUOTE_RULE, RULE_SOURCE } from "./quotes.js";
+import { quoteIssues, QUOTE_RULE, RULE_SOURCE, withoutLocalQuotes } from "./quotes.js";
 import { capitalizesContinuation } from "./sentence-start.js";
 import { contextAround, contextFromSegments, hash, rewrittenSegments, splitLong, splitSegments } from "./segments.js";
 import { wrongKey, wrongKeyOf } from "./wrong.js";
@@ -765,11 +765,14 @@ export function createChecker({
         // LanguageTool's findings win over the model's for the same span and
         // category: they arrive first and stay put when the model answers.
         const previous = doc.segments[index - 1];
-        const lt = (ltCached(segment.text) || []).filter((issue) => !capitalizesContinuation(issue, segment, previous));
+        const fromLt = (ltCached(segment.text) || []).filter((issue) => !capitalizesContinuation(issue, segment, previous));
         const duplicate = (issue, other) => overlaps(issue, other) && (other.category === issue.category || other.replacement === issue.replacement);
-        // The local rules' findings are certain: they come after
-        // LanguageTool's for the same span, but before the model's.
-        const local = localRules ? quoteIssues(segment.text).filter((issue) => !lt.some((other) => overlaps(issue, other))) : [];
+        // The local rules' findings are certain: a closing quote they fix
+        // is theirs, not LanguageTool's (`withoutLocalQuotes`). Other spans
+        // LanguageTool flags stay LanguageTool's; the model comes last.
+        const quotes = localRules ? quoteIssues(segment.text) : [];
+        const lt = withoutLocalQuotes(fromLt, quotes);
+        const local = quotes.filter((issue) => !lt.some((other) => overlaps(issue, other)));
         const answer = cached(segment.text) || partials.get(segment.text) || [];
         const model = answer.filter((issue) => ![...lt, ...local].some((other) => duplicate(issue, other)));
         for (const issue of [...lt, ...local, ...model]) {

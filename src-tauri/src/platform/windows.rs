@@ -907,9 +907,82 @@ fn poll_focus(uia: &mut Uia, own_pid: i32) -> Focus {
             }
             TARGET_WORD.store(field.word.unwrap_or(0), Ordering::Relaxed);
             uia.target = Some(field);
+            note_rejected(None);
             Focus::Field(snapshot, None)
         }
-        None => Focus::None,
+        None => {
+            note_rejected(rejection(&element, app.as_ref().map(|(id, _)| id.as_str())).as_deref());
+            Focus::None
+        }
+    }
+}
+
+thread_local! {
+    /// The rejection logged last (`note_rejected`).
+    static LAST_REJECTION: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Logs why a focused element that looks like a place to type is no field,
+/// once per element kind in a row: an app where Emendo does nothing (Word for
+/// the web in Firefox, 2026-12-09) left no trace in the log. `None`: a field
+/// was found, or the element is no candidate.
+fn note_rejected(line: Option<&str>) {
+    LAST_REJECTION.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.as_deref() != line {
+            if let Some(line) = line {
+                log!("[emendo] field-rejected {line}");
+            }
+            *last = line.map(str::to_string);
+        }
+    });
+}
+
+/// Why `element` is no field, with what identifies its kind (never its text
+/// or name: those can be the user's): app, control type, class, framework,
+/// automation id and the patterns it offers. `None` for elements that are
+/// clearly no place to type (buttons, menus, lists) and offer no text.
+fn rejection(element: &IUIAutomationElement, app: Option<&str>) -> Option<String> {
+    unsafe {
+        let control_type = element.CurrentControlType().ok()?.0;
+        let text = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).is_ok();
+        let value = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).is_ok();
+        let typable = matches!(control_type, EDIT | COMBO_BOX | 50025 | 50026 | 50030 | 50033);
+        if !typable && !text && !value {
+            return None;
+        }
+        let reason = match element.CurrentIsPassword() {
+            Ok(password) if password.as_bool() => "password",
+            Err(_) => "no-password-state",
+            Ok(_) => match element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                Err(_) => "no-text-pattern",
+                Ok(pattern) => match pattern.DocumentRange() {
+                    Err(_) => "no-document-range",
+                    Ok(document) if is_read_only(element, &document) => "read-only",
+                    Ok(_) if is_login_field(element, control_type) => "login-field",
+                    Ok(_) => "not-readable",
+                },
+            },
+        };
+        let mut patterns = Vec::new();
+        if text {
+            patterns.push("Text");
+        }
+        if value {
+            patterns.push("Value");
+        }
+        if element.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId).is_ok() {
+            patterns.push("Legacy");
+        }
+        Some(format!(
+            "reason={reason} app={} role={} class={:?} framework={:?} id={:?} patterns={}",
+            app.unwrap_or("?"),
+            role_name(control_type),
+            bstr_text(element.CurrentClassName()),
+            bstr_text(element.CurrentFrameworkId()),
+            bstr_text(element.CurrentAutomationId()),
+            if patterns.is_empty() { "-".to_string() } else { patterns.join(",") }
+        ))
     }
 }
 

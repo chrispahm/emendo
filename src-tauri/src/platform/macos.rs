@@ -2016,13 +2016,44 @@ pub(crate) fn replace_range_for_view(
     let app = AxElement(unsafe { AXUIElementCreateApplication(pid) });
     app.set("AXFrontmost", CFBoolean::true_value().as_CFTypeRef());
 
-    match model {
+    let dom_id = element.string("AXDOMIdentifier");
+    let office_web = dom_id.as_deref() == Some(OFFICE_WEB_EDITOR);
+    let result = match model {
         // Word exposes short documents whole in AXValue, but AXSelectedText
         // is read-only there and it ignores AXValue writes while reporting
         // success: type into it like into the editors below.
-        TextModel::Value if element.is_settable("AXSelectedText") => replace_via_value(element, &edit),
+        TextModel::Value if writes_selected_text(element.is_settable("AXSelectedText"), dom_id.as_deref()) => {
+            replace_via_value(element, &edit)
+        }
         _ => replace_via_typing(element, model, pid, &edit),
+    };
+    if office_web && result.is_ok() {
+        // Word for the web takes back what it did not see typed a moment
+        // after the field shows it: only text still there counts.
+        thread::sleep(OFFICE_WEB_SETTLE);
+        if !edit.segment_reads(element, model, &edit.new_segment) {
+            log!("[emendo] replace office-web taken back after {:?}", OFFICE_WEB_SETTLE);
+            return Err(t("fix.rejected"));
+        }
     }
+    result
+}
+
+/// The editing surface of Word for the web (`AXDOMIdentifier`), in any
+/// browser and on SharePoint as on OneDrive.
+const OFFICE_WEB_EDITOR: &str = "WACViewPanel_EditingElement";
+
+/// How long Word for the web may take to undo an edit it did not make itself:
+/// 0.8 s in the log of 2026-12-09.
+const OFFICE_WEB_SETTLE: Duration = Duration::from_millis(1_200);
+
+/// Whether a replacement is written into AXSelectedText (else typed). Word
+/// for the web lets the browser change its text that way, shows the change
+/// and restores its own text 0.8 s later, briefly in the browser's default
+/// font: the replacement looked done and was gone (2026-12-09). Typed keys go
+/// through its own editing, as the user's do.
+fn writes_selected_text(settable: bool, dom_id: Option<&str>) -> bool {
+    settable && dom_id != Some(OFFICE_WEB_EDITOR)
 }
 
 struct Edit<'a> {
@@ -2537,6 +2568,14 @@ pub fn read_target_text() -> Result<String, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn word_for_the_web_is_typed_into() {
+        assert!(writes_selected_text(true, None));
+        assert!(writes_selected_text(true, Some("comment-box")));
+        assert!(!writes_selected_text(true, Some(OFFICE_WEB_EDITOR)), "Word for the web takes it back");
+        assert!(!writes_selected_text(false, None));
+    }
+
 
     /// Pastes into a running app (its frontmost text field's selection) and
     /// restores the pasteboard, as a replacement does:
@@ -2562,7 +2601,7 @@ mod tests {
         assert_eq!(typing_polls(&"x".repeat(1400)), 215);
         assert_eq!(typing_polls(&"x".repeat(100_000)), 600);
     }
-    use super::{is_firefox, lossy_string, piece_ranges, shift_selection, typing_polls, CFRange};
+    use super::{is_firefox, lossy_string, piece_ranges, shift_selection, typing_polls, writes_selected_text, CFRange, OFFICE_WEB_EDITOR};
     use core_foundation::{
         base::{kCFAllocatorDefault, TCFType},
         string::{CFString, CFStringCreateWithCharacters},

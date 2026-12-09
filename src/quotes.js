@@ -48,3 +48,25 @@ export function quoteIssues(text) {
   }
   return issues;
 }
+
+/** Only double quotes (and the space around them): a fix of a quote mark. */
+const ONLY_QUOTES = /^\s*[„“”"]+\s*$/;
+
+/**
+ * LanguageTool's findings without those that fix the same closing quote as a
+ * local rule. LanguageTool came a moment after the local rule and replaced
+ * its suggestion for the same character, often with the English ” (wrong in
+ * German): the suggestion changed under the user's eyes (Word, 2026-12-09,
+ * 21 times in one morning). The local rule is certain, so it stays.
+ *
+ * @template {{ start: number, end: number, original?: string }} T
+ * @param {T[]} lt LanguageTool's findings in a segment
+ * @param {Array<{ start: number, end: number }>} local the local rules' findings there
+ * @returns {T[]}
+ */
+export function withoutLocalQuotes(lt, local) {
+  if (!local.length) return lt;
+  return lt.filter(
+    (issue) => !(ONLY_QUOTES.test(issue.original ?? "") && local.some((other) => issue.start < other.end && other.start < issue.end)),
+  );
+}
