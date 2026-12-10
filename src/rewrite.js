@@ -275,8 +275,8 @@ export function rewriteOutcome(events) {
   return null;
 }
 
-/** Target languages of a translation, as BCP 47 codes. */
-export const TARGET_LANGUAGES = ["de", "en-US", "en-GB", "fr", "es", "it", "nl", "pl", "pt", "cs", "da", "sv", "uk"];
+/** Target languages of a translation, as BCP 47 codes: the official languages of the EU (English in two variants), and Ukrainian. */
+export const TARGET_LANGUAGES = ["bg", "cs", "da", "de", "el", "en-US", "en-GB", "es", "et", "fi", "fr", "ga", "hr", "hu", "it", "lt", "lv", "mt", "nl", "pl", "pt", "ro", "sk", "sl", "sv", "uk"];
 
 /** A modes prompt asks for a target language when it says `{language}`. */
 export const needsLanguage = (prompt) => prompt.includes("{language}");

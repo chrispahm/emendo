@@ -22,6 +22,7 @@ macro_rules! log {
 
 pub mod docs_bridge;
 mod i18n;
+mod languages;
 mod platform;
 mod telemetry;
 use i18n::{t, tf};
@@ -167,6 +168,11 @@ pub struct AppConfig {
     /// UI language ("en", "de", …); empty follows the system's languages.
     #[serde(default)]
     pub language: String,
+    /// The languages the user writes in (EU codes such as "de", "fr"):
+    /// LanguageTool checks a text in one of them, and only findings in them
+    /// are shown (see `languagetool_language`). The model checks any text.
+    #[serde(default = "default_text_languages")]
+    pub text_languages: Vec<String>,
     /// What the rewrite card at a selection offers next to *Improve*.
     #[serde(default = "default_rewrite_modes")]
     pub rewrite_modes: Vec<RewriteMode>,
@@ -542,6 +548,7 @@ fn system_prompt(categories: &[Category]) -> String {
     }
     prompt.push_str(
         "Only report problems that belong to one of these categories; leave everything else unchanged. \
+The text may be in any language: judge it by the rules of its own language and write replacements in that language; never translate. \
 Return compact single-line JSON only, with no markdown or explanation, in this exact shape: \
 {\"issues\":[{\"original\":\"exact text from the input\",\"replacement\":\"corrected text\",\"category\":\"<category id>\"}]}. \
 Rules: `original` must be copied character for character from the input and contain at least one complete word; \
@@ -579,6 +586,10 @@ fn normalize_category(category: Option<&str>, categories: &[Category]) -> Option
         .map(|c| c.id.clone())
 }
 
+fn default_text_languages() -> Vec<String> {
+    languages::DEFAULT.iter().map(|code| code.to_string()).collect()
+}
+
 fn default_debounce() -> u64 {
     450
 }
@@ -602,6 +613,7 @@ impl Default for AppConfig {
             languagetool_url: DEFAULT_LANGUAGETOOL_URL.to_string(),
             dictionary: Vec::new(),
             language: String::new(),
+            text_languages: default_text_languages(),
             rewrite_modes: default_rewrite_modes(),
             default_action: default_action(),
             translate_language: String::new(),
@@ -1671,6 +1683,7 @@ fn save_config(
     if !config.language.is_empty() && i18n::supported(&config.language).is_none() {
         return Err(tf("error.unknown_language", &[("language", &config.language)]));
     }
+    config.text_languages = text_languages_of(&config.text_languages);
     let mut mode_ids = std::collections::HashSet::from([IMPROVE]);
     for mode in &config.rewrite_modes {
         let valid_id = !mode.id.is_empty()
@@ -2127,6 +2140,38 @@ fn get_appearance(window: tauri::WebviewWindow) -> Appearance {
 #[tauri::command]
 fn open_accessibility_settings() -> Result<(), String> {
     platform::open_accessibility_settings()
+}
+
+/// The project's page on GitHub, which "About Emendo" links to.
+const PROJECT_URL: &str = "https://github.com/chrispahm/emendo";
+
+/// The address of one of the project's pages: "home", "issues", "license"
+/// or "releases". Only these: the settings cannot open any other address.
+fn project_page_url(page: &str) -> Option<String> {
+    match page {
+        "home" => Some(PROJECT_URL.to_string()),
+        "issues" => Some(format!("{PROJECT_URL}/issues")),
+        "license" => Some(format!("{PROJECT_URL}/blob/main/LICENSE")),
+        "releases" => Some(format!("{PROJECT_URL}/releases")),
+        _ => None,
+    }
+}
+
+/// Opens one of the project's pages (see `project_page_url`) in the browser.
+#[tauri::command]
+fn open_project_page(page: String) -> Result<(), String> {
+    let url = project_page_url(&page).ok_or_else(|| format!("Unknown page: {page}"))?;
+    #[cfg(target_os = "macos")]
+    let opened = std::process::Command::new("open").arg(&url).spawn();
+    #[cfg(target_os = "windows")]
+    let opened = {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: no console flashes up.
+        std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", &url]).creation_flags(0x0800_0000).spawn()
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let opened = std::process::Command::new("xdg-open").arg(&url).spawn();
+    opened.map(|_| ()).map_err(|error| error.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -3092,45 +3137,26 @@ a target language asks for a translation.";
 /// they answered with one paragraph. The card writes the field's own breaks
 /// back (`matchLineBreaks` in rewrite.js).
 ///
-/// When the text is clearly English or German, the message says so: Gemma
+/// When the text's language is clear, the message names it: Gemma
 /// answered an English text in German when the instruction was German (the
 /// built-in modes are, in a German interface), in 8 of 9 rephrasings on
 /// 2026-12-09 and in every replay; the system prompt's rule alone did not
 /// hold for short texts, the named language did in 60 of 60 (translations
 /// included).
-fn rewrite_message(text: &str, instruction: &str) -> String {
+fn rewrite_message(text: &str, instruction: &str, codes: &[String]) -> String {
     let text = text.replace("\r\n", "\n").replace('\r', "\n");
-    let hint = text_language(&text)
+    let hint = text_language(&text, codes)
         .map(|language| format!("\nThe text is in {language}. Unless the instruction asks for a translation, write the result in {language}."))
         .unwrap_or_default();
     format!("Instruction: {}{hint}\n\nText:\n{}", instruction.trim(), text)
 }
 
-/// English or German, when the text's short function words say so clearly
-/// (at least two, three times as many as of the other language); else
-/// `None`. Only words that are not also words of the other language count.
-fn text_language(text: &str) -> Option<&'static str> {
-    const ENGLISH: [&str; 22] = [
-        "the", "and", "of", "to", "is", "are", "were", "for", "with", "by", "on", "that", "this", "be", "as", "at", "from",
-        "it", "which", "has", "have", "a",
-    ];
-    const GERMAN: [&str; 24] = [
-        "der", "die", "das", "und", "ist", "sind", "für", "mit", "von", "zu", "den", "dem", "des", "ein", "eine", "nicht",
-        "auf", "im", "auch", "sich", "wird", "wurde", "dass", "es",
-    ];
-    let (mut english, mut german) = (0usize, 0usize);
-    for word in text.split(|c: char| !c.is_alphabetic()).filter(|word| !word.is_empty()) {
-        let word = word.to_lowercase();
-        english += ENGLISH.contains(&word.as_str()) as usize;
-        german += GERMAN.contains(&word.as_str()) as usize;
-    }
-    if english >= 2 && english >= 3 * german {
-        Some("English")
-    } else if german >= 2 && german >= 3 * english {
-        Some("German")
-    } else {
-        None
-    }
+/// The English name of the text's language among the user's (`codes`),
+/// when its short function words and letters say so clearly (at least two
+/// hints, three times as many as for any other of them); else `None`.
+fn text_language(text: &str, codes: &[String]) -> Option<&'static str> {
+    let candidates = languages::of(&text_languages_of(codes));
+    languages::detect(text, &candidates, languages::Margin::Clear).map(|language| language.name)
 }
 
 /// The rewrite without what models add despite being told not to: a code
@@ -3179,7 +3205,10 @@ async fn rewrite_text(
         return Ok(text);
     }
     log!("[emendo] rewrite chars={} request={request_id}", text.chars().count());
-    let message = rewrite_message(&text, &instruction);
+    // The user's languages and the UI's: the ones a text to rewrite is in.
+    let mut codes = state.config.lock().map_err(|_| "config mutex poisoned")?.text_languages.clone();
+    codes.push(i18n::language().to_string());
+    let message = rewrite_message(&text, &instruction, &codes);
     // A translation can be longer than the text; tokens are fewer than chars.
     let max_tokens = (256 + 2 * text.chars().count() as u32).min(8192);
     stream_rewrite(&app, &state, request_id, fresh, REWRITE_SYSTEM, message, &text, max_tokens, "rewrite").await
@@ -3304,59 +3333,46 @@ fn languagetool_endpoint(base_url: &str) -> String {
     }
 }
 
-/// The languages Emendo expects; LanguageTool detects which one a text is in
-/// and uses these variants for German and English.
-const LANGUAGETOOL_VARIANTS: &str = "de-DE,en-US";
-/// Short paragraphs ("Hi Vera,") are too little to detect a language from:
-/// on its own, LanguageTool takes "Hi Vera," for Catalan and suggests
-/// "Hi ha". Preferring German and English settles such cases, while longer
-/// text in another language is still recognised as such.
-const LANGUAGETOOL_LANGUAGES: &str = "de,en";
-
-/// Words that are German or English only (none of them is a word of the
-/// other language: no "in", "an", "was", "will", "also").
-const GERMAN_WORDS: &[&str] = &[
-    "der", "die", "das", "und", "ist", "nicht", "ich", "wir", "sie", "mit", "auf", "für", "ein", "eine", "einen", "dem",
-    "den", "des", "dass", "wird", "werden", "auch", "oder", "zu", "im", "nur", "bei", "von", "aus", "nach", "wie",
-    "als", "sind", "hat", "haben", "noch", "sich", "aber", "wenn", "kann", "können", "über", "zum", "zur", "durch",
-];
-const ENGLISH_WORDS: &[&str] = &[
-    "the", "and", "is", "are", "were", "not", "with", "for", "this", "that", "these", "those", "you", "we", "they",
-    "it", "of", "to", "on", "at", "by", "from", "as", "be", "have", "has", "would", "can", "could", "should", "or",
-    "but", "if", "which", "what", "there", "their", "our", "your", "thanks",
-];
-
-/// The language a LanguageTool check names: German or English, by the words
-/// only one of them has (a word with ä, ö, ü or ß counts as German), or
-/// "auto" when the text gives no hint or as many of each. LanguageTool's own
-/// detection took German lists of names and codes for Dutch or Catalan
-/// ("Schutzhütten" → "Schuilhutten"). A word in capitals ("AT 73-16") is a
-/// code, not a word.
-fn languagetool_language(text: &str) -> &'static str {
-    let (mut german, mut english) = (0, 0);
-    for word in text.split(|c: char| !c.is_alphabetic()).filter(|word| !word.is_empty()) {
-        let capitals = word.chars().count() > 1 && word.chars().all(char::is_uppercase);
-        if capitals {
-            continue;
-        }
-        let lower = word.to_lowercase();
-        if lower.contains(['ä', 'ö', 'ü', 'ß']) || GERMAN_WORDS.contains(&lower.as_str()) {
-            german += 1;
-        } else if ENGLISH_WORDS.contains(&lower.as_str()) {
-            english += 1;
-        }
-    }
-    match german.cmp(&english) {
-        std::cmp::Ordering::Greater => "de-DE",
-        std::cmp::Ordering::Less => "en-US",
-        std::cmp::Ordering::Equal => "auto",
+/// The user's languages (`text_languages`), known codes only, in the order
+/// of `languages::EU`; the default ones when none is left.
+fn text_languages_of(codes: &[String]) -> Vec<String> {
+    let known: Vec<String> = languages::of(codes).iter().map(|language| language.code.to_string()).collect();
+    if known.is_empty() {
+        default_text_languages()
+    } else {
+        known
     }
 }
 
-/// Whether a LanguageTool language code is one Emendo expects (German or
-/// English); findings in any other language are not shown.
-fn expected_language(code: &str) -> bool {
-    code.starts_with("de") || code.starts_with("en")
+/// What LanguageTool is asked to check a text as.
+#[derive(Debug, PartialEq, Eq)]
+enum LanguageToolLanguage {
+    /// The text is in this language (LanguageTool's code, e.g. "de-DE").
+    Named(&'static str),
+    /// No clear hint: LanguageTool detects it, preferring the user's languages.
+    Auto,
+    /// The text is in one of the user's languages that LanguageTool does
+    /// not check (e.g. Finnish): no request.
+    Unchecked,
+}
+
+/// The language a LanguageTool check names: the one of the user's languages
+/// the text's words and letters point to (see `languages::detect`), or
+/// `Auto` when they give no hint or tie. LanguageTool's own detection took
+/// German lists of names and codes for Dutch or Catalan ("Schutzhütten" →
+/// "Schuilhutten"), and on its own takes "Hi Vera," for Catalan.
+fn languagetool_language(text: &str, codes: &[String]) -> LanguageToolLanguage {
+    let candidates = languages::of(&text_languages_of(codes));
+    match languages::detect(text, &candidates, languages::Margin::Plurality) {
+        Some(language) => language.languagetool.map_or(LanguageToolLanguage::Unchecked, LanguageToolLanguage::Named),
+        None => LanguageToolLanguage::Auto,
+    }
+}
+
+/// Whether a LanguageTool language code ("de-DE", "fr") is one of the
+/// user's languages; findings in any other language are not shown.
+fn expected_language(code: &str, codes: &[String]) -> bool {
+    languages::by_code(code).is_some_and(|language| text_languages_of(codes).iter().any(|own| own == language.code))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3365,11 +3381,11 @@ struct LanguageToolResponse {
     matches: Vec<LanguageToolMatch>,
     /// The language the text was checked in (named or detected).
     #[serde(default)]
-    language: Option<LanguageToolLanguage>,
+    language: Option<LanguageToolDetected>,
 }
 
 #[derive(Debug, Deserialize)]
-struct LanguageToolLanguage {
+struct LanguageToolDetected {
     #[serde(default)]
     code: String,
 }
@@ -3413,12 +3429,12 @@ fn languagetool_message(message: &str) -> String {
 /// style findings go to "style", everything else (spelling, grammar,
 /// punctuation, typography) to "correctness". Matches whose category is not
 /// enabled, or that offer no replacement, are left out, and all of them when
-/// LanguageTool checked the text as neither German nor English.
-fn languagetool_issues(text: &str, response: LanguageToolResponse, categories: &[Category]) -> Vec<Issue> {
-    // Detected as neither German nor English: its findings would "correct"
-    // the text into that language.
+/// LanguageTool checked the text in none of the user's languages (`codes`).
+fn languagetool_issues(text: &str, response: LanguageToolResponse, categories: &[Category], codes: &[String]) -> Vec<Issue> {
+    // Detected as another language: its findings would "correct" the text
+    // into that language.
     if let Some(code) = response.language.as_ref().map(|language| language.code.as_str()) {
-        if !code.is_empty() && !expected_language(code) {
+        if !code.is_empty() && !expected_language(code, codes) {
             log!("[emendo] languagetool-language-dropped code={code} matches={}", response.matches.len());
             return Vec::new();
         }
@@ -3500,30 +3516,59 @@ async fn check_languagetool(text: String, state: State<'_, AppState>) -> Result<
     result
 }
 
+/// Languages LanguageTool has variants of; for the others it refuses a
+/// preferred variant.
+const LANGUAGETOOL_VARIANT_LANGUAGES: &[&str] = &["de", "en", "pt"];
+
 /// The form a LanguageTool check sends: the text, its language (see
-/// `languagetool_language`) and the rules the user turned off.
-fn languagetool_form(config: &AppConfig, text: &str) -> Vec<(&'static str, String)> {
-    let language = languagetool_language(text);
-    let mut form = vec![("text", text.to_string()), ("language", language.to_string())];
-    // Only with "auto": LanguageTool refuses preferred variants when the
-    // language is named.
-    if language == "auto" {
-        form.push(("preferredVariants", LANGUAGETOOL_VARIANTS.to_string()));
-        form.push(("preferredLanguages", LANGUAGETOOL_LANGUAGES.to_string()));
+/// `languagetool_language`) and the rules the user turned off. `None` when
+/// LanguageTool cannot check the text: it is in one of the user's languages
+/// LanguageTool does not know, or none of them is one it knows.
+fn languagetool_form(config: &AppConfig, text: &str) -> Option<Vec<(&'static str, String)>> {
+    let own: Vec<&languages::Language> =
+        languages::of(&text_languages_of(&config.text_languages)).into_iter().filter(|language| language.languagetool.is_some()).collect();
+    if own.is_empty() {
+        return None;
+    }
+    let mut form = vec![("text", text.to_string())];
+    match languagetool_language(text, &config.text_languages) {
+        LanguageToolLanguage::Unchecked => return None,
+        LanguageToolLanguage::Named(code) => form.push(("language", code.to_string())),
+        // Only with "auto": LanguageTool refuses preferred variants when
+        // the language is named. Short paragraphs ("Hi Vera,") are too
+        // little to detect a language from; preferring the user's settles
+        // such cases, while longer text in another language is still
+        // recognised as such (and dropped, see `languagetool_issues`).
+        LanguageToolLanguage::Auto => {
+            form.push(("language", "auto".to_string()));
+            let variants: Vec<&str> = own
+                .iter()
+                .filter(|language| LANGUAGETOOL_VARIANT_LANGUAGES.contains(&language.code))
+                .filter_map(|language| language.languagetool)
+                .collect();
+            if !variants.is_empty() {
+                form.push(("preferredVariants", variants.join(",")));
+            }
+            form.push(("preferredLanguages", own.iter().map(|language| language.code).collect::<Vec<_>>().join(",")));
+        }
     }
     if !config.disabled_rules.is_empty() {
         form.push(("disabledRules", config.disabled_rules.join(",")));
     }
-    form
+    Some(form)
 }
 
 async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) -> Result<Analysis, String> {
+    let Some(form) = languagetool_form(config, text) else {
+        log!("[emendo] languagetool-skipped chars={} reason=language", text.chars().count());
+        return Ok(Analysis { issues: Vec::new() });
+    };
     let started = std::time::Instant::now();
     let response = state
         .client
         .post(languagetool_endpoint(&config.languagetool_url))
         .timeout(std::time::Duration::from_secs(20))
-        .form(&languagetool_form(config, text))
+        .form(&form)
         .send()
         .await;
     let response = match response {
@@ -3556,7 +3601,7 @@ async fn languagetool_request(state: &AppState, config: &AppConfig, text: &str) 
             return Err(format!("Invalid LanguageTool response: {e}"));
         }
     };
-    let issues = languagetool_issues(text, parsed, &config.categories);
+    let issues = languagetool_issues(text, parsed, &config.categories, &config.text_languages);
     log!(
         "[emendo] languagetool chars={} issues={} ms={} rules={}",
         text.chars().count(),
@@ -3578,8 +3623,15 @@ fn languagetool_fingerprint_of(config: &AppConfig) -> String {
     let mut disabled = config.disabled_rules.clone();
     disabled.sort();
     // "lang": the language is named (languagetool_language), not detected:
-    // findings cached before are not reused.
-    let source = format!("{}\n{}\n{}\nlang", languagetool_endpoint(&config.languagetool_url), enabled.join(","), disabled.join(","));
+    // findings cached before are not reused. Another choice of languages
+    // names other ones.
+    let source = format!(
+        "{}\n{}\n{}\nlang:{}",
+        languagetool_endpoint(&config.languagetool_url),
+        enabled.join(","),
+        disabled.join(","),
+        text_languages_of(&config.text_languages).join(",")
+    );
     format!("{:016x}", fnv1a(&source))
 }
 
@@ -4970,6 +5022,7 @@ pub fn run() {
             get_process_path,
             get_appearance,
             open_accessibility_settings,
+            open_project_page,
             check_text,
             check_languagetool,
             languagetool_fingerprint,
@@ -5608,7 +5661,7 @@ mod tests {
                 {"message":"No suggestion","offset":3,"length":3,"replacements":[],"rule":{"id":"X","issueType":"grammar"}}
             ]}"#,
         );
-        let issues = languagetool_issues(text, response, &default_categories());
+        let issues = languagetool_issues(text, response, &default_categories(), &default_text_languages());
         assert_eq!(issues.len(), 2);
         assert_eq!((issues[0].start, issues[0].end), (15, 24));
         assert_eq!(issues[0].original, "Ergebniss");
@@ -5637,7 +5690,7 @@ mod tests {
         );
         let mut categories = default_categories();
         categories.iter_mut().filter(|c| c.id == "style").for_each(|c| c.enabled = false);
-        let issues = languagetool_issues(text, response, &categories);
+        let issues = languagetool_issues(text, response, &categories, &default_text_languages());
         // "b" overlaps "a" (kept: it starts first), "c" runs past the text,
         // "d" belongs to the disabled style category.
         assert_eq!(issues.len(), 1);
@@ -5787,43 +5840,70 @@ mod tests {
     #[test]
     fn languagetool_form_disables_rules() {
         let mut config = AppConfig::default();
-        let form = languagetool_form(&config, "Ein Text.");
+        let form = languagetool_form(&config, "Ein Text.").unwrap();
         assert!(form.iter().all(|(key, _)| *key != "disabledRules"), "no rules turned off: no field");
         assert!(form.contains(&("text", "Ein Text.".to_string())));
         config.disabled_rules = vec!["A".into(), "B".into()];
-        let form = languagetool_form(&config, "Ein Text.");
+        let form = languagetool_form(&config, "Ein Text.").unwrap();
         assert!(form.contains(&("disabledRules", "A,B".to_string())), "{form:?}");
     }
 
     #[test]
     fn languagetool_language_is_german_or_english_when_the_text_says_so() {
+        let language = |text: &str| match languagetool_language(text, &default_text_languages()) {
+            LanguageToolLanguage::Named(code) => code,
+            LanguageToolLanguage::Auto => "auto",
+            LanguageToolLanguage::Unchecked => "unchecked",
+        };
         // Telemetry: LanguageTool took these for Dutch and Catalan
         // ("Schutzhütten" → "Schuilhutten", "Bedrohungen" → "Badoquegen").
-        assert_eq!(
-            languagetool_language("AT 73-16 Schutzhütten (Tourismus), AT 73-18 Hangsicherung (Wein/Obst), nur ein mögliches Projektthema"),
-            "de-DE"
-        );
-        assert_eq!(languagetool_language("13 (Landnutzungswandel, Bedrohungen); F; A Altklausur f003 Nr. 6 (auch f004 Nr. 7)"), "de-DE");
-        assert_eq!(languagetool_language("Die Ergebnisse sind gut und wir sind zufrieden."), "de-DE");
-        assert_eq!(languagetool_language("I hope this fits the plan of the project."), "en-US");
-        assert_eq!(languagetool_language("The results are good, and we are happy with them."), "en-US");
+        assert_eq!(language("AT 73-16 Schutzhütten (Tourismus), AT 73-18 Hangsicherung (Wein/Obst), nur ein mögliches Projektthema"), "de-DE");
+        assert_eq!(language("13 (Landnutzungswandel, Bedrohungen); F; A Altklausur f003 Nr. 6 (auch f004 Nr. 7)"), "de-DE");
+        assert_eq!(language("Die Ergebnisse sind gut und wir sind zufrieden."), "de-DE");
+        assert_eq!(language("I hope this fits the plan of the project."), "en-US");
+        assert_eq!(language("The results are good, and we are happy with them."), "en-US");
         // English with a German name in it stays English.
-        assert_eq!(languagetool_language("Thanks to the team at Thünen for the data."), "en-US");
+        assert_eq!(language("Thanks to the team at Thünen for the data."), "en-US");
         // No hint either way: LanguageTool decides, preferring German and English.
-        assert_eq!(languagetool_language("Hi Vera,"), "auto");
-        assert_eq!(languagetool_language("AT 73-16, AT 73-18"), "auto");
+        assert_eq!(language("Hi Vera,"), "auto");
+        assert_eq!(language("AT 73-16, AT 73-18"), "auto");
+    }
+
+    #[test]
+    fn languagetool_language_follows_the_users_languages() {
+        let codes: Vec<String> = ["de", "fr", "fi"].map(String::from).to_vec();
+        let french = "Les résultats sont bons et nous sommes contents de la suite.";
+        assert_eq!(languagetool_language(french, &codes), LanguageToolLanguage::Named("fr"));
+        // Not among the user's languages: LanguageTool decides (and its
+        // findings are dropped unless it lands on one of them).
+        assert_eq!(languagetool_language("Nous sommes contents.", &default_text_languages()), LanguageToolLanguage::Auto);
+        // Finnish, which LanguageTool does not check: no request.
+        assert_eq!(languagetool_language("Tämä on lyhyt teksti, ja se ei ole pitkä.", &codes), LanguageToolLanguage::Unchecked);
+        let mut config = AppConfig::default();
+        config.text_languages = codes;
+        assert!(languagetool_form(&config, "Tämä on lyhyt teksti, ja se ei ole pitkä.").is_none());
+        let form = languagetool_form(&config, "Hi Vera,").unwrap();
+        assert!(form.contains(&("preferredLanguages", "de,fr".to_string())), "{form:?}");
+        assert!(form.contains(&("preferredVariants", "de-DE".to_string())), "{form:?}");
+        config.text_languages = vec!["fi".into()];
+        assert!(languagetool_form(&config, "Hi Vera,").is_none(), "no language LanguageTool knows");
+        assert!(expected_language("fr-FR", &["fr".into()]));
+        assert!(!expected_language("fr", &default_text_languages()));
+        assert_eq!(text_languages_of(&["xx".into()]), default_text_languages(), "unknown codes: the default");
+        assert_eq!(text_languages_of(&["fr".into(), "de-AT".into()]), ["de", "fr"]);
     }
 
     #[test]
     fn languagetool_form_names_the_language() {
         let config = AppConfig::default();
-        let form = languagetool_form(&config, "Das ist ein Satz und noch einer.");
+        let form = languagetool_form(&config, "Das ist ein Satz und noch einer.").unwrap();
         assert!(form.contains(&("language", "de-DE".to_string())), "{form:?}");
         // LanguageTool refuses preferred variants with a named language.
         assert!(form.iter().all(|(key, _)| !key.starts_with("preferred")), "{form:?}");
-        let form = languagetool_form(&config, "Hi Vera,");
+        let form = languagetool_form(&config, "Hi Vera,").unwrap();
         assert!(form.contains(&("language", "auto".to_string())), "{form:?}");
         assert!(form.contains(&("preferredLanguages", "de,en".to_string())), "{form:?}");
+        assert!(form.contains(&("preferredVariants", "de-DE,en-US".to_string())), "{form:?}");
     }
 
     #[test]
@@ -5835,12 +5915,12 @@ mod tests {
             )
         };
         let categories = default_categories();
-        assert!(languagetool_issues(text, languagetool_response(&json("ca-ES")), &categories).is_empty(), "Catalan: dropped");
-        assert_eq!(languagetool_issues(text, languagetool_response(&json("en-US")), &categories).len(), 1);
-        assert_eq!(languagetool_issues(text, languagetool_response(&json("de-DE")), &categories).len(), 1);
+        assert!(languagetool_issues(text, languagetool_response(&json("ca-ES")), &categories, &default_text_languages()).is_empty(), "Catalan: dropped");
+        assert_eq!(languagetool_issues(text, languagetool_response(&json("en-US")), &categories, &default_text_languages()).len(), 1);
+        assert_eq!(languagetool_issues(text, languagetool_response(&json("de-DE")), &categories, &default_text_languages()).len(), 1);
         // A server that names no language: kept.
         let unnamed = r#"{"matches":[{"message":"m","offset":0,"length":2,"replacements":[{"value":"Hi ha"}],"rule":{"id":"R","issueType":"grammar"}}]}"#;
-        assert_eq!(languagetool_issues(text, languagetool_response(unnamed), &categories).len(), 1);
+        assert_eq!(languagetool_issues(text, languagetool_response(unnamed), &categories, &default_text_languages()).len(), 1);
     }
 
     #[test]
@@ -6173,6 +6253,7 @@ mod tests {
         let message = rewrite_message(
             "Contribution to Task 3.2 by updating the method and data to create a new version of the database.",
             "Formuliere den Text um.",
+            &default_text_languages(),
         );
         assert_eq!(
             message,
@@ -6180,15 +6261,17 @@ mod tests {
              write the result in English.\n\nText:\nContribution to Task 3.2 by updating the method and data to create a new \
              version of the database."
         );
-        assert_eq!(text_language("Die Zahlen für 2020 basieren auf dem Datensatz und sind vergleichbar."), Some("German"));
-        assert_eq!(text_language("Please do so until December."), None, "one word is not enough");
-        assert_eq!(text_language("The Thünen-Institut und die Daten of the EU"), None, "mixed");
-        assert_eq!(text_language("Hallo"), None);
+        assert_eq!(text_language("Die Zahlen für 2020 basieren auf dem Datensatz und sind vergleichbar.", &default_text_languages()), Some("German"));
+        assert_eq!(text_language("Please do so until December.", &default_text_languages()), None, "one word is not enough");
+        assert_eq!(text_language("The Thünen-Institut und die Daten of the EU", &default_text_languages()), None, "mixed");
+        assert_eq!(text_language("Hallo", &default_text_languages()), None);
+        assert_eq!(text_language("Nous avons mis à jour la méthode et les données pour la base.", &["fr".into(), "it".into(), "es".into()]), Some("French"));
+        assert_eq!(text_language("Abbiamo aggiornato il metodo e i dati per creare una nuova versione della banca dati.", &["fr".into(), "it".into(), "es".into()]), Some("Italian"));
     }
 
     #[test]
     fn rewrite_message_puts_the_instruction_before_the_text() {
-        assert_eq!(rewrite_message("Hallo", " Shorten it. "), "Instruction: Shorten it.\n\nText:\nHallo");
+        assert_eq!(rewrite_message("Hallo", " Shorten it. ", &default_text_languages()), "Instruction: Shorten it.\n\nText:\nHallo");
     }
 
     #[test]
@@ -6197,7 +6280,7 @@ mod tests {
         // not read as a break: they answered with one paragraph, and the
         // card puts the field's breaks back only for as many paragraphs.
         assert_eq!(
-            rewrite_message("Eins.\rZwei.\r\rDrei.\r\nVier.", "Rephrase."),
+            rewrite_message("Eins.\rZwei.\r\rDrei.\r\nVier.", "Rephrase.", &default_text_languages()),
             "Instruction: Rephrase.\n\nText:\nEins.\nZwei.\n\nDrei.\nVier."
         );
     }

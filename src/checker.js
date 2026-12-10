@@ -14,6 +14,7 @@
 import { invoke } from "./bridge.js";
 import { doublesWord, settleFindings as settle } from "./findings.js";
 import { anchor, createVerdicts } from "./sentence-verdicts.js";
+import { germanQuotesApply } from "./languages.js";
 import { quoteIssues, QUOTE_RULE, RULE_SOURCE, withoutLocalQuotes } from "./quotes.js";
 import { capitalizesContinuation } from "./sentence-start.js";
 import { contextAround, contextFromSegments, hash, rewrittenSegments, splitLong, splitSegments } from "./segments.js";
@@ -584,13 +585,16 @@ export function createChecker({
     },
 
     /**
-     * Whether the local rules (quotes.js) report: when "correctness" is on
-     * and their rule is not among the turned-off ones (`config.categories`,
-     * `config.disabled_rules`).
+     * Whether the local rules (quotes.js) report: when "correctness" is on,
+     * their rule is not among the turned-off ones (`config.categories`,
+     * `config.disabled_rules`) and the user writes German but no language
+     * that closes „ with ” (`config.text_languages`).
      */
-    setLocalRules({ categories, disabledRules }) {
+    setLocalRules({ categories, disabledRules, textLanguages }) {
       const enabled =
-        (categories || []).some((category) => category.enabled && category.id === "correctness") && !(disabledRules || []).includes(QUOTE_RULE);
+        (categories || []).some((category) => category.enabled && category.id === "correctness") &&
+        !(disabledRules || []).includes(QUOTE_RULE) &&
+        germanQuotesApply(textLanguages);
       if (enabled === localRules) return;
       localRules = enabled;
       onChange();

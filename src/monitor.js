@@ -359,7 +359,7 @@ export async function initMain() {
     listen("config-changed", ({ payload }) => {
       // The payload is the full configuration: the parts the main window
       // keeps in its own state are copied over, all the rest stays.
-      const { excluded_apps, dictionary, default_action, translate_language, telemetry_extended, wrong_suggestions, disabled_rules, categories } = payload;
+      const { excluded_apps, dictionary, default_action, translate_language, telemetry_extended, wrong_suggestions, disabled_rules, categories, text_languages } = payload;
       const added = (dictionary || []).filter((word) => !(state.config.dictionary || []).includes(word));
       const rulesChanged = (disabled_rules || []).join(",") !== (state.config.disabled_rules || []).join(",");
       state.config = { ...state.config, excluded_apps, dictionary, default_action, translate_language, telemetry_extended, wrong_suggestions, disabled_rules };
@@ -371,7 +371,7 @@ export async function initMain() {
       if (select && !isEditing(select)) select.value = default_action;
       checker.setDictionary(dictionary || []);
       checker.setWrong(wrong_suggestions || []);
-      checker.setLocalRules({ categories, disabledRules: disabled_rules });
+      checker.setLocalRules({ categories, disabledRules: disabled_rules, textLanguages: text_languages });
       // LanguageTool's fingerprint covers the turned-off rules: re-check.
       if (rulesChanged) void refreshFingerprint();
       schedulePublish();
@@ -405,7 +405,7 @@ export async function initMain() {
   syncOutcomeTracker();
   checker.setDictionary(state.config.dictionary || []);
   checker.setWrong(state.config.wrong_suggestions || []);
-  checker.setLocalRules({ categories: state.config.categories, disabledRules: state.config.disabled_rules });
+  checker.setLocalRules({ categories: state.config.categories, disabledRules: state.config.disabled_rules, textLanguages: state.config.text_languages });
   state.accessibility = await invoke("get_accessibility_status");
   renderSettings();
   await refreshFingerprint();

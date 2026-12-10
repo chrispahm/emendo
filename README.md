@@ -22,7 +22,7 @@ Emendo is a writing assistant like Grammarly, for organisations that must not se
 - **LanguageTool (optional).** A [LanguageTool](https://languagetool.org) server adds a fast rule-based check. The model reviews each finding in context before it is shown, and drops the wrong ones (names flagged as misspelled, for example).
 - **Long documents.** Emendo checks the paragraph you are working on and the text on screen. *Check Whole Document* in the menu of Emendo's icon checks all of it.
 - **Status at a glance.** Emendo's icon sits in the menu bar on macOS and in the notification area of the taskbar on Windows. A green dot means Emendo is checking in the app in front. A red dot means something is wrong, for example the server cannot be reached. You can turn Emendo off per app, permanently or for an hour. Terminals, code editors and password managers are off by default, and password fields are never read.
-- **English and German** user interface.
+- **All 24 official languages of the EU.** Emendo checks texts in any of them, and its interface speaks each of them. Under *Settings → General* you choose the languages you write in: LanguageTool checks those (it has no rules for Bulgarian, Croatian, Czech, Estonian, Finnish, Hungarian, Latvian, Lithuanian or Maltese; texts in these are checked by the model alone).
 
 ## Installation
 
@@ -50,13 +50,15 @@ Open the settings from Emendo's icon in the menu bar (macOS) or the notification
 
 | Page | What you set there |
 |---|---|
-| **General** | Language of the interface, start at login, the shortcut for *Improve selection*. |
+| **General** | Language of the interface, the languages of your texts, start at login, the shortcut for *Improve selection*. |
 | **Language model** | Provider, server URL, model (empty: the server's first model) and API key. *Debounce* is how long Emendo waits after you type before it checks. *Temperature* sets how much the model's answers vary. |
 | **LanguageTool** | Server URL. Your dictionary: words that are never flagged as misspelled. The suggestions you marked as wrong, and LanguageTool rules you turned off. |
 | **Categories** | What the model checks for: name, colour and prompt of each category. |
 | **Rewrite** | The modes of the rewrite card and their instructions, and which tab the card opens with. `{language}` in an instruction is replaced by the target language chosen in the card. |
 | **Apps** | Apps in which Emendo reads and checks nothing. |
 | **Diagnostics** | Where a check stops, if it does. Error reports and telemetry, both off until you agree. |
+| **What's new** | The changes of each version. Below it in the sidebar: the version you run and *Check for updates*. |
+| **About Emendo** | Links to the source code, the issues and all releases; the licence (EUPL-1.2). |
 
 ![Language model settings](docs/images/settings-model.png)
 
@@ -80,7 +82,7 @@ docker run -d --name languagetool --restart unless-stopped -p 8010:8010 \
   erikvl87/languagetool:latest
 ```
 
-The [n-gram data](https://languagetool.org/download/ngram-data/) for German and English helps with confusions such as *das/dass*. The server has no authentication, so run it only inside your network.
+The [n-gram data](https://languagetool.org/download/ngram-data/) (available for German, English, Spanish, French, Italian, Dutch and Portuguese, among others) helps with confusions such as *das/dass*. The server has no authentication, so run it only inside your network.
 
 ## Development
 

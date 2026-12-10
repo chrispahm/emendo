@@ -16,6 +16,28 @@ use std::{
 const LOCALES: &[(&str, &str)] = &[
     ("en", include_str!("../../src/locales/en.json")),
     ("de", include_str!("../../src/locales/de.json")),
+    ("bg", include_str!("../../src/locales/bg.json")),
+    ("cs", include_str!("../../src/locales/cs.json")),
+    ("da", include_str!("../../src/locales/da.json")),
+    ("el", include_str!("../../src/locales/el.json")),
+    ("es", include_str!("../../src/locales/es.json")),
+    ("et", include_str!("../../src/locales/et.json")),
+    ("fi", include_str!("../../src/locales/fi.json")),
+    ("fr", include_str!("../../src/locales/fr.json")),
+    ("ga", include_str!("../../src/locales/ga.json")),
+    ("hr", include_str!("../../src/locales/hr.json")),
+    ("hu", include_str!("../../src/locales/hu.json")),
+    ("it", include_str!("../../src/locales/it.json")),
+    ("lt", include_str!("../../src/locales/lt.json")),
+    ("lv", include_str!("../../src/locales/lv.json")),
+    ("mt", include_str!("../../src/locales/mt.json")),
+    ("nl", include_str!("../../src/locales/nl.json")),
+    ("pl", include_str!("../../src/locales/pl.json")),
+    ("pt", include_str!("../../src/locales/pt.json")),
+    ("ro", include_str!("../../src/locales/ro.json")),
+    ("sk", include_str!("../../src/locales/sk.json")),
+    ("sl", include_str!("../../src/locales/sl.json")),
+    ("sv", include_str!("../../src/locales/sv.json")),
 ];
 
 /// Index into LOCALES of the language the UI uses.
@@ -109,11 +131,26 @@ mod tests {
     }
 
     #[test]
+    fn every_locale_file_is_listed() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/locales");
+        let mut files: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.strip_suffix(".json").map(str::to_string))
+            .collect();
+        files.sort();
+        let mut listed: Vec<String> = LOCALES.iter().map(|(code, _)| code.to_string()).collect();
+        listed.sort();
+        assert_eq!(files, listed);
+    }
+
+    #[test]
     fn matches_regional_codes() {
         assert_eq!(supported("de-DE"), Some("de"));
         assert_eq!(supported("de_AT"), Some("de"));
         assert_eq!(supported("EN"), Some("en"));
-        assert_eq!(supported("fr-FR"), None);
+        assert_eq!(supported("fr-FR"), Some("fr"));
+        assert_eq!(supported("pt_BR"), Some("pt"));
+        assert_eq!(supported("ja-JP"), None);
         assert_eq!(supported(""), None);
     }
 

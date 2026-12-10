@@ -356,7 +356,10 @@ function rewriteBodyHtml(rw, view) {
 
 function languageOptions(selected) {
   const names = new Intl.DisplayNames([getLanguage()], { type: "language", languageDisplay: "dialect" });
-  return TARGET_LANGUAGES.map((code) => `<option value="${code}"${code === selected ? " selected" : ""}>${escapeHtml(names.of(code) || code)}</option>`).join("");
+  return TARGET_LANGUAGES.map((code) => ({ code, name: names.of(code) || code }))
+    .sort((a, b) => a.name.localeCompare(b.name, getLanguage()))
+    .map(({ code, name }) => `<option value="${code}"${code === selected ? " selected" : ""}>${escapeHtml(name)}</option>`)
+    .join("");
 }
 
 export function renderRewriteCard(card) {

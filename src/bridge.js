@@ -88,7 +88,7 @@ const MOCK_WRONG = params.get("wrong") === "1"
   : [];
 
 const mockCommands = {
-  get_config: () => ({ provider: params.get("provider") || "custom", base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "", compose_context: null, start_at_login: true, telemetry_url: null, telemetry_errors: false, telemetry_extended: false, telemetry_asked: false, wrong_suggestions: MOCK_WRONG, disabled_rules: [], learn_from_wrong: null }),
+  get_config: () => ({ provider: params.get("provider") || "custom", base_url: "http://localhost:8000/v1/", model: "", api_key: "", debounce_ms: 450, temperature: 0.1, categories: MOCK_CATEGORIES, excluded_apps: [{ bundle_id: "com.apple.Terminal", name: "Terminal" }, { bundle_id: "com.microsoft.VSCode", name: "Visual Studio Code" }], languagetool_enabled: false, languagetool_url: "", dictionary: ["Thünen"], language: params.get("lang") || "", rewrite_modes: MOCK_MODES, default_action: "improve", translate_language: "", compose_context: null, start_at_login: true, telemetry_url: null, telemetry_errors: false, telemetry_extended: false, telemetry_asked: false, wrong_suggestions: MOCK_WRONG, disabled_rules: [], learn_from_wrong: null, text_languages: ["de", "en"] }),
   get_telemetry_info: () => ({ install_id: "3f2b9999-mock", url: params.get("consent") === "1" ? "https://key@host/glitchtip/1" : "" }),
   request_deletion: () => null,
   add_to_dictionary: () => null,
@@ -184,6 +184,9 @@ const mockCommands = {
   hide_overlay: () => null,
   refresh_field: () => null,
   open_accessibility_settings: () => null,
+  open_project_page: () => null,
+  app_version: () => ({ version: "0.2.8", commit: "mock", dev: true }),
+  check_updates: () => ({ status: "dev" }),
   set_overlay_expanded: ({ expanded, cardHeight, cardWidth: width, anchor }) => {
     // Same geometry as anchored_frame() in lib.rs (gap 6), for the mock word.
     const style = getComputedStyle(document.documentElement);

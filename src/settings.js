@@ -8,6 +8,9 @@ import { formatShortcut, heldModifiers, recordShortcut } from "./shortcut.js";
 import { reportFailure } from "./telemetry.js";
 import { ICONS, diagnosticError, escapeHtml } from "./ui.js";
 import { ruleOffers } from "./wrong.js";
+import { localized, releaseDate, releasesFor } from "./changelog.js";
+import { DEFAULT_TEXT_LANGUAGES, languagesByName } from "./languages.js";
+import appIcon from "../src-tauri/icons/app-icon.svg?url";
 
 /** Sets a status: a translation key, or a function returning the text (for composed ones). */
 export function setDiagnostic(name, key, params) {
@@ -51,7 +54,19 @@ const PAGES = [
   { id: "apps", icon: "apps" },
   { id: "diagnostics", icon: "pulse" },
 ];
+/** At the bottom of the sidebar, above the version. */
+const FOOTER_PAGES = [
+  { id: "news", icon: "book" },
+  { id: "about", icon: "info" },
+];
+/** All pages, in the order the arrow keys go through them. */
+const NAV_PAGES = [...PAGES, ...FOOTER_PAGES];
 const PAGE_KEY = "emendo.page";
+
+const navItem = ({ id, icon }) => `
+          <button class="nav-item" id="tab-${id}" role="tab" type="button" data-page="${id}" aria-controls="page-${id}" aria-selected="false" tabindex="-1">
+            ${ICONS[icon]}<span data-i18n="nav.${id}"></span>${id === "general" ? `<span class="nav-alert" hidden></span>` : ""}
+          </button>`;
 
 const fieldError = (name) => `<p class="field-error" data-for="${name}" hidden></p>`;
 
@@ -61,16 +76,23 @@ let urlEdited = false;
 // The consent dialog was answered (in this session): telemetry_asked saves as true.
 let consentAnswered = false;
 
-/** The version row: version and commit, and "Nach Updates suchen". */
+/** `app_version`'s answer, once it came: the version and commit. */
+let versionInfo = null;
+
+/** The version at the bottom of the sidebar, and "Nach Updates suchen" under it. */
 function renderVersion() {
-  const label = document.querySelector("#app-version");
   const status = document.querySelector("#update-status");
   const button = document.querySelector("#check-updates");
   invoke("app_version")
-    .then((info) => (label.textContent = versionLabel(info)))
+    .then((info) => {
+      versionInfo = info;
+      renderVersionLabels();
+      renderNews();
+    })
     .catch((error) => console.warn("[emendo] reading the version failed", error));
   button.addEventListener("click", async () => {
     button.disabled = true;
+    status.hidden = false;
     status.textContent = t("general.update.checking");
     let result;
     try {
@@ -85,6 +107,68 @@ function renderVersion() {
   });
 }
 
+/** "Version 0.2.7" in the sidebar and on the About page; the commit in its tooltip. */
+function renderVersionLabels() {
+  if (!versionInfo) return;
+  const text = t("about.version", { version: versionInfo.version });
+  for (const node of document.querySelectorAll(".app-version")) {
+    node.textContent = text;
+    node.title = versionLabel(versionInfo);
+  }
+}
+
+/** The "What's new" page: the releases up to the running one, newest first. */
+function renderNews() {
+  const root = document.querySelector("#news-list");
+  if (!root) return;
+  const language = getLanguage();
+  const releases = releasesFor(versionInfo);
+  root.innerHTML = releases
+    .map(
+      (release) => `
+        <div class="news-head">
+          <p class="group-caption">${escapeHtml(releaseDate(release.date, language))}</p>
+          <span class="pill news-version${versionInfo && release.version === versionInfo.version ? " current" : ""}">${escapeHtml(release.version)}</span>
+        </div>
+        <div class="group">
+          ${release.items
+            .map(
+              (item) => `
+            <div class="row news-item">
+              <span class="news-icon">${ICONS[item.icon] || ICONS.sparkle}</span>
+              <span class="row-text"><span class="row-label">${escapeHtml(localized(item.title, language))}</span><span class="row-desc">${escapeHtml(localized(item.text, language))}</span></span>
+            </div>`,
+            )
+            .join("")}
+        </div>`,
+    )
+    .join("");
+}
+
+/** The checkboxes for the languages of the user's texts, named in the UI language. */
+function renderTextLanguages() {
+  const root = document.querySelector("#text-languages");
+  if (!root) return;
+  // Keep what is ticked on screen (a re-render after a language switch).
+  const shown = root.querySelectorAll("input").length;
+  const ticked = shown ? [...root.querySelectorAll("input:checked")].map((input) => input.value) : state.config.text_languages || DEFAULT_TEXT_LANGUAGES;
+  root.innerHTML = languagesByName(getLanguage())
+    .map(
+      ({ code, name, languagetool }) => `
+        <label class="language-chip">
+          <input type="checkbox" name="text_languages" value="${code}"${ticked.includes(code) ? " checked" : ""} />
+          <span>${escapeHtml(name)}${languagetool ? "" : `<span class="language-mark" title="${escapeHtml(t("text_languages.model_only"))}">*</span>`}</span>
+        </label>`,
+    )
+    .join("");
+}
+
+/** The ticked languages; at least one stays ticked (see the change listener). */
+function readTextLanguages(form) {
+  const ticked = [...form.querySelectorAll('input[name="text_languages"]:checked')].map((input) => input.value);
+  return ticked.length ? ticked : state.config.text_languages || DEFAULT_TEXT_LANGUAGES;
+}
+
 export function renderSettings() {
   document.documentElement.classList.add("settings-window");
   // Windows needs no permission for UI Automation, and has a taskbar icon
@@ -94,11 +178,14 @@ export function renderSettings() {
     <div class="settings">
       <div class="drag-strip" data-tauri-drag-region></div>
       <nav class="sidebar" role="tablist" aria-orientation="vertical">
-        ${PAGES.map(({ id, icon }) => `
-          <button class="nav-item" id="tab-${id}" role="tab" type="button" data-page="${id}" aria-controls="page-${id}" aria-selected="false" tabindex="-1">
-            ${ICONS[icon]}<span data-i18n="nav.${id}"></span>${id === "general" ? `<span class="nav-alert" hidden></span>` : ""}
-          </button>`).join("")}
+        ${PAGES.map(navItem).join("")}
         <p id="save-status" class="save-status" role="status"></p>
+        ${FOOTER_PAGES.map(navItem).join("")}
+        <div class="sidebar-version">
+          <span class="app-version"></span>
+          <button id="check-updates" class="sidebar-link" type="button" data-i18n="general.check_updates"></button>
+          <span id="update-status" class="update-status" role="status" hidden></span>
+        </div>
       </nav>
       <form id="config-form" class="content" novalidate>
         <section class="page" id="page-general" role="tabpanel" aria-labelledby="tab-general" hidden>
@@ -119,10 +206,11 @@ export function renderSettings() {
             </div>
             <label class="row"><span class="row-text"><span class="row-label" data-i18n="general.start_at_login"></span><span class="row-desc" data-i18n="general.start_at_login.hint"></span></span><input name="start_at_login" type="checkbox" role="switch" /></label>
           </div>
+          <p class="group-caption" data-i18n="text_languages.title"></p>
           <div class="group">
-            <div class="row">
-              <span class="row-text"><span class="row-label" data-i18n="general.version"></span><span id="app-version" class="row-desc mono"></span><span id="update-status" class="row-desc" role="status"></span></span>
-              <button id="check-updates" class="button" type="button" data-i18n="general.check_updates"></button>
+            <div class="row stacked">
+              <span class="row-desc" data-i18n="text_languages.hint"></span>
+              <div id="text-languages" class="language-chips" role="group" data-i18n-aria-label="text_languages.title"></div>
             </div>
           </div>
           <p class="group-caption" data-i18n="shortcuts.title"></p>
@@ -240,6 +328,42 @@ export function renderSettings() {
             </details>
           </div>
         </section>
+        <section class="page" id="page-news" role="tabpanel" aria-labelledby="tab-news" hidden>
+          <h1 class="page-title" data-i18n="nav.news"></h1>
+          <div id="news-list"></div>
+        </section>
+        <section class="page" id="page-about" role="tabpanel" aria-labelledby="tab-about" hidden>
+          <div class="about-head">
+            <img class="about-icon" src="${appIcon}" alt="" width="72" height="72" />
+            <div>
+              <h1 class="about-name">Emendo</h1>
+              <p class="about-version app-version"></p>
+            </div>
+          </div>
+          <p class="about-tagline" data-i18n="about.tagline"></p>
+          <div class="group">
+            <div class="row">
+              <span class="row-text"><span class="row-label" data-i18n="about.source"></span><span class="row-desc">github.com/chrispahm/emendo</span></span>
+              <button class="button project-link" type="button" data-project-page="home">${ICONS.external}<span data-i18n="about.open"></span></button>
+            </div>
+            <div class="row">
+              <span class="row-text"><span class="row-label" data-i18n="about.issues"></span><span class="row-desc" data-i18n="about.issues.hint"></span></span>
+              <button class="button project-link" type="button" data-project-page="issues">${ICONS.external}<span data-i18n="about.open"></span></button>
+            </div>
+            <div class="row">
+              <span class="row-text"><span class="row-label" data-i18n="about.releases"></span><span class="row-desc" data-i18n="about.releases.hint"></span></span>
+              <button class="button project-link" type="button" data-project-page="releases">${ICONS.external}<span data-i18n="about.open"></span></button>
+            </div>
+          </div>
+          <p class="group-caption" data-i18n="about.license"></p>
+          <div class="group">
+            <div class="row">
+              <span class="row-text"><span class="row-label">European Union Public Licence 1.2 (EUPL-1.2)</span><span class="row-desc" data-i18n="about.license.hint"></span></span>
+              <button class="button project-link" type="button" data-project-page="license">${ICONS.external}<span data-i18n="about.open"></span></button>
+            </div>
+          </div>
+          <p class="about-copyright">© 2026 Christoph Pahmeyer</p>
+        </section>
       </form>
     </div>
     <dialog id="consent-dialog" class="consent-dialog" aria-labelledby="consent-title">
@@ -272,6 +396,7 @@ export function renderSettings() {
   form.elements.telemetry_extended.checked = Boolean(state.config.telemetry_extended);
   document.querySelector("#telemetry-install-id").textContent = state.telemetry?.install_id ?? "";
   renderVersion();
+  renderTextLanguages();
   renderDictionary();
   renderWrongSuggestions();
   renderCategories(state.config.categories || []);
@@ -353,13 +478,23 @@ export function renderSettings() {
   });
   nav.addEventListener("keydown", (event) => {
     if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    if (!event.target.closest(".nav-item")) return;
     event.preventDefault();
-    const index = PAGES.findIndex(({ id }) => id === currentPage);
-    const next = PAGES[(index + (event.key === "ArrowDown" ? 1 : PAGES.length - 1)) % PAGES.length].id;
+    const index = NAV_PAGES.findIndex(({ id }) => id === currentPage);
+    const next = NAV_PAGES[(index + (event.key === "ArrowDown" ? 1 : NAV_PAGES.length - 1)) % NAV_PAGES.length].id;
     showPage(next);
     document.querySelector(`#tab-${next}`).focus();
   });
   document.querySelector("#language-select").addEventListener("change", (event) => void changeLanguage(event.target.value));
+  for (const button of document.querySelectorAll(".project-link")) {
+    button.addEventListener("click", () => {
+      invoke("open_project_page", { page: button.dataset.projectPage }).catch((error) => console.warn("[emendo] opening the page failed", error));
+    });
+  }
+  // The last language stays ticked: LanguageTool needs one to check in.
+  form.querySelector("#text-languages").addEventListener("change", (event) => {
+    if (!form.querySelector('input[name="text_languages"]:checked')) event.target.checked = true;
+  });
   document.querySelector("#permission-button").addEventListener("click", () => invoke("open_accessibility_settings"));
   document.querySelector("#test-overlay-button").addEventListener("click", testOverlay);
   // Telemetry: the switches follow the shown URL; the first edit of the URL
@@ -384,7 +519,7 @@ export function renderSettings() {
   try {
     page = sessionStorage.getItem(PAGE_KEY) || page;
   } catch {}
-  showPage(PAGES.some(({ id }) => id === page) ? page : "general");
+  showPage(NAV_PAGES.some(({ id }) => id === page) ? page : "general");
   translateSettings();
   maybeShowConsent();
 }
@@ -497,6 +632,9 @@ function translateSettings() {
   translate(app);
   document.querySelectorAll(".list-row").forEach(updateSummary);
   renderLanguageSelect();
+  renderTextLanguages();
+  renderVersionLabels();
+  renderNews();
   renderProviderSelect();
   renderProviderHints();
   renderComposeHint();
@@ -1049,6 +1187,7 @@ function readConfig(form) {
     })(),
     languagetool_enabled: languagetoolEnabled,
     languagetool_url: languagetoolUrl,
+    text_languages: readTextLanguages(form),
     start_at_login: form.elements.start_at_login.checked,
     dictionary: mergeWords(form.elements.dictionary.value.split("\n"), addedWords),
     categories: readList(form, "category"),
@@ -1085,6 +1224,7 @@ export async function scheduleSave() {
     // New modes got their ids: offer them as the default action.
     renderDefaultAction();
     checker.setDictionary(saved.dictionary || []);
+    checker.setLocalRules({ categories: saved.categories, disabledRules: saved.disabled_rules, textLanguages: saved.text_languages });
     const before = state.fingerprints;
     await refreshFingerprint();
     // Results of the old prompts no longer apply; a switch or the API key alone keeps them.

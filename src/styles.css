@@ -113,7 +113,42 @@ html.settings-window[data-material="native"], html.settings-window[data-material
 .nav-item[aria-selected="true"] svg { color: var(--accent-text); }
 .nav-alert { width: 7px; height: 7px; margin-left: auto; border-radius: 50%; background: var(--danger); }
 .nav-alert[hidden] { display: none; }
-.save-status { margin: auto 8px 0; color: var(--text-tertiary); font-size: var(--fs-small); }
+.save-status { margin: auto 8px 8px; color: var(--text-tertiary); font-size: var(--fs-small); }
+/* Bottom of the sidebar: What's new, About, the version and "Check for updates". */
+.sidebar-version { display: flex; flex-direction: column; align-items: flex-start; gap: 3px; margin: 10px 8px 0; padding-top: 10px; border-top: 0.5px solid var(--separator); color: var(--text-secondary); font-size: var(--fs-small); }
+.sidebar-link { border: 0; padding: 0; color: var(--text-secondary); background: none; font-size: var(--fs-small); text-align: left; cursor: pointer; }
+.sidebar-link:hover:not(:disabled) { color: var(--text); text-decoration: underline; }
+.sidebar-link:disabled { opacity: .6; cursor: default; }
+.update-status { color: var(--text-tertiary); line-height: 1.35; }
+.update-status[hidden] { display: none; }
+
+/* What's new: one group per release, under its date and version. */
+.news-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 4px 0 0; }
+.news-head .group-caption { margin-bottom: 6px; }
+.news-version { color: var(--text-secondary); background: var(--hover-bg); font-family: var(--font-mono); font-weight: 500; }
+.news-version.current { color: var(--accent-text); background: var(--accent-soft); }
+.news-item { align-items: flex-start; padding-top: 10px; padding-bottom: 10px; }
+.news-icon { display: grid; flex: none; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--text-secondary); background: var(--hover-bg); }
+.news-icon svg { width: 16px; height: 16px; }
+.news-item .row-text { gap: 2px; }
+
+/* About Emendo. */
+.about-head { display: flex; align-items: center; gap: 16px; margin: 4px 0 12px; }
+.about-icon { flex: none; width: 72px; height: 72px; }
+.about-name { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -.01em; }
+.about-version { margin: 2px 0 0; color: var(--text-secondary); font-size: var(--fs-small); }
+.about-tagline { margin: 0 4px 18px; color: var(--text-secondary); line-height: 1.45; }
+.project-link { display: inline-flex; align-items: center; gap: 5px; }
+.project-link svg { width: 12px; height: 12px; color: var(--text-secondary); }
+.about-copyright { margin: 4px 4px 0; color: var(--text-tertiary); font-size: var(--fs-small); }
+
+/* The languages of the user's texts: a wrap of ticks. */
+.language-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.language-chip { display: inline-flex; align-items: center; gap: 6px; border: 0.5px solid var(--control-border); border-radius: 999px; padding: 3px 10px 3px 7px; background: var(--control-bg); font-size: var(--fs-small); cursor: pointer; user-select: none; }
+.language-chip:has(input:checked) { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: var(--accent-soft); }
+.language-chip input { margin: 0; accent-color: var(--accent); }
+.row.stacked .language-chip input { margin-top: 0; }
+.language-mark { margin-left: 1px; color: var(--text-tertiary); }
 .save-status.error { color: var(--danger); }
 
 .content { position: relative; z-index: 2; overflow-y: auto; margin: 0; border-top: 28px solid var(--window-bg); padding: 4px 28px 40px; background: var(--window-bg); }
