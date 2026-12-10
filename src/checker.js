@@ -440,6 +440,7 @@ export function createChecker({
       const findings = unjudged.map((issue) => ({
         original: text.slice(issue.start, issue.end),
         replacement: issue.replacement ?? "",
+        alternatives: issue.alternatives ?? [],
         message: issue.message ?? "",
         rule: issue.rule ?? "",
         spelling: !!issue.spelling,

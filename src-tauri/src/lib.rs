@@ -1497,6 +1497,11 @@ pub struct Issue {
     pub message: String,
     #[serde(default)]
     pub replacement: Option<String>,
+    /// LanguageTool's further suggestions after `replacement`, in its order:
+    /// it ranks them without the context, so the verdict picks among them
+    /// ("willt": "will", then "willst").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<String>,
     #[serde(default)]
     pub category: Option<String>,
     /// "languagetool" for LanguageTool findings; absent for the model's.
@@ -3394,6 +3399,10 @@ struct LanguageToolRule {
     issue_type: String,
 }
 
+/// How many of LanguageTool's further suggestions the model sees when it
+/// judges a finding.
+const LANGUAGETOOL_ALTERNATIVES: usize = 4;
+
 /// LanguageTool marks suggestions in its messages as
 /// `<suggestion>…</suggestion>`; shown as quotes instead.
 fn languagetool_message(message: &str) -> String {
@@ -3423,7 +3432,17 @@ fn languagetool_issues(text: &str, response: LanguageToolResponse, categories: &
             let end = m.offset.checked_add(m.length)?;
             // A span cut through a surrogate pair is not valid text.
             let original = String::from_utf16(units.get(m.offset..end)?).ok()?;
-            let replacement = m.replacements.into_iter().next()?.value;
+            let mut suggestions = m.replacements.into_iter().map(|r| r.value);
+            let replacement = suggestions.next()?;
+            let mut alternatives: Vec<String> = Vec::new();
+            for value in suggestions {
+                if alternatives.len() == LANGUAGETOOL_ALTERNATIVES {
+                    break;
+                }
+                if value != original && value != replacement && !alternatives.contains(&value) {
+                    alternatives.push(value);
+                }
+            }
             let category = match m.rule.issue_type.as_str() {
                 "style" | "register" => "style",
                 _ => "correctness",
@@ -3437,6 +3456,7 @@ fn languagetool_issues(text: &str, response: LanguageToolResponse, categories: &
                 original,
                 message: languagetool_message(&m.message),
                 replacement: Some(replacement),
+                alternatives,
                 category: Some(category.into()),
                 source: Some("languagetool".into()),
                 spelling: m.rule.issue_type == "misspelling",
@@ -3705,6 +3725,9 @@ Return compact JSON: {\"explanations\":[\"...\"]} with exactly one entry per cha
 struct Finding {
     original: String,
     replacement: String,
+    /// LanguageTool's further suggestions, in its order.
+    #[serde(default)]
+    alternatives: Vec<String>,
     /// LanguageTool's explanation.
     #[serde(default)]
     message: String,
@@ -3751,11 +3774,16 @@ fn verify_message(text: &str, findings: &[Finding], wrong: &[WrongSuggestion]) -
     message.push_str(&format!("Text:\n{}\n\nFindings:\n", text.chars().take(2_000).collect::<String>()));
     for (index, finding) in findings.iter().enumerate() {
         let reason = if finding.spelling { "unknown word" } else { finding.message.as_str() };
+        let suggestions = std::iter::once(&finding.replacement)
+            .chain(&finding.alternatives)
+            .map(|value| serde_json::to_string(value).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(" or ");
         message.push_str(&format!(
             "{}. {} -> {} ({})\n",
             index + 1,
             serde_json::to_string(&finding.original).unwrap_or_default(),
-            serde_json::to_string(&finding.replacement).unwrap_or_default(),
+            suggestions,
             reason.trim()
         ));
     }
@@ -5553,6 +5581,7 @@ mod tests {
             original: original.into(),
             message: String::new(),
             replacement: Some(replacement.into()),
+            alternatives: Vec::new(),
             category: None,
             source: None,
             spelling: false,
@@ -5581,6 +5610,8 @@ mod tests {
         assert_eq!((issues[0].start, issues[0].end), (15, 24));
         assert_eq!(issues[0].original, "Ergebniss");
         assert_eq!(issues[0].replacement.as_deref(), Some("Ergebnis"));
+        assert_eq!(issues[0].alternatives, ["Ergebnisse"], "the further suggestions, for the model's verdict");
+        assert!(issues[1].alternatives.is_empty());
         assert_eq!(issues[0].category.as_deref(), Some("correctness"));
         assert_eq!(issues[0].message, "Möglicher Tippfehler: “Ergebnis”");
         assert_eq!(issues[0].source.as_deref(), Some("languagetool"));
@@ -5695,7 +5726,14 @@ mod tests {
 
     #[test]
     fn verify_message_lists_counter_examples() {
-        let finding = Finding { original: "wir".into(), replacement: "Wir".into(), message: "Capital.".into(), rule: String::new(), spelling: false };
+        let finding = Finding {
+            original: "wir".into(),
+            replacement: "Wir".into(),
+            alternatives: Vec::new(),
+            message: "Capital.".into(),
+            rule: String::new(),
+            spelling: false,
+        };
         let message = verify_message("Hallo Vera, wir.", &[finding], &[wrong_case("Hallo Tom, wir.", "wir", "Wir", "1")]);
         assert!(message.starts_with("The user marked these earlier suggestions as wrong."), "{message}");
         assert!(message.contains("\n\nText:\nHallo Vera, wir."), "{message}");
@@ -5706,6 +5744,7 @@ mod tests {
         let finding = |original: &str, replacement: &str, message: &str, spelling: bool| Finding {
             original: original.into(),
             replacement: replacement.into(),
+            alternatives: Vec::new(),
             message: message.into(),
             rule: String::new(),
             spelling,
@@ -5718,6 +5757,22 @@ mod tests {
         assert!(message.starts_with("Text:\nHi Vera, Pahmeyer here.\n\nFindings:\n"));
         assert!(message.contains("1. \"Pahmeyer\" -> \"Palmeyer\" (unknown word)\n"));
         assert!(message.ends_with("2. \"Hi\" -> \"Hi ha\" (Volíeu dir «hi ha»?)\n"));
+    }
+
+    #[test]
+    fn verify_message_offers_all_suggestions_in_order() {
+        // LanguageTool's first suggestion for "willt" is "will"; the sentence
+        // needs its second, "willst".
+        let finding = Finding {
+            original: "willt".into(),
+            replacement: "will".into(),
+            alternatives: vec!["willst".into(), "wollt".into()],
+            message: String::new(),
+            rule: String::new(),
+            spelling: true,
+        };
+        let message = verify_message("Wenn du es mir geben willt, dann gebe ich es Theresa.", &[finding], &[]);
+        assert!(message.ends_with("1. \"willt\" -> \"will\" or \"willst\" or \"wollt\" (unknown word)\n"), "{message}");
     }
 
     #[test]
