@@ -9,7 +9,7 @@
 export const CHANGELOG = [
   {
     version: "0.2.8",
-    date: "2026-12-09",
+    date: "2026-12-10",
     items: [
       {
         icon: "globe",
@@ -33,6 +33,14 @@ export const CHANGELOG = [
         text: {
           en: "The settings show what changed in each version, the version you have, and links to the source code and to report a problem.",
           de: "Die Einstellungen zeigen, was sich in jeder Version geändert hat, welche Version du hast, und verlinken den Quellcode und die Fehlermeldungen.",
+        },
+      },
+      {
+        icon: "check",
+        title: { en: "Better corrections from LanguageTool", de: "Bessere Korrekturen von LanguageTool" },
+        text: {
+          en: "The model now chooses among all of LanguageTool's suggestions the one that fits the sentence, and no longer \"corrects\" der, die or das where they stand for er, sie or es.",
+          de: "Das Modell wählt jetzt unter allen Vorschlägen von LanguageTool den, der in den Satz passt, und „korrigiert“ der, die oder das nicht mehr, wo sie für er, sie oder es stehen.",
         },
       },
     ],
