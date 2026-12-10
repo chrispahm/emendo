@@ -3760,8 +3760,11 @@ const VERIFY_PROMPT: &str = "A rule-based checker (LanguageTool) flagged passage
 numbered finding, decide from the context whether it is a real error. Such checkers often misfire: on names of \
 people, places, organisations and products, technical terms, abbreviations, code and deliberately used foreign \
 words; on salutations, sign-offs, addresses, lists and headings; on text in another language than the rule's; and \
-with rules that ignore the context or only state a preference. A finding is real only if a careful editor would \
-change the text; an unknown word is wrong only if it misspells an existing word or name, or is the wrong \
+with rules that ignore the context or only state a preference. An agreement finding on \"der\", \"die\" or \"das\" \
+followed by a noun is a false alarm when the word is a pronoun: when \"er\", \"sie\" or \"es\" can stand in its \
+place without changing the sentence (\"ob die Zeit hat\" -> \"ob sie Zeit hat\"; \"weil das Spaß macht\" -> \"weil \
+es Spaß macht\"), answer ok. Only when no pronoun fits is it an article to correct. A finding is real only if a \
+careful editor would change the text; an unknown word is wrong only if it misspells an existing word or name, or is the wrong \
 language's spelling (e.g. English \"Author\" in a German sentence). Return compact JSON: \
 {\"findings\":[{\"ok\":true,\"replacement\":\"\"}]} with exactly one entry per finding, in order. `ok` is true \
 when the text is right as written. For a real error, `replacement` replaces the flagged passage: the checker's \
