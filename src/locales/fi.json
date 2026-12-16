@@ -348,5 +348,6 @@
   "fix.not_found": "Ehdotusta ei löytynyt kentästä",
   "fix.no_selection": "Appi ei sallinut tekstin valitsemista",
   "fix.rejected": "Appi ei hyväksynyt korvausta",
+  "fix.word_web": "Valitse Wordin verkkoversiossa ensin koko kappale ja käytä ehdotus sitten",
   "fix.unreadable": "Asiakirjan tekstiä ei voitu lukea"
 }

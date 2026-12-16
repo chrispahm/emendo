@@ -302,7 +302,7 @@ html[data-material="native"] .overlay-card { box-shadow: none; }
 .suggestion-actions { display: flex; gap: 14px; margin-top: 10px; }
 .ignore, .add-word { border: 0; padding: 0; color: var(--text-secondary); background: transparent; font-size: var(--fs-small); }
 .ignore:hover, .add-word:hover { color: var(--text); }
-.wrong { border: 0; padding: 0; color: var(--text); background: transparent; font-size: var(--fs-small); font-weight: 600; }
+.wrong, .copy-fix { border: 0; padding: 0; color: var(--text); background: transparent; font-size: var(--fs-small); font-weight: 600; }
 .wrong:hover { color: var(--danger); }
 
 /* After "Ist falsch": the panel that asks why, in place of the suggestion. */

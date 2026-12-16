@@ -141,9 +141,112 @@ pub fn mismatch(expected: &[u16], read: &[u16], part_start: usize) -> String {
     )
 }
 
+/// The editing surface of Word (and the other Office apps) for the web, by its
+/// element id, the same in every browser. It shows one paragraph at a time,
+/// and Word keeps a selection of its own: one set through the accessibility
+/// API only moves the browser's. Keys still go to what the user had selected,
+/// so typing a fix over a word deleted the whole selected paragraph
+/// (Firefox, 2026-12-15).
+#[cfg_attr(not(windows), allow(dead_code))] // Only Windows reads the id so far.
+pub fn is_office_web(automation_id: &str) -> bool {
+    automation_id == "WACViewPanel_EditingElement"
+}
+
+/// What to paste over the user's selection, and how the field reads then.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+pub struct Paste {
+    pub text: String,
+    pub expected: String,
+}
+
+/// The `changes` (start, end, new text; first to last, in the field's `text`)
+/// as one paste over the user's own `selection`, for Word for the web. `None`
+/// when the selection does not hold all of them, or with a line break in the
+/// old or new text: the surface then shows another paragraph, and the result
+/// could not be read back.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn paste_over(text: &[u16], selection: (usize, usize), changes: &[(usize, usize, Vec<u16>)]) -> Option<Paste> {
+    const NO_BREAK_SPACE: u16 = 0xA0;
+    let (from, to) = selection;
+    let selected = text.get(from..to)?;
+    let mut pasted = Vec::with_capacity(selected.len());
+    let mut at = from;
+    for (start, end, new) in changes {
+        if *start < at || end < start || *end > to {
+            return None;
+        }
+        pasted.extend_from_slice(&text[at..*start]);
+        pasted.extend_from_slice(new);
+        at = *end;
+    }
+    pasted.extend_from_slice(&text[at..to]);
+    // The no-break space that ends the shown paragraph is not in the document.
+    if to == text.len() && selected.last() == Some(&NO_BREAK_SPACE) && pasted.last() == Some(&NO_BREAK_SPACE) {
+        pasted.pop();
+    }
+    let breaks = |units: &[u16]| units.iter().any(|&unit| is_paragraph_separator(unit) || matches!(unit, 0x0B | 0x2028));
+    if pasted.is_empty() || breaks(selected) || breaks(&pasted) {
+        return None;
+    }
+    let expected = [&text[..from], &pasted, &text[to..]].concat();
+    Some(Paste { text: String::from_utf16_lossy(&pasted), expected: String::from_utf16_lossy(&expected) })
+}
+
+/// Whether the paragraph Word for the web shows reads as expected: it writes
+/// some spaces as no-break spaces and adds one at the end.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn reads_like(expected: &str, read: &str) -> bool {
+    let plain = |text: &str| text.replace('\u{a0}', " ").trim_end().to_string();
+    plain(expected) == plain(read)
+}
+
+/// What a control's own text says about a replacement sent to it.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, PartialEq)]
+pub enum Delivery {
+    Written,
+    Unchanged,
+    /// Changed in some other way.
+    Other,
+}
+
+/// Compares a control's text `before` and `after` it was told to replace
+/// `original` by `replacement`. UI Automation can still give the old text
+/// then (Explorer, renaming a file), and a second write on top of the first
+/// made "Ausschreieibung" of "Ausschriebung".
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn delivery(before: &str, after: &str, original: &str, replacement: &str) -> Delivery {
+    // Window messages give \r\n where UI Automation can give \r.
+    let units = |text: &str| text.replace("\r\n", "\n").replace('\r', "\n").encode_utf16().collect::<Vec<u16>>();
+    let [before, after, original, replacement] = [before, after, original, replacement].map(units);
+    if before == after {
+        return Delivery::Unchanged;
+    }
+    if before.len() + replacement.len() != after.len() + original.len() {
+        return Delivery::Other;
+    }
+    // Around the replaced place both texts are the same: it starts within
+    // the common start and ends within the common end.
+    let same_start = before.iter().zip(&after).take_while(|(a, b)| a == b).count();
+    let same_end = before.iter().rev().zip(after.iter().rev()).take_while(|(a, b)| a == b).count();
+    let first = before.len().saturating_sub(original.len() + same_end);
+    let last = same_start.min(before.len().saturating_sub(original.len()));
+    let written = (first..=last)
+        .any(|at| before[at..].starts_with(&original) && after.get(at..).is_some_and(|rest| rest.starts_with(&replacement)));
+    if written {
+        Delivery::Written
+    } else {
+        Delivery::Other
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{login_label, mismatch, nearest_occurrence, paragraph_around, relocate, utf16_slice, whole_paragraphs};
+    use super::{
+        delivery, is_office_web, login_label, mismatch, nearest_occurrence, paragraph_around, paste_over, reads_like, relocate,
+        utf16_slice, whole_paragraphs, Delivery,
+    };
 
     fn units(text: &str) -> Vec<u16> {
         text.encode_utf16().collect()
@@ -246,5 +349,67 @@ mod tests {
         assert_eq!((all.start, all.text.as_str()), (0, "Erster.\rZweiter"));
         // No separator inside a cut window: nothing whole to check.
         assert!(whole_paragraphs("mitten im Absatz", 100, 10_000).is_none());
+    }
+
+    #[test]
+    fn knows_the_editing_surface_of_word_for_the_web() {
+        assert!(is_office_web("WACViewPanel_EditingElement"));
+        assert!(!is_office_web("ZmHtmlEditor3_body"));
+        assert!(!is_office_web(""));
+    }
+
+    #[test]
+    fn a_fix_in_word_for_the_web_is_pasted_with_the_whole_selection() {
+        // Word for the web ends the paragraph it shows with a no-break space
+        // that is not in the document: it is not pasted.
+        let text = units("Ein Feler und noch ein Feler.\u{a0}");
+        let changes = [(4, 9, units("Fehler")), (23, 28, units("Fehler"))];
+        let paste = paste_over(&text, (0, 30), &changes).expect("the selection covers both");
+        assert_eq!(paste.text, "Ein Fehler und noch ein Fehler.");
+        assert_eq!(paste.expected, "Ein Fehler und noch ein Fehler.");
+        // Part of the paragraph selected: only that part is pasted.
+        let paste = paste_over(&text, (4, 13), &changes[..1]).expect("the selection covers it");
+        assert_eq!(paste.text, "Fehler und");
+        assert_eq!(paste.expected, "Ein Fehler und noch ein Feler.\u{a0}");
+    }
+
+    #[test]
+    fn nothing_is_pasted_in_word_for_the_web_without_a_fitting_selection() {
+        let text = units("Ein Feler und noch ein Feler.\u{a0}");
+        let second = [(23, 28, units("Fehler"))];
+        // Only a caret, or a selection that leaves the change (partly) out.
+        assert_eq!(paste_over(&text, (25, 25), &second), None);
+        assert_eq!(paste_over(&text, (0, 13), &second), None);
+        assert_eq!(paste_over(&text, (25, 30), &second), None);
+        // Beyond the text.
+        assert_eq!(paste_over(&text, (0, 31), &second), None);
+        // Several paragraphs: the surface shows one at a time, so the result
+        // could not be read back.
+        assert_eq!(paste_over(&units("Eins.\nZwei."), (0, 11), &[(0, 4, units("Drei"))]), None);
+        assert_eq!(paste_over(&text, (0, 30), &[(4, 9, units("Fehler.\nNeu"))]), None);
+    }
+
+    #[test]
+    fn no_break_spaces_at_the_end_do_not_count_as_a_difference() {
+        assert!(reads_like("Ein Fehler.", "Ein Fehler.\u{a0}"));
+        assert!(reads_like("Ein  Fehler.", "Ein \u{a0}Fehler.\u{a0}"));
+        assert!(!reads_like("Ein Fehler.", "Ein Feler.\u{a0}"));
+        // The next paragraph: what the field showed after the paragraph was gone.
+        assert!(!reads_like("Ein Fehler.", "1.2.3 Work Package 3\u{a0}"));
+    }
+
+    #[test]
+    fn a_control_that_took_the_replacement_is_not_written_twice() {
+        // Explorer, renaming a file: the message had arrived.
+        assert_eq!(delivery("261214 Ausschriebung.docx", "261214 Ausschreibung.docx", "ie", "ei"), Delivery::Written);
+        // A repeated letter: several places fit.
+        assert_eq!(delivery("15h Latenz", "15h LLatenz", "", "L"), Delivery::Written);
+        assert_eq!(delivery("aab", "ab", "a", ""), Delivery::Written);
+        assert_eq!(delivery("15h latenz", "15h latenz", "l", "L"), Delivery::Unchanged);
+        // Written twice, or changed by someone else.
+        assert_eq!(delivery("15h latenz", "15h LLatenz", "l", "L"), Delivery::Other);
+        assert_eq!(delivery("15h latenz", "15h latenz!", "l", "L"), Delivery::Other);
+        // UI Automation and the control name line breaks differently.
+        assert_eq!(delivery("a\r\nb c", "a\r\nd c", "\rb", "\rd"), Delivery::Written);
     }
 }

@@ -348,5 +348,6 @@
   "fix.not_found": "Návrh sa v poli nepodarilo nájsť",
   "fix.no_selection": "Aplikácia nedovolila vybrať text",
   "fix.rejected": "Aplikácia neprijala nahradenie",
+  "fix.word_web": "Vo Worde pre web najprv vyberte celý odsek a potom návrh použite",
   "fix.unreadable": "Text dokumentu sa nepodarilo prečítať"
 }

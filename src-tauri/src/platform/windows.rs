@@ -5,10 +5,11 @@
 //! from a thread that owns windows it may query. Other threads hand that
 //! thread a job (`with_uia`) and wait for the answer.
 //!
-//! Coordinates: UIA and the cursor are in physical pixels, `lib.rs` places
-//! windows in logical units. The adapter converts with the system's scale
-//! factor, which is right on one monitor at any scaling; mixed-DPI setups
-//! (monitors with different scaling) are still to do (plan, step 5).
+//! Coordinates: UIA and the cursor are in physical pixels, `lib.rs` lays out
+//! in logical units. The adapter converts with the scale of the monitor the
+//! remembered field is on (`use_scale_at`), everything with the same one, so
+//! the cursor and the field stay comparable on any monitor. Windows are placed
+//! in physical pixels again (`pixels_per_unit`).
 
 mod panels;
 mod paragraphs;
@@ -34,7 +35,7 @@ use std::{
     cell::RefCell,
     ffi::c_void,
     sync::{
-        atomic::{AtomicBool, AtomicI32, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering},
         mpsc, Arc, OnceLock,
     },
     thread,
@@ -47,7 +48,7 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, POINT, RECT},
         Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME},
-        Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+        Graphics::Gdi::{GetMonitorInfoW, MonitorFromRect, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST},
         Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW},
         System::{
             Com::{CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, SAFEARRAY},
@@ -61,7 +62,7 @@ use windows::{
             Variant::{VariantClear, VARIANT, VT_BOOL},
         },
         UI::{
-            HiDpi::GetDpiForSystem,
+            HiDpi::{GetDpiForMonitor, GetDpiForSystem, MDT_EFFECTIVE_DPI},
             Shell::{Shell_NotifyIconW, NIF_INFO, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY, NOTIFYICONDATAW},
             Accessibility::{
                 SetWinEventHook, CUIAutomation8, HWINEVENTHOOK, IUIAutomation, IUIAutomation2, IUIAutomationElement,
@@ -229,13 +230,47 @@ pub fn resend_focused_field() {
 // ---------------------------------------------------------------------------
 // Small conversions
 
+/// DPI of the monitor the remembered field is on; 0 before the first field.
+/// Read anew on every poll: monitors are plugged in, windows are moved, and
+/// the system's DPI stays what it was when Emendo started.
+static FIELD_DPI: AtomicU32 = AtomicU32::new(0);
+
 /// Physical pixels per logical unit.
 fn scale() -> f64 {
-    static SCALE: OnceLock<f64> = OnceLock::new();
-    *SCALE.get_or_init(|| match unsafe { GetDpiForSystem() } {
-        0 => 1.0,
-        dpi => dpi as f64 / 96.0,
-    })
+    let dpi = match FIELD_DPI.load(Ordering::Relaxed) {
+        0 => unsafe { GetDpiForSystem() },
+        dpi => dpi,
+    };
+    if dpi == 0 { 1.0 } else { dpi as f64 / 96.0 }
+}
+
+pub fn pixels_per_unit() -> Option<f64> {
+    Some(scale())
+}
+
+/// The monitor that shows most of `area`, or the nearest one.
+fn monitor_at(area: &RECT) -> HMONITOR {
+    unsafe { MonitorFromRect(area, MONITOR_DEFAULTTONEAREST) }
+}
+
+/// From now on converts with the scale of the monitor that shows `bounds`
+/// (the field, in physical pixels): the underline window covers the field, so
+/// Windows draws it at that scale.
+fn use_scale_at(bounds: &Rect) {
+    let area = RECT {
+        left: bounds.x as i32,
+        top: bounds.y as i32,
+        right: bounds.right() as i32,
+        bottom: bounds.bottom() as i32,
+    };
+    let (mut dpi, mut dpi_y) = (0, 0);
+    if unsafe { GetDpiForMonitor(monitor_at(&area), MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) }.is_err() || dpi == 0 {
+        return;
+    }
+    let before = FIELD_DPI.swap(dpi, Ordering::Relaxed);
+    if before != dpi {
+        log!("[emendo] field-dpi {before} -> {dpi}");
+    }
 }
 
 fn logical(rect: Rect) -> Rect {
@@ -420,7 +455,7 @@ pub fn display_bounds(rect: &Rect) -> Rect {
         bottom: (rect.bottom() * s) as i32,
     };
     unsafe {
-        let monitor = MonitorFromRect(&area, MONITOR_DEFAULTTONEAREST);
+        let monitor = monitor_at(&area);
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -704,6 +739,7 @@ fn snapshot(element: &IUIAutomationElement, documents: &mut word::Documents) -> 
         let bounds = window_rect(window)
             .and_then(|window| element_rect.intersect(&window))
             .unwrap_or(element_rect);
+        use_scale_at(&bounds);
         let snapshot = FieldSnapshot {
             pid,
             window: window.0 as u64,
@@ -1481,6 +1517,19 @@ pub(crate) fn replace_fixes_for_view(fixes: &[Fix], view: Option<&str>) -> Resul
             if let Some(result) = in_com_thread(move || replace::replace_in_word(grid, &edits)).flatten() {
                 return result;
             }
+        }
+    } else if let Some(edits) = replace::segment_edits(fixes) {
+        // Word for the web: all at once, as the paste uses up the selection.
+        let units = edits.iter().map(|edit| edit.replacement.encode_utf16().count()).sum();
+        let pasted = with_uia_within(replace::job_timeout(units, true), move |uia| {
+            if let Err(error) = docs_bridge::check_view(uia.docs.is_some(), Some("")) {
+                return Some(Err(error));
+            }
+            replace::replace_in_office_web(uia, &edits)
+        })
+        .ok_or_else(|| t("fix.timed_out"))?;
+        if let Some(result) = pasted {
+            return result;
         }
     }
     fixes

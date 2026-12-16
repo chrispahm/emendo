@@ -348,5 +348,6 @@
   "fix.not_found": "Impossible de trouver la suggestion dans le champ",
   "fix.no_selection": "L’app n’a pas permis de sélectionner le texte",
   "fix.rejected": "L’app n’a pas accepté le remplacement",
+  "fix.word_web": "Dans Word pour le web, sélectionnez d’abord tout le paragraphe, puis appliquez la suggestion",
   "fix.unreadable": "Impossible de lire le texte du document"
 }

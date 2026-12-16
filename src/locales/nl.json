@@ -348,5 +348,6 @@
   "fix.not_found": "Kon de suggestie niet in het veld vinden",
   "fix.no_selection": "De app stond het selecteren van de tekst niet toe",
   "fix.rejected": "De app accepteerde de vervanging niet",
+  "fix.word_web": "Selecteer in Word voor het web eerst de hele alinea en pas de suggestie dan toe",
   "fix.unreadable": "Kon de tekst van het document niet lezen"
 }

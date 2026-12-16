@@ -348,5 +348,6 @@
   "fix.not_found": "A javaslat nem található a mezőben",
   "fix.no_selection": "Az alkalmazás nem engedte a szöveg kijelölését",
   "fix.rejected": "Az alkalmazás nem fogadta el a cserét",
+  "fix.word_web": "A webes Wordben előbb jelöld ki az egész bekezdést, majd alkalmazd a javaslatot",
   "fix.unreadable": "A dokumentum szövegét nem sikerült beolvasni"
 }

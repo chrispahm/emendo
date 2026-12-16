@@ -348,5 +348,6 @@
   "fix.not_found": "Kunne ikke finde forslaget i feltet",
   "fix.no_selection": "Appen tillod ikke, at teksten blev markeret",
   "fix.rejected": "Appen accepterede ikke erstatningen",
+  "fix.word_web": "I Word til internettet skal du først markere hele afsnittet og derefter anvende forslaget",
   "fix.unreadable": "Kunne ikke læse dokumentets tekst"
 }

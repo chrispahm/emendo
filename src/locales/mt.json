@@ -348,5 +348,6 @@
   "fix.not_found": "Is-suġġeriment ma nstabx fil-qasam",
   "fix.no_selection": "L-applikazzjoni ma ppermettietx l-għażla tat-test",
   "fix.rejected": "L-applikazzjoni ma aċċettatx is-sostituzzjoni",
+  "fix.word_web": "F’Word għall-web, l-ewwel agħżel il-paragrafu kollu u mbagħad applika s-suġġeriment",
   "fix.unreadable": "It-test tad-dokument ma setax jinqara"
 }

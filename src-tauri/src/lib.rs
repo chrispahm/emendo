@@ -899,6 +899,48 @@ fn anchored_frame(anchor: &Rect, card_width: f64, card_height: f64, screen: &Rec
     }
 }
 
+/// `frame` as the window calls take it: in physical pixels where the platform
+/// says how many there are per unit (`platform::pixels_per_unit`).
+fn native_frame(frame: &Rect, pixels: Option<f64>) -> (tauri::Position, tauri::Size) {
+    let Some(pixels) = pixels else {
+        return (
+            tauri::LogicalPosition::new(frame.x, frame.y).into(),
+            tauri::LogicalSize::new(frame.width, frame.height).into(),
+        );
+    };
+    let scaled = |value: f64| (value * pixels).round();
+    (
+        tauri::PhysicalPosition::new(scaled(frame.x) as i32, scaled(frame.y) as i32).into(),
+        tauri::PhysicalSize::new(scaled(frame.width) as u32, scaled(frame.height) as u32).into(),
+    )
+}
+
+/// Moves `window` to `frame`.
+fn place_window(window: &tauri::WebviewWindow, frame: &Rect) -> tauri::Result<()> {
+    let pixels = platform::pixels_per_unit();
+    let (position, size) = native_frame(frame, pixels);
+    if pixels.is_some() {
+        // To its monitor first: Windows resizes a window that comes to a
+        // monitor with another scaling, which would undo the size.
+        window.set_position(position)?;
+    }
+    window.set_size(size)?;
+    window.set_position(position)
+}
+
+/// Moves `window` to `frame` and shows it.
+fn show_window_at(window: &tauri::WebviewWindow, frame: &Rect) -> tauri::Result<()> {
+    place_window(window, frame)?;
+    // A hidden window may hear of its monitor's scaling only when it is
+    // shown, and is resized then.
+    let rescaled = platform::pixels_per_unit().is_some_and(|pixels| window.scale_factor().is_ok_and(|scale| scale != pixels));
+    window.show()?;
+    if rescaled {
+        place_window(window, frame)?;
+    }
+    Ok(())
+}
+
 /// Shows the card where `layout` says, or hides the overlay window when no
 /// card is open.
 fn apply_overlay_layout(app: &AppHandle, layout: &mut OverlayLayout) -> Result<Direction, String> {
@@ -916,19 +958,7 @@ fn apply_overlay_layout(app: &AppHandle, layout: &mut OverlayLayout) -> Result<D
         return Ok(Direction::Down);
     };
     layout.window = frame.window;
-    window
-        .set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-            frame.window.width,
-            frame.window.height,
-        )))
-        .map_err(|e| e.to_string())?;
-    window
-        .set_position(tauri::Position::Logical(tauri::LogicalPosition::new(
-            frame.window.x,
-            frame.window.y,
-        )))
-        .map_err(|e| e.to_string())?;
-    window.show().map_err(|e| e.to_string())?;
+    show_window_at(&window, &frame.window).map_err(|e| e.to_string())?;
     Ok(frame.direction)
 }
 
@@ -1217,12 +1247,9 @@ fn refresh_underlines(app: &AppHandle) {
         underlines.window = Some(frame);
         (move_to, show)
     };
+    // Shown for the first time, it is always moved too.
     if let Some(frame) = move_to {
-        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize::new(frame.width, frame.height)));
-        let _ = window.set_position(tauri::Position::Logical(tauri::LogicalPosition::new(frame.x, frame.y)));
-    }
-    if show {
-        let _ = window.show();
+        let _ = if show { show_window_at(&window, &frame) } else { place_window(&window, &frame) };
     }
     // Recorded and sent in one go: a layout that finished later but was
     // recorded earlier must not overwrite the marks of a newer one.
@@ -6396,5 +6423,19 @@ mod tests {
         // A server problem still comes first.
         let view = tray_view(&TrayInputs { document: checked, model: Reach::Failed("500".into()), ..inputs() });
         assert_eq!(view.dot, Some(platform::StatusDot::Red));
+    }
+
+    #[test]
+    fn windows_are_placed_with_the_scale_the_field_was_measured_with() {
+        // A field 172 px from the top, measured at 150 %: the window goes to
+        // 172 px too, whatever scale Tauri knows for it.
+        let frame = Rect { x: -18.0, y: 172.0 / 1.5, width: 1718.0, height: 803.0 };
+        let (position, size) = native_frame(&frame, Some(1.5));
+        assert!(matches!(position, tauri::Position::Physical(p) if (p.x, p.y) == (-27, 172)), "{position:?}");
+        assert!(matches!(size, tauri::Size::Physical(s) if (s.width, s.height) == (2577, 1205)), "{size:?}");
+        // macOS works in points.
+        let (position, size) = native_frame(&frame, None);
+        assert!(matches!(position, tauri::Position::Logical(p) if p.x == -18.0), "{position:?}");
+        assert!(matches!(size, tauri::Size::Logical(s) if s.width == 1718.0), "{size:?}");
     }
 }

@@ -348,5 +348,6 @@
   "fix.not_found": "No se encontró la sugerencia en el campo",
   "fix.no_selection": "La app no permitió seleccionar el texto",
   "fix.rejected": "La app no aceptó el reemplazo",
+  "fix.word_web": "En Word para la web, selecciona primero todo el párrafo y luego aplica la sugerencia",
   "fix.unreadable": "No se pudo leer el texto del documento"
 }

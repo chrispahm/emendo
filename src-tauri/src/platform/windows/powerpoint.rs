@@ -23,7 +23,7 @@ use windows::{
 
 use super::replace::Edit;
 use crate::platform::text::{paragraph_around, relocate, utf16_slice, FULL_TEXT_LIMIT};
-use super::{logical, to_wide, window_rect, FieldSnapshot, Rect, TextRange, SELECTION_LIMIT};
+use super::{logical, to_wide, use_scale_at, window_rect, FieldSnapshot, Rect, TextRange, SELECTION_LIMIT};
 use crate::i18n::t;
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT};
 
@@ -196,6 +196,7 @@ pub fn snapshot(window: HWND, document: IDispatch, pid: i32) -> Option<(Slide, F
     let bounds = (|| slide.on_screen(left?, top?, width?, height?))()
         .and_then(|shape| shape.intersect(&pane))
         .unwrap_or(pane);
+    use_scale_at(&bounds);
     let caret_bounds = caret_bounds(&slide, caret, length);
     let paragraph = Some(paragraph_around(&all, 0, caret));
     let root = unsafe { GetAncestor(window, GA_ROOT) };

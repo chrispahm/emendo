@@ -348,5 +348,6 @@
   "fix.not_found": "Predloga ni bilo mogoče najti v polju",
   "fix.no_selection": "Aplikacija ni dovolila izbire besedila",
   "fix.rejected": "Aplikacija ni sprejela zamenjave",
+  "fix.word_web": "V Wordu za splet najprej izberite celoten odstavek in nato uporabite predlog",
   "fix.unreadable": "Besedila dokumenta ni bilo mogoče prebrati"
 }

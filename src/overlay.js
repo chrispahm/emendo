@@ -94,6 +94,8 @@ export function renderOverlay() {
       toggleExamplePreview(false);
     } else if (button.classList.contains("example-send")) {
       sendExample();
+    } else if (button.classList.contains("copy-fix")) {
+      copyFix(overlay.listed[Number(button.dataset.index)], button);
     } else if (button.classList.contains("add-word")) {
       addToDictionary(overlay.listed[Number(button.dataset.index)]);
     }
@@ -471,6 +473,16 @@ export function renderOverlayState() {
   if (import.meta.env.DEV) requestAnimationFrame(() => window.__devLayout?.());
 }
 
+/** Copies a suggestion the app does not take (Word for the web). */
+function copyFix(issue, button) {
+  invoke("copy_text", { text: issue.replacement }).then(() => {
+    button.textContent = t("rewrite.copied");
+  }).catch((error) => {
+    console.warn("[emendo] copy failed", error);
+    reportFailure("copy", error);
+  });
+}
+
 /**
  * Applies one suggestion. The main window's checker gets the new paragraph
  * text with the remaining suggestions, so nothing has to be re-checked and
@@ -506,10 +518,21 @@ async function applyIssue(issue, button) {
     button.classList.add("failed");
     button.disabled = true;
     button.title = String(error);
-    if (docsView && button.isConnected) {
+    // Word for the web takes a fix only over a selection: say so, and offer
+    // the text to copy.
+    const wordWeb = String(error) === t("fix.word_web");
+    if ((docsView || wordWeb) && button.isConnected) {
       const message = document.createElement("p");
       message.setAttribute("role", "alert");
       message.textContent = String(error);
+      if (wordWeb && issue.replacement) {
+        const copy = document.createElement("button");
+        copy.type = "button";
+        copy.className = "copy-fix";
+        copy.dataset.index = button.dataset.index;
+        copy.textContent = t("rewrite.copy");
+        message.append(" ", copy);
+      }
       button.closest(".change").after(message);
       void fitExpandedCard({ force: true });
     }

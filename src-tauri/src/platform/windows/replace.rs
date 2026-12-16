@@ -21,6 +21,10 @@
 //! keyboard focus is, so the field's window must be in front and the field
 //! focused first, and the result is read back before the caret is put back.
 //!
+//! Word for the web is different again: it ignores a selection made through
+//! UIA, so a fix is pasted there over what the user has selected
+//! (`replace_in_office_web`).
+//!
 //! All of it runs on the UIA thread (one job), so the monitor does not poll
 //! the field while it changes.
 
@@ -41,7 +45,7 @@ use windows::{
             },
             WindowsAndMessaging::{
                 GetClassNameW, GetForegroundWindow, IsWindow, SendMessageTimeoutW, SetForegroundWindow,
-                SMTO_ABORTIFHUNG,
+                SMTO_ABORTIFHUNG, WM_GETTEXT, WM_GETTEXTLENGTH,
             },
         },
     },
@@ -51,9 +55,9 @@ use super::clipboard;
 use super::office;
 use super::ranges::start_point;
 use super::word::{self, WordText};
-use super::{first_selection, offset_of, range_text, to_wide, Field, Located, Uia};
+use super::{bstr_text, first_selection, offset_of, range_text, to_wide, Field, Located, Uia};
 use crate::i18n::t;
-use crate::platform::text::{mismatch, utf16_slice};
+use crate::platform::text::{delivery, is_office_web, mismatch, paste_over, reads_like, utf16_slice, Delivery};
 use crate::platform::Fix;
 
 /// `EM_REPLACESEL`.
@@ -63,6 +67,8 @@ const STEP: Duration = Duration::from_millis(25);
 /// Longest texts (in tokens) compared word by word; longer ones only lose
 /// their common start and end.
 const DIFF_LIMIT: usize = 2_000;
+/// Checks (`STEP` apart) for Word for the web to show what was pasted.
+const OFFICE_WEB_ATTEMPTS: usize = 100;
 
 /// One suggestion: in the segment `segment` (UTF-16) at `segment_start`,
 /// replace `start..end` (relative to the segment) by `replacement`.
@@ -313,6 +319,22 @@ fn edit_window(field: &Field) -> Option<HWND> {
     (class == "edit" || class.starts_with("richedit")).then_some(window)
 }
 
+/// The text of a classic edit control as the control itself gives it: UI
+/// Automation can lag behind a message (Explorer, renaming a file).
+fn window_text(window: HWND) -> Option<String> {
+    let ask = |message: u32, wparam: usize, lparam: isize| {
+        let mut answer = 0usize;
+        let sent = unsafe {
+            SendMessageTimeoutW(window, message, WPARAM(wparam), LPARAM(lparam), SMTO_ABORTIFHUNG, 1000, Some(&mut answer))
+        };
+        (sent.0 != 0).then_some(answer)
+    };
+    let length = ask(WM_GETTEXTLENGTH, 0, 0)?;
+    let mut buffer = vec![0u16; length + 1];
+    let copied = ask(WM_GETTEXT, buffer.len(), buffer.as_mut_ptr() as isize)?;
+    Some(String::from_utf16_lossy(&buffer[..copied.min(length)]))
+}
+
 fn key(virtual_key: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
@@ -423,6 +445,7 @@ fn apply_hunk(
     };
     if let Some(window) = edit_window(field) {
         let wide = to_wide(&text);
+        let before = window_text(window);
         let sent = unsafe {
             SendMessageTimeoutW(
                 window,
@@ -437,8 +460,18 @@ fn apply_hunk(
         if sent.0 != 0 && arrived(8) {
             return Ok("message");
         }
-        if read_span(uia, field, hunk.start, hunk.end - hunk.start).as_deref() != Some(original) {
-            return Err(t("fix.changed_during"));
+        // Typed only when the control itself says nothing was written: on top
+        // of a message that did arrive, the replacement would be there twice.
+        let after = window_text(window);
+        match before.zip(after).map(|(before, after)| delivery(&before, &after, original, &text)) {
+            Some(Delivery::Written) => {
+                log!("[emendo] replace-message written, not read back yet");
+                return Ok("message");
+            }
+            Some(Delivery::Other) => return Err(t("fix.changed_during")),
+            Some(Delivery::Unchanged) if sent.0 != 0 => {}
+            // Not answered in time: the message may still be handled later.
+            _ => return Err(t("fix.timed_out")),
         }
     }
     let mut via = "typing";
@@ -571,9 +604,64 @@ pub fn segment_edits(fixes: &[Fix]) -> Option<Vec<Edit>> {
     spans.sort();
     spans.windows(2).all(|pair| pair[0].1 <= pair[1].0).then_some(edits)
 }
+
+/// Word for the web (`is_office_web`): the edits as one paste over the user's
+/// own selection, which is never changed. Without a selection that holds them
+/// nothing is written. `None` in any other field.
+pub fn replace_in_office_web(uia: &Uia, edits: &[Edit]) -> Option<Result<(), String>> {
+    if uia.slide.is_some() || uia.docs.is_some() {
+        return None;
+    }
+    let field = uia.target.as_ref()?;
+    is_office_web(&bstr_text(unsafe { field.element.CurrentAutomationId() })).then(|| paste_in_office_web(uia, field, edits))
+}
+
+fn paste_in_office_web(uia: &Uia, field: &Field, edits: &[Edit]) -> Result<(), String> {
+    let started = Instant::now();
+    let as_checked = |edit: &Edit| {
+        read_span(uia, field, edit.segment_start, edit.segment.len()).is_some_and(|text| text.encode_utf16().eq(edit.segment.iter().copied()))
+    };
+    if !soon(12, || edits.iter().all(as_checked)) {
+        return Err(t("fix.changed_before"));
+    }
+    let mut changes: Vec<(usize, usize, Vec<u16>)> =
+        edits.iter().flat_map(Edit::hunks).map(|hunk| (hunk.start, hunk.end, hunk.text)).collect();
+    if changes.is_empty() {
+        return Ok(());
+    }
+    changes.sort();
+    if !focus_field(uia, field) {
+        return Err(t("fix.click_back"));
+    }
+    let read = || range_text(&unsafe { field.text.DocumentRange() }.ok()?);
+    let before = read().ok_or_else(|| t("fix.field_gone"))?;
+    let units: Vec<u16> = before.encode_utf16().collect();
+    let Some(paste) = selection_offsets(uia, field).and_then(|selection| paste_over(&units, selection, &changes)) else {
+        log!("[emendo] replace-office-web no fitting selection parts={}", changes.len());
+        return Err(t("fix.word_web"));
+    };
+    if paste_text(&paste.text, || soon(OFFICE_WEB_ATTEMPTS, || read().is_some_and(|text| reads_like(&paste.expected, &text)))) {
+        log!("[emendo] replace-office-web verified after {:?} parts={}", started.elapsed(), changes.len());
+        return Ok(());
+    }
+    let now = read().unwrap_or_default();
+    let (want, got): (Vec<u16>, Vec<u16>) = (paste.expected.encode_utf16().collect(), now.encode_utf16().collect());
+    log!(
+        "[emendo] replace-mismatch via=office-web parts={} expected_len={} read_len={} {}",
+        changes.len(),
+        want.len(),
+        got.len(),
+        mismatch(&want, &got, changes[0].0)
+    );
+    Err(t(if now == before { "fix.rejected" } else { "fix.changed_during" }))
+}
+
 pub fn replace(uia: &mut Uia, edit: &Edit) -> Result<(), String> {
     if let Some(slide) = &uia.slide {
         return super::powerpoint::replace(slide, edit);
+    }
+    if let Some(result) = replace_in_office_web(uia, std::slice::from_ref(edit)) {
+        return result;
     }
     let started = Instant::now();
     let field = uia.target.as_ref().ok_or_else(|| t("fix.no_field"))?;

@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 
 /// Screen rectangle in global logical points, origin at the top-left of the
-/// primary display (the coordinate space macOS Accessibility uses).
+/// primary display (the coordinate space macOS Accessibility uses). Windows
+/// has no such space across monitors with different scaling: there it is
+/// physical pixels divided by the scale of the field's monitor
+/// (`pixels_per_unit`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 pub struct Rect {
     pub x: f64,
@@ -126,6 +129,13 @@ mod text;
 mod macos;
 #[cfg(target_os = "macos")]
 pub use macos::*;
+
+/// Physical pixels per unit of a `Rect`, where windows must be placed in
+/// pixels. macOS places them in points.
+#[cfg(not(windows))]
+pub fn pixels_per_unit() -> Option<f64> {
+    None
+}
 
 #[cfg(windows)]
 mod windows;

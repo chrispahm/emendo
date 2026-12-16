@@ -348,5 +348,6 @@
   "fix.not_found": "Prijedlog nije pronađen u polju",
   "fix.no_selection": "Aplikacija nije dopustila odabir teksta",
   "fix.rejected": "Aplikacija nije prihvatila zamjenu",
+  "fix.word_web": "U Wordu za web najprije odaberite cijeli odlomak, a zatim primijenite prijedlog",
   "fix.unreadable": "Tekst dokumenta nije se mogao pročitati"
 }

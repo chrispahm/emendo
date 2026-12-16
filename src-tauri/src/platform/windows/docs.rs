@@ -9,7 +9,7 @@ use windows::Win32::{
 
 use crate::docs_bridge::{self, DocsDocument, DocsKey};
 
-use super::{bstr_text, logical, paragraph_around, rect_from, rounded, FieldSnapshot, Rect};
+use super::{bstr_text, logical, paragraph_around, rect_from, rounded, use_scale_at, FieldSnapshot, Rect};
 
 pub(super) struct Target {
     pub key: DocsKey,
@@ -134,10 +134,12 @@ fn url(element: &IUIAutomationElement) -> Option<String> {
 fn web_rect(element: &IUIAutomationElement) -> Option<Rect> {
     // UIA gives physical pixels. The bridge maps the CSS viewport onto this
     // logical rectangle so its marks share the overlay's coordinate space.
-    let rect = logical(rect_from(
-        unsafe { element.CurrentBoundingRectangle() }.ok()?,
-    ));
-    (rect.width > 0.0 && rect.height > 0.0).then_some(rect)
+    let rect = rect_from(unsafe { element.CurrentBoundingRectangle() }.ok()?);
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return None;
+    }
+    use_scale_at(&rect);
+    Some(logical(rect))
 }
 
 pub(super) fn snapshot(

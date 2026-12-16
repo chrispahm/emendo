@@ -348,5 +348,6 @@
   "fix.not_found": "Sugestia nu a fost găsită în câmp",
   "fix.no_selection": "Aplicația nu a permis selectarea textului",
   "fix.rejected": "Aplicația nu a acceptat înlocuirea",
+  "fix.word_web": "În Word pentru web, selectează mai întâi tot paragraful, apoi aplică sugestia",
   "fix.unreadable": "Textul documentului nu a putut fi citit"
 }

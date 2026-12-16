@@ -348,5 +348,6 @@
   "fix.not_found": "Pasiūlymas lauke nerastas",
   "fix.no_selection": "Programa neleido pasirinkti teksto",
   "fix.rejected": "Programa nepriėmė pakeitimo",
+  "fix.word_web": "Žiniatinklio „Word“ pirmiausia pažymėkite visą pastraipą ir tada pritaikykite pasiūlymą",
   "fix.unreadable": "Nepavyko perskaityti dokumento teksto"
 }

@@ -348,5 +348,6 @@
   "fix.not_found": "Níor aimsíodh an moladh sa réimse",
   "fix.no_selection": "Níor cheadaigh an aip téacs a roghnú",
   "fix.rejected": "Níor ghlac an aip leis an athsholáthar",
+  "fix.word_web": "In Word don ghréasán, roghnaigh an t-alt iomlán ar dtús agus ansin cuir an moladh i bhfeidhm",
   "fix.unreadable": "Níorbh fhéidir téacs an doiciméid a léamh"
 }

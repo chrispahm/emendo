@@ -348,5 +348,6 @@
   "fix.not_found": "Ieteikums laukā netika atrasts",
   "fix.no_selection": "Lietotne neļāva atlasīt tekstu",
   "fix.rejected": "Lietotne nepieņēma aizstāšanu",
+  "fix.word_web": "Tīmekļa Word vispirms atlasiet visu rindkopu un pēc tam piemērojiet ieteikumu",
   "fix.unreadable": "Dokumenta tekstu neizdevās nolasīt"
 }

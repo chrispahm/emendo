@@ -348,5 +348,6 @@
   "fix.not_found": "Det gick inte att hitta förslaget i fältet",
   "fix.no_selection": "Appen tillät inte att texten markerades",
   "fix.rejected": "Appen godtog inte ersättningen",
+  "fix.word_web": "I Word för webben markerar du först hela stycket och tillämpar sedan förslaget",
   "fix.unreadable": "Det gick inte att läsa dokumentets text"
 }

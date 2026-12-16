@@ -348,5 +348,6 @@
   "fix.not_found": "Der Vorschlag wurde im Feld nicht gefunden",
   "fix.no_selection": "Die App erlaubt nicht, den Text auszuwählen",
   "fix.rejected": "Die App hat die Ersetzung nicht angenommen",
+  "fix.word_web": "In Word im Web zuerst den ganzen Absatz markieren, dann den Vorschlag übernehmen",
   "fix.unreadable": "Der Text des Dokuments konnte nicht gelesen werden"
 }

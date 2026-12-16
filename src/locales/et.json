@@ -348,5 +348,6 @@
   "fix.not_found": "Soovitust väljalt ei leitud",
   "fix.no_selection": "Rakendus ei lubanud teksti valida",
   "fix.rejected": "Rakendus ei aktsepteerinud asendust",
+  "fix.word_web": "Wordi veebiversioonis vali kõigepealt kogu lõik ja rakenda siis soovitus",
   "fix.unreadable": "Dokumendi teksti ei õnnestunud lugeda"
 }

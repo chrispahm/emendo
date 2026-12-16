@@ -348,5 +348,6 @@
   "fix.not_found": "Nie udało się znaleźć podpowiedzi w polu",
   "fix.no_selection": "Aplikacja nie pozwoliła zaznaczyć tekstu",
   "fix.rejected": "Aplikacja nie przyjęła zastąpienia",
+  "fix.word_web": "W aplikacji Word dla sieci Web najpierw zaznacz cały akapit, a następnie zastosuj podpowiedź",
   "fix.unreadable": "Nie udało się odczytać tekstu dokumentu"
 }
